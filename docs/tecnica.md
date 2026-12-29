@@ -7,9 +7,9 @@ personalidad ABI. Todos los errores públicos usan `KernelError`/`KernelResult`
 (re-export de `KvError`/`KvResult` desde `kavrion-abi`). El crate no referencia
 `abi_linux`, `abi_native` ni `kernel`; los adaptadores ABI lo consumen. La
 deuda residual honesta (wrapper `plan_main`, comentarios, fallbacks de
-`kernel-fs`, tablas rtnetlink privadas en `kernel-net`, servicios KNA nativos
-completos) se detalla al final de este documento; la mayor parte de la
-semántica Linux ya se extrajo a `abi-linux` en la oleada del 2026-12-29.
+`repos/fs`, inventario neutral de `repos/net`, servicios KNA nativos completos)
+se detalla al final de este documento; la mayor parte de la semántica Linux ya
+se extrajo a `abi-linux` en la oleada del 2026-12-29.
 
 Los tipos compartidos neutrales están en `kavrion-abi`: `Mode`, `Ino`, `Off`,
 `Pid`, `Uid`, `Gid`, `Dev`, `Size`, `ClockId`, `Timespec`, `PeerCredentials`,
@@ -40,7 +40,7 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `AbiResultEncoder = fn(AbiId, i64) -> i64`, `set_result_encoder`,
   `encode_result`, `complete_slot_result` y `complete_slot_value`. Los éxitos
   se escriben sin cambios y los errores salen de `KernelError::as_status()`;
-  sin encoder el valor neutral se escribe tal cual. `kernel/src/abi.rs::encode_result`
+  sin encoder el valor neutral se escribe tal cual. `repos/kernel/src/abi.rs::encode_result`
   traduce a `-errno` solo para `AbiId::LINUX` con feature `abi-linux`, y
   `init.rs` lo registra con `set_result_encoder`.
 - **Política (`process/policy.rs`).** Conserva `no_new_privs` neutral e
@@ -140,7 +140,7 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   (`AbiId::NATIVE` inicial) y `publish_current_abi(&ProcessTable)` se
   actualizan en `init`, `exec`, scheduler y tests; `set_current_abi_id`
   mantiene la cache. `current_abi_id()` no toma
-  `PROCESSES` por syscall y `kernel/src/abi.rs::dispatch_current` hace match
+  `PROCESSES` por syscall y `repos/kernel/src/abi.rs::dispatch_current` hace match
   directo (`NATIVE => native_dispatch`, `LINUX => abi_linux::dispatch::dispatch`)
   sin trait object; `dispatch_for` conserva el registro estático para API/tests.
 - **Helpers de test.** La feature `test-support = []` expone fixtures y
@@ -293,19 +293,21 @@ hooks. `wake_msg_waiters`/`wake_sem_waiters` siguen en `process/pending.rs`.
 - Superficies residuales documentadas:
   - `kernel-services::proc_backend` es neutral (metadatos y hooks); las vistas
     Linux completas viven en `abi-linux/src/linux_views/` y se instalan con
-    `linux_views::install()`. En `kernel-fs` quedan la mecánica VFS, los
-    contratos de hooks y los fallbacks mínimos (`sysfs/fallback.rs`,
-    `devfs/catalog.rs`) para tests embebidos/nativos; ~62 menciones residuales
+    `linux_views::install()`. En `repos/fs` (`kernel-fs`) quedan la mecánica
+    VFS, los contratos de hooks y los fallbacks mínimos
+    (`repos/fs/src/sysfs/fallback.rs`, `repos/fs/src/devfs/catalog.rs`) para
+    tests embebidos/nativos; ~62 menciones residuales
     (comentarios/fallback/hooks/tipo `Uevent`) están documentadas.
-  - `services/src/fd/mount.rs` conserva comentarios/adaptadores residuales;
-    `kernel-net` conserva tablas numéricas rtnetlink privadas en
-    `netlink/route.rs` (API pública neutral `kernel_net::network` separada y
-    `network/convert.rs` traduce); `net/netlink_socket` expone
+  - `repos/services/src/fd/mount.rs` conserva comentarios/adaptadores residuales;
+    `repos/net/src/netlink/route.rs` mantiene el inventario neutral y la API
+    pública `kernel_net::network` (`network/convert.rs` traduce), mientras el
+    codec rtnetlink y `linux_errno` viven en
+    `repos/abi-linux/src/dispatch/net/`; `net/netlink_socket` expone
     `MessageSocket`/`MessageProtocol`/`NetlinkOption` neutrales.
-  - `services/src/process/exec` conserva el wrapper neutral
+  - `repos/services/src/dynamic/mod.rs` conserva el wrapper neutral
     `dynamic::plan_main(&Elf64Header, &[u8])` y `ElfError` de `kernel-libs`
-    consumido por `abi-linux/src/dispatch/mm.rs`, y los fixtures sintéticos ELF
-    de `exec::test_support` (solo feature `test-support`/tests).
+    consumido por `repos/abi-linux/src/dispatch/mm.rs`, y los fixtures sintéticos
+    ELF de `exec::test_support` (solo feature `test-support`/tests).
   - La semántica de `kernel-core` (política W^X y layout de entrada) es
     configurable: `WriteExecutePolicy::{Strict,AllowUser}` (default de librería
     `AllowUser` por compatibilidad de tests; el kernel nativo instala `Strict`)

@@ -97,16 +97,18 @@ exec/señales/file caps/RLIMIT, montajes, vistas, consola/termios, SysV IPC,
 poll/select ni klog; esa uAPI y sus tablas viven en `abi-linux`. Deuda honesta
 restante:
 
-- `services/src/process/exec` conserva el wrapper neutral
-  `dynamic::plan_main(&Elf64Header, ...)` y `ElfError` de `kernel-libs` que usa
-  `abi-linux/src/dispatch/mm.rs` (wrapper neutral/fixture).
-- `services/src/fd/mount.rs` y comentarios residuales; algunos comentarios/
+- `repos/services/src/dynamic/mod.rs` conserva el wrapper neutral
+  `dynamic::plan_main(&Elf64Header, ...)` (y `repos/services/src/exec/` el resto
+  del orquestador) y `ElfError` de `kernel-libs` que usa
+  `repos/abi-linux/src/dispatch/mm.rs` (wrapper neutral/fixture).
+- `repos/services/src/fd/mount.rs` y comentarios residuales; algunos comentarios/
   hooks en servicios mantienen referencias históricas a Linux.
-- `kernel-net` conserva tablas numéricas rtnetlink privadas en
-  `netlink/route.rs` (sin API pública; `network/convert.rs` traduce) y
-  `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs` conservan catálogo
-  mínimo neutral para tests nativos.
-- El reloj/timers KNA usan polling/yield; `core/policy.rs` mantiene
+- En red, `repos/net/src/netlink/route.rs` conserva el inventario neutral y la
+  API pública (`network/convert.rs` traduce); el codec rtnetlink y `linux_errno`
+  viven en `repos/abi-linux/src/dispatch/net/`. `repos/fs/src/sysfs/fallback.rs`
+  y `repos/fs/src/devfs/catalog.rs` conservan catálogo mínimo neutral para tests
+  nativos.
+- El reloj/timers KNA usan polling/yield; `repos/core/src/policy.rs` mantiene
   `AllowUser` como default de librería (el kernel nativo instala `Strict`).
 - Los servidores/servicios KNA-1 nativos completos (VM/IPC/FS por handles,
   `EVENT_WAIT` con cola de espera, `TASK_SPAWN`) y el userland ring3 nativo

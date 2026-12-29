@@ -40,8 +40,9 @@
   (`user.rs`, `user/map.rs`), validación/copia de memoria de usuario. El
   parseo ELF Linux, `PT_INTERP`, `AT_*`, shebang/BINPRM y stack SysV viven en
   `abi-linux/src/dispatch/process/exec/` y `exec_format.rs`. Queda el wrapper
-  `dynamic::plan_main(&Elf64Header)`/`ElfError` usado por
-  `abi-linux/dispatch/mm.rs`.
+  `dynamic::plan_main(&Elf64Header)`/`ElfError` de
+  `repos/services/src/dynamic/mod.rs` usado por
+  `repos/abi-linux/src/dispatch/mm.rs`.
 - `vfs/`: estado global, namespace de mounts, path, mutaciones, permisos,
   seguridad (xattrs gestionados por nombre/hook sin el literal
   `security.capability`) y wrappers de montaje. `vfs/mount.rs` expone el
@@ -118,9 +119,11 @@
   `kavrion-abi` (`Timespec`, escalares, `CLOCK_*`, `PeerCredentials`, metadata
   FS) y todos los contratos Linux en `abi-linux` (`seccomp/`, `signal_frame.rs`,
   `security_uapi/`, `linux_views/`, `dispatch/`, `structs.rs`). La deuda
-  restante honesta está en `tecnica.md`: wrapper `plan_main`/`ElfError`,
-  comentarios en `fd/mount.rs`, tablas rtnetlink privadas en `kernel-net`,
-  fallbacks mínimos en `kernel-fs`, default `AllowUser` en `core/policy.rs` y
-  servicios KNA-1 nativos completos (`TASK_SPAWN`, transferencia de handles,
-  VM shared/reserve/guard/parcial, timers wait-queue).
+  restante honesta está en `tecnica.md`: wrapper `plan_main`/`ElfError` en
+  `dynamic/mod.rs`, comentarios en `fd/mount.rs`, inventario neutral en
+  `repos/net/src/netlink/route.rs`, fallbacks mínimos en
+  `repos/fs/src/sysfs/fallback.rs` y `repos/fs/src/devfs/catalog.rs`, default
+  `AllowUser` en `repos/core/src/policy.rs` y servicios KNA-1 nativos completos
+  (`TASK_SPAWN`, transferencia de handles, VM shared/reserve/guard/parcial,
+  timers wait-queue).
 - Documentación en español; identificadores y comentarios de código en inglés.
