@@ -11,8 +11,6 @@ use kernel_fs::vfs::{S_IFDIR, S_IFMT};
 use crate::process::test_support;
 use crate::vfs::{self, TEST_LOCK};
 
-const CLONE_NEWUSER: u32 = 0x1000_0000;
-
 fn setup() {
     vfs::init().unwrap();
     vfs::fd_close_all(0);
@@ -338,7 +336,7 @@ fn setns_switches_to_clone_of_proc_namespace_fd() {
         vfs::stat_path("/proc/self/ns/mnt").unwrap().mode & S_IFMT,
         kernel_fs::vfs::S_IFLNK
     );
-    crate::fd::fd_setns(0, ns_fd, 0).unwrap();
+    crate::fd::fd_setns(0, ns_fd, crate::fd::NamespaceKind::Any).unwrap();
     assert_eq!(
         vfs::stat_path("/mnt/initial.txt").unwrap().mode & S_IFMT,
         kernel_fs::vfs::S_IFREG
@@ -354,14 +352,17 @@ fn setns_switches_to_clone_of_proc_namespace_fd() {
     // Wrong descriptor and wrong namespace type are rejected.
     let file_fd = vfs::fd_open(0, "/hello.txt", OpenFlags::RDONLY, Mode::new(0)).unwrap();
     assert_eq!(
-        crate::fd::fd_setns(0, file_fd, 0),
+        crate::fd::fd_setns(0, file_fd, crate::fd::NamespaceKind::Any),
         Err(KernelError::InvalidArgument)
     );
     assert_eq!(
-        crate::fd::fd_setns(0, self_fd, CLONE_NEWUSER),
+        crate::fd::fd_setns(0, self_fd, crate::fd::NamespaceKind::Uts),
         Err(KernelError::InvalidArgument)
     );
-    assert_eq!(crate::fd::fd_setns(0, 999, 0), Err(KernelError::BadHandle));
+    assert_eq!(
+        crate::fd::fd_setns(0, 999, crate::fd::NamespaceKind::Any),
+        Err(KernelError::BadHandle)
+    );
     vfs::close(file_fd).unwrap();
     vfs::close(self_fd).unwrap();
     vfs::close(ns_fd).unwrap();

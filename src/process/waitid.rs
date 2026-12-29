@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+use kernel_core::arch::TaskFrame;
 use kernel_core::mem::Frame;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
@@ -182,14 +182,14 @@ pub fn pidfd_exited(pid: u64) -> Option<bool> {
 /// Derive a neutral child event from a stored process exit status.
 fn wait_event_for(pid: u64, status: ProcessExitStatus) -> WaitEvent {
     let (kind, value) = match status {
-        ProcessExitStatus::Exited { code } => (WaitEventKind::Exited, code & 0xff),
+        ProcessExitStatus::Exited { code } => (WaitEventKind::Exited, code),
         ProcessExitStatus::Signaled { signal, core } => {
             let kind = if core {
                 WaitEventKind::Dumped
             } else {
                 WaitEventKind::Killed
             };
-            (kind, (signal & 0x7f) as i32)
+            (kind, signal as i32)
         }
         ProcessExitStatus::Stopped { signal } => (WaitEventKind::Stopped, signal as i32),
         ProcessExitStatus::Continued => (WaitEventKind::Continued, CONTINUE as i32),
@@ -399,7 +399,7 @@ pub fn waitid(
 pub fn complete_waitid(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     infop: u64,
     selector: WaitSelector,
     id: i64,

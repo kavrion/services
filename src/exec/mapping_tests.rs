@@ -11,7 +11,7 @@ use super::*;
 use alloc::string::String;
 use kernel_boot::{MemoryKind, MemoryRegion};
 use kernel_core::KernelError;
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::frame::BitmapFrameAllocator;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags, VirtAddr};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory};

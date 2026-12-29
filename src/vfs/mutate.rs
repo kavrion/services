@@ -2,6 +2,8 @@
 
 use alloc::string::String;
 
+use kernel_core::sync::SpinLock;
+
 use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::Mode;
 use kavrion_abi::types::Timespec;
@@ -69,19 +71,44 @@ pub fn unlink(path: &str) -> KernelResult<()> {
     Ok(())
 }
 
-/// Create a socket inode for a pathname socket bind.
+/// Neutral default mode of a pathname socket node.
+pub const DEFAULT_SOCKET_NODE_MODE: Mode = Mode::new(S_IFSOCK | 0o777);
+
+/// Hook supplying the socket-node inode mode policy.
+pub type SocketNodeModeHook = fn() -> Mode;
+
+static SOCKET_NODE_MODE_HOOK: SpinLock<Option<SocketNodeModeHook>> = SpinLock::new(None);
+
+/// Install the socket-node mode policy.
+pub fn set_socket_node_mode_hook(hook: SocketNodeModeHook) {
+    *SOCKET_NODE_MODE_HOOK.lock() = Some(hook);
+}
+
+/// Remove the socket-node mode policy and restore [`DEFAULT_SOCKET_NODE_MODE`].
+pub fn clear_socket_node_mode_hook() {
+    *SOCKET_NODE_MODE_HOOK.lock() = None;
+}
+
+/// Current mode used for newly created pathname socket nodes.
+pub fn socket_node_mode() -> Mode {
+    match *SOCKET_NODE_MODE_HOOK.lock() {
+        Some(hook) => hook(),
+        None => DEFAULT_SOCKET_NODE_MODE,
+    }
+}
+
+/// Create a socket inode for a pathname socket bind with an explicit `mode`.
 ///
 /// `path` is the canonical global VFS path already resolved against the
-/// caller's root and cwd by the syscall layer. The node uses `0777 & ~umask`
-/// permissions, is owned by the caller's filesystem IDs and reports
-/// `AddressInUse` when an entry already exists or `NotFound`/`NotADirectory`
-/// for an invalid parent. The parent write/search checks run through the
-/// regular node creation path.
-pub fn create_socket_node(path: &str) -> KernelResult<()> {
+/// caller's root and cwd by the syscall layer. `mode` carries the socket type
+/// and permission bits chosen by the caller/ABI policy. The node is owned by
+/// the caller's filesystem IDs and reports `AddressInUse` when an entry
+/// already exists or `NotFound`/`NotADirectory` for an invalid parent. The
+/// parent write/search checks run through the regular node creation path.
+pub fn create_socket_node(path: &str, mode: Mode) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let mode = Mode::new(S_IFSOCK | (0o777 & !crate::process::current_umask()));
     match mknod_inner(path, mode, 0, false) {
         Ok(()) => Ok(()),
         Err(KernelError::AlreadyExists) => Err(KernelError::AddressInUse),

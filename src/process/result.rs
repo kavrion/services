@@ -10,8 +10,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kavrion_abi::AbiId;
 use kernel_core::KernelResult;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::set_frame_result;
+use kernel_core::arch::{TaskFrame, set_frame_result};
 
 use super::table::ProcessTable;
 
@@ -51,7 +50,7 @@ pub fn encode_result(abi_id: AbiId, neutral: i64) -> i64 {
 pub fn complete_slot_result(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     result: KernelResult<u64>,
 ) {
     let abi_id = table
@@ -69,7 +68,7 @@ pub fn complete_slot_result(
 pub fn complete_slot_value(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     value: i64,
 ) {
     complete_slot_result(table, slot, frame, Ok(value as u64));

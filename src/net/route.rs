@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_net::addr::{Ipv4Addr, MacAddr};
-use kernel_net::netdev::NetDevice;
+use kernel_net::netdev::{NetDevice, NetdevFlags};
 use kernel_net::{
     IpFamily, LinkFlags, OperState, RouteAddr, RouteEntry, RouteFlags, RouteIp, RouteKind,
     RouteLink, RouteNeighbor, RouteProtocol, RouteProvider, RouteScope, RouteSnapshot, RouteTable,
@@ -120,6 +120,29 @@ fn build_snapshot(interface: Option<InterfaceInfo>) -> RouteSnapshot {
     snapshot
 }
 
+fn link_flags_from_netdev(flags: NetdevFlags) -> LinkFlags {
+    let mut out = LinkFlags::EMPTY;
+    if flags.contains(NetdevFlags::UP) {
+        out |= LinkFlags::UP;
+    }
+    if flags.contains(NetdevFlags::BROADCAST) {
+        out |= LinkFlags::BROADCAST;
+    }
+    if flags.contains(NetdevFlags::LOOPBACK) {
+        out |= LinkFlags::LOOPBACK;
+    }
+    if flags.contains(NetdevFlags::RUNNING) {
+        out |= LinkFlags::RUNNING;
+    }
+    if flags.contains(NetdevFlags::NOARP) {
+        out |= LinkFlags::NOARP;
+    }
+    if flags.contains(NetdevFlags::MULTICAST) {
+        out |= LinkFlags::MULTICAST;
+    }
+    out
+}
+
 fn current_interface() -> Option<InterfaceInfo> {
     let guard = STACK.lock();
     let stack = guard.as_ref()?;
@@ -129,7 +152,7 @@ fn current_interface() -> Option<InterfaceInfo> {
         name: String::from(device.name()),
         mac: device.mac(),
         mtu: u32::try_from(device.mtu()).unwrap_or(1500),
-        flags: LinkFlags::from_bits(device.flags().bits()),
+        flags: link_flags_from_netdev(device.flags()),
         ip: config.ip,
         prefix_len: config.prefix_len,
         gateway: config.gateway,
@@ -674,7 +697,7 @@ mod tests {
             String::from("eth0"),
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             1500,
-            LinkFlags::from_bits(0x2 | 0x1000) | LinkFlags::UP,
+            LinkFlags::BROADCAST | LinkFlags::MULTICAST | LinkFlags::UP,
             Ipv4Addr::new(10, 0, 2, 15),
             24,
         )));

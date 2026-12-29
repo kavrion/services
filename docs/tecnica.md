@@ -6,10 +6,11 @@
 personalidad ABI. Todos los errores públicos usan `KernelError`/`KernelResult`
 (re-export de `KvError`/`KvResult` desde `kavrion-abi`). El crate no referencia
 `abi_linux`, `abi_native` ni `kernel`; los adaptadores ABI lo consumen. La
-deuda residual honesta (wrapper `plan_main`, comentarios, fallbacks de
-`repos/fs`, inventario neutral de `repos/net`, servicios KNA nativos completos)
-se detalla al final de este documento; la mayor parte de la semántica Linux ya
-se extrajo a `abi-linux` en la oleada del 2026-12-29.
+deuda residual honesta (modelo POSIX de proceso, DAC chmod/chown, opciones
+tmpfs, rutas DRM, `ping_group_range`, catálogo de test y servicios KNA nativos
+completos) se detalla al final de este documento; la semántica Linux de red,
+DRM/input, proceso/exec, montajes, vistas, consola, FD y ELF64 ya se extrajo a
+`abi-linux`.
 
 Los tipos compartidos neutrales están en `kavrion-abi`: `Mode`, `Ino`, `Off`,
 `Pid`, `Uid`, `Gid`, `Dev`, `Size`, `ClockId`, `Timespec`, `PeerCredentials`,
@@ -65,8 +66,31 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `abi-linux/src/dispatch/process.rs`.
 - **`wait4` (`process/wait.rs`).** `Wait4Options {no_hang,report_stopped,report_continued}`,
   `ProcessExitStatus {Exited{code},Signaled{signal,core},Stopped{signal},Continued}`
-  y `WaitStatusWriter` (`set_wait_status_writer`, `write_wait_status`); la
-  codificación POSIX/Linux del wait status vive en `abi-linux`.
+  neutral sin máscaras POSIX, y `WaitStatusWriter` (`set_wait_status_writer`,
+  `write_wait_status`); el truncado `& 0xff`/`& 0x7f` y la codificación del wait
+  status viven en `abi-linux/src/dispatch/process.rs`.
+- **Credenciales y umask.** El servicio conserva solo el modelo neutral de
+  credenciales (`process/cred.rs`, `DEFAULT_UMASK = 0` y
+  `set_default_umask` en `process/table.rs`); las transiciones
+  `apply_setuid/.../apply_setfsgid` con fixups de capabilities están en
+  `abi-linux/src/dispatch/cred.rs` (`CredentialTransitions`) y el perfil Linux
+  instala `0o022` en `abi-linux/src/dispatch/process/exec/mod.rs`. La creación
+  de inodos aplica el umask en `abi-linux/src/dispatch/fs/mod.rs` y el modo de
+  nodo socket mediante el hook neutral `set_socket_node_mode_hook`
+  (`vfs/mutate.rs`), implementado en `abi-linux/src/dispatch/fs/mount.rs`.
+- **Scheduler y arquitectura.** `sched.rs` expone niveles/pesos neutrales
+  (`DEFAULT_WEIGHT = 1024`, `PRIORITY_LEVELS = 40`,
+  `DEFAULT_PRIORITY_LEVEL = 20`, `default_weight_for_priority`,
+  `weight_for_priority`) y el hook `PriorityWeightHook`/
+  `set_priority_weight_hook`/`clear_priority_weight_hook`; `process/priority.rs`
+  guarda el nivel neutral por PID. La tabla CFS Linux y la traducción
+  nice/prioridad están en `abi-linux/src/dispatch/process/priority.rs`.
+  `kernel_core::arch` expone la fachada neutral `TaskFrame`, `USER_BASE`,
+  `USER_LIMIT` y helpers de frame/timer/tss, sin imports directos de
+  `arch::x86_64` en `services/src/process/**`. `process/vma.rs` expone
+  `ExecMapPolicyHook`/`set_exec_map_policy`/`clear_exec_map_policy` (y
+  `allows_write_execute_for`/`allows_write_execute`), que rechaza W+X por
+  defecto; `abi-linux` instala la regla Linux de anónimo privado.
 - **`rt_sigtimedwait` y signalfd.** `process/pending/signal_wait.rs` expone
   `SignalWaitInfo`, `SignalWaitWriter` y `set_signal_wait_writer`; `fd/signalfd.rs`
   expone `SignalfdEvent`, `set_signalfd_codec`, `signalfd_record_size` y
@@ -88,17 +112,45 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `SocketOptionKind`/`TimestampingFlags`/`DeviceName`, `AuxData`/`ReceivedAux`/
   `SocketRights` sin `cmsghdr`/`SCM_*`, `ShutdownHow`, `UnixAddr`/`Ipv4Addr`,
   `MAX_UNIX_PATH=108`, `MessageSocket`/`MessageProtocol`/`NetlinkOption`);
-  `kernel_net::network` expone el modelo neutral de enlaces/rutas/vecinos.
-  `kernel-fs::{procfs,sysfs,cgroup2,devfs,devpts}` son contenedores VFS
-  neutrales con hooks de raíz/catálogo (`set_root_hook`, `ProcIdentity`/
-  `set_proc_identity`, `DevPtsConventions`, `StaticLink`, `DevCatalog`,
-  snapshots sysfs/input/net/DRM/VT, hooks cgroup2) y fallbacks mínimos;
-  `abi-linux/src/linux_views/` implementa y registra las vistas Linux completas
-  (`/proc` + `/proc/sys`, `/sys` y uevent, cgroup2, catálogo fijo de
-  `/dev`/TPM/enlaces, `devpts`, `kmsg`) desde `linux_views::install()` en el
-  arranque temprano del perfil compat. El perfil nativo no carga semántica
-  Linux; los fallbacks mínimos de test se documentan en
-  `repos/fs/docs/estructura.md`.
+  `kernel_net::network` expone el modelo neutral de enlaces/rutas/vecinos
+  (`RouteProvider`, `RouteLink`/`Addr`/`Entry`/`Neighbor`/`Snapshot`, flags y
+  tablas semánticas) y `kernel_net::netlink::route` solo conserva estado y
+  proveedor sin wire ni `network/convert.rs`; la traducción Linux está en
+  `abi-linux/src/dispatch/net/netlink/route/linux.rs` y
+  `services/net/route.rs` convierte semánticamente. `kernel-fs::{procfs,sysfs,
+  cgroup2,devfs,devpts}` son contenedores VFS neutrales con hooks de
+  raíz/catálogo (`set_root_hook`, `ProcIdentity`/`set_proc_identity`,
+  `DevPtsConventions`, `StaticLink`, `DevCatalog`, snapshots sysfs/input/net/
+  DRM/VT, hooks cgroup2); los fallbacks de `sysfs` y `devfs` son neutrales
+  vacíos y las vistas Linux completas (`/proc` + `/proc/sys`, `/sys` y uevent,
+  cgroup2, catálogo fijo de `/dev`/TPM/enlaces, `devpts`, `kmsg`) se
+  implementan y registran desde `abi-linux/src/linux_views/` con
+  `linux_views::install()` en el arranque temprano del perfil compat. El
+  perfil nativo no carga semántica Linux; el catálogo de nodos Linux de host de
+  services vive solo en `vfs/state/test_support.rs` bajo
+  `cfg(test)`/`test-support`.
+- **VFS, montajes y descriptores.** `vfs/mount.rs` usa `MountRequest`/
+  `UmountRequest`/`MountFlags` neutrales y expone hooks
+  `set_virtual_mount_hook`/`set_unmount_hook`; `vfs/state.rs` expone
+  `set_root_layout_hook`; `vfs/permissions.rs` expone
+  `set_capability_gate_hook`/`set_mount_authorization_hook`/
+  `set_mknod_authorization_hook`; `vfs/mutate.rs` expone
+  `set_socket_node_mode_hook`. El layout Linux, los FS virtuales, el cleanup
+  cgroup/fscontext y la autorización viven en
+  `abi-linux/src/dispatch/fs/mount.rs`; `fd` expone `SealSet`/`SealCodec`
+  (`F_SEAL_*` en `abi-linux/src/dispatch/fs/fd_seals.rs`), `EventfdFlags`
+  (`EFD_*` en `abi-linux/src/dispatch/misc.rs`), `NamespaceKind` (`CLONE_NEW*`
+  en `abi-linux/src/dispatch/namespace.rs`), `fd_block_device` (`BLK*` en
+  `abi-linux/src/dispatch/io.rs`) y `Inode::is_terminal()` para clasificar
+  consola; el empaquetado wire de `getdents`/`dirent` está en
+  `abi-linux/src/dispatch/fs/io.rs`. Las direcciones pendientes de sockets usan
+  `PendingPeerAddress`/`PendingAddressWriter`/`set_pending_address_writer` en
+  `process/pending/complete.rs`, con codec Linux en
+  `abi-linux/src/dispatch/net.rs`. `kernel-fs::vfs::{device_number,device_parts}`
+  empaqueta `(major << 32) | minor` y `abi-linux/src/dispatch/fs/meta.rs`
+  convierte a `st_dev`/`st_rdev`; tmpfs usa `TMPFS_DEFAULT_ROOT_MODE = 0o755` y
+  el perfil Linux inyecta `mode=1777` en `sys_mount` cuando falta (`mount.rs`
+  de abi-linux).
 - **Consola, poll/select, SysV, klog y timer.** `console/terminal.rs` define
   `TerminalConfig`/`InputFlags`/`OutputFlags`/`LocalFlags`/`ControlChar(s)`/
   `WindowSize`/`FlushQueue`; `console.rs`/`pty.rs`/`console_io.rs` son
@@ -118,10 +170,21 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `timeout_from_timeval`/`timeout_to_timeval` en `sockopt_uapi.rs`.
 - **Input/DRM.** `services/input` expone `InputDeviceOps`/`InputEventCodec`/
   `InputIoctlHook` y emite `kernel_gfx::input::InputEvent` neutral;
-  `services/drm` expone `DrmIoctlHook`/`DrmEventCodec` sobre el modelo neutral
-  de `kernel-gfx`; la uAPI Linux (`input_event`, `EVIOC*`, `EV_*`, `drm_*`,
-  `DRM_IOCTL_*`, codecs y conversiones) vive en
-  `abi-linux/src/dispatch/io/{input,drm}/`.
+  `services/drm` expone `DrmIoctlHook`/`DrmEventCodec`, hooks neutrales
+  `set_file_open_hook`/`set_file_close_hook`/`set_vt_switch_hook` y
+  `set_node_numbers`/`node_numbers` sobre el modelo neutral de `kernel-gfx`.
+  Master/auth y permisos de render viven en
+  `abi-linux/src/dispatch/io/drm/master.rs`; `io::install_device_policy()`
+  (números de nodo, hooks de master/auth y firmware) se llama desde
+  `install_kernel_hooks()`. La uAPI Linux (`input_event`, `EVIOC*`, `EV_*`,
+  `drm_*`, `DRM_IOCTL_*`, codecs y conversiones) vive en
+  `abi-linux/src/dispatch/io/{input,drm}/`. El keymap ASCII/terminal se movió
+  de `kernel-gfx` a `console/keymap.rs` con tests; `input/evdev.rs` es solo
+  metadatos/capacidades neutrales. `drivers::firmware` tiene default neutral
+  sin raíces y `abi-linux/src/dispatch/io/input/firmware.rs` instala la
+  política Linux `/lib/firmware`/updates/sysfs; HID→evdev Linux está en
+  `abi-linux/src/dispatch/io/input/hid.rs`. Siguen en services las rutas
+  `dri/card0`/`dri/renderD128` y el formateo sysfs de conectores/DPMS.
 - **Exec e imágenes (`exec/image.rs`, `exec/stack.rs`, `exec/file.rs`, `dynamic/`).**
   `ImageFormat` (`parse` + `required_prefix`), `ImageInfo`/`ImageSegment`,
   `set_image_format_hook`, `parse_image_required`, `clear_image_format_hook`;
@@ -130,12 +193,15 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `build_with_profile`/`build_registered` y `size_registered`. El flujo
   `execve` resuelve VFS/initramfs, lee el intérprete por root/cwd, planifica
   ventanas, materializa páginas W^X y registra VMAs; sin hooks devuelve
-  `NotSupported`. El parseo/validación ELF64 Linux, `PT_INTERP`, prefijo de
+  `NotSupported`. El parseo/validación ELF64 Linux (`linux_elf.rs`), el plan
+  neutral `dynamic::plan_main_image(&ImageInfo)`, `PT_INTERP`, prefijo de
   ficheros grandes, `AT_*`/HWCAP/CLKTCK y la política de stack viven en
-  `abi-linux/src/dispatch/process/exec/`. Los límites genéricos de heap/probe
-  quedan en servicios; `PATH_MAX` se referencia desde
-  `kernel-fs::path::MAX_PATH_LEN` (4096) en `abi-linux`, y `BINPRM_BUF_SIZE`
-  (256) sigue en `exec_format.rs`.
+  `abi-linux/src/dispatch/process/exec/` y `exec_format.rs`; no quedan
+  `plan_main(&Elf64Header, ...)` ni `image_info_from_elf` en producción.
+  `ElfError` de `kernel-libs` sigue tipando errores de carga/mapeo en
+  `user`/`dynamic`. Los límites genéricos de heap/probe quedan en servicios;
+  `PATH_MAX` se referencia desde `kernel-fs::path::MAX_PATH_LEN` (4096) en
+  `abi-linux`, y `BINPRM_BUF_SIZE` (256) sigue en `exec_format.rs`.
 - **Cache de personalidad (`process/table.rs`).** `CURRENT_ABI: AtomicU16`
   (`AbiId::NATIVE` inicial) y `publish_current_abi(&ProcessTable)` se
   actualizan en `init`, `exec`, scheduler y tests; `set_current_abi_id`
@@ -218,7 +284,9 @@ delete) y helpers de reloj (`timespec_to_nanos`, `nanos_to_timespec`,
 usuario (`sys_getitimer`/`sys_setitimer`/`sys_alarm`/`sys_timer_*`) viven en
 `abi-linux/src/dispatch/time/{itimer.rs,posix.rs}`, y los timeouts de sockopt
 usan `Duration` con `timeout_from_timeval`/`timeout_to_timeval` en
-`sockopt_uapi.rs`. El scheduler usa `NICE_TO_WEIGHT` como política neutral.
+`sockopt_uapi.rs`. El scheduler usa pesos/niveles neutrales
+(`DEFAULT_WEIGHT`/`weight_for_priority` y `set_priority_weight_hook`); la tabla
+CFS Linux se instala desde `abi-linux/src/dispatch/process/priority.rs`.
 
 ### poll_support
 
@@ -282,44 +350,67 @@ hooks. `wake_msg_waiters`/`wake_sem_waiters` siguen en `process/pending.rs`.
 
 ## Deuda restante
 
-- Extraído de servicios en esta oleada: red netlink/uevent Linux y uAPI de
-  sockets (`sockopt_uapi.rs`, `cmsg.rs`, `unix_addr.rs`, `netlink_uapi.rs`,
-  `netlink/**`, `linux_errno`); DRM/input uAPI (`ioctl*` e `input/ioctl.rs`
-  eliminados); RLIMIT/`prlimit64`, seccomp, señales/frame, file caps/securebits/
-  exec privilege, formato de ejecución Linux, montajes/`fsconfig`/`at` flags,
-  vistas `/proc`/`/sys`/cgroup2/`/dev`/`/dev/pts`/`kmsg`, consola/termios/
-  ioctls, poll/select Linux, SysV IPC estado/uAPI, klog y marshalling Linux de
-  timers. Todo ello vive en `abi-linux`.
-- Superficies residuales documentadas:
-  - `kernel-services::proc_backend` es neutral (metadatos y hooks); las vistas
-    Linux completas viven en `abi-linux/src/linux_views/` y se instalan con
-    `linux_views::install()`. En `repos/fs` (`kernel-fs`) quedan la mecánica
-    VFS, los contratos de hooks y los fallbacks mínimos
-    (`repos/fs/src/sysfs/fallback.rs`, `repos/fs/src/devfs/catalog.rs`) para
-    tests embebidos/nativos; ~62 menciones residuales
-    (comentarios/fallback/hooks/tipo `Uevent`) están documentadas.
-  - `repos/services/src/fd/mount.rs` conserva comentarios/adaptadores residuales;
-    `repos/net/src/netlink/route.rs` mantiene el inventario neutral y la API
-    pública `kernel_net::network` (`network/convert.rs` traduce), mientras el
-    codec rtnetlink y `linux_errno` viven en
-    `repos/abi-linux/src/dispatch/net/`; `net/netlink_socket` expone
-    `MessageSocket`/`MessageProtocol`/`NetlinkOption` neutrales.
-  - `repos/services/src/dynamic/mod.rs` conserva el wrapper neutral
-    `dynamic::plan_main(&Elf64Header, &[u8])` y `ElfError` de `kernel-libs`
-    consumido por `repos/abi-linux/src/dispatch/mm.rs`, y los fixtures sintéticos
-    ELF de `exec::test_support` (solo feature `test-support`/tests).
-  - La semántica de `kernel-core` (política W^X y layout de entrada) es
-    configurable: `WriteExecutePolicy::{Strict,AllowUser}` (default de librería
-    `AllowUser` por compatibilidad de tests; el kernel nativo instala `Strict`)
-    y `SyscallEntryLayout` (`NEUTRAL_FMASK`, `set_entry_layout`).
-  - Los servidores/servicios KNA-1 nativos completos (`TASK_SPAWN`, handles IPC
-    transfer, VM shared/reserve/guard/parcial, timers con wait-queue,
-    `EVENT_WAIT` con polling/yield), el userland ring3 nativo, ARM/aarch64 y
-    microkernel son el siguiente gran bloque.
+- Extraído de servicios: red netlink/uevent/rtnetlink Linux y uAPI de sockets
+  (`sockopt_uapi.rs`, `cmsg.rs`, `unix_addr.rs`, `netlink_uapi.rs`,
+  `netlink/**`, `netlink/route/linux.rs`, `linux_errno`); DRM/input uAPI
+  (`ioctl*` e `input/ioctl.rs` eliminados), master/auth DRM y permisos de
+  render (`dispatch/io/drm/master.rs`), keymap a `console/keymap.rs` y
+  firmware Linux (`dispatch/io/input/firmware.rs`); ELF64 y formato de
+  ejecución (`dispatch/process/exec/linux_elf.rs`, `auxv.rs`,
+  `exec_format.rs`), tabla CFS y nice/prioridad
+  (`dispatch/process/priority.rs`), transiciones de credenciales
+  (`dispatch/cred.rs`) y truncado de `ProcessExitStatus`
+  (`dispatch/process.rs`); RLIMIT/`prlimit64`, seccomp, señales/frame, file
+  caps/securebits/exec privilege, montajes/`fsconfig`/`at` flags y hooks de
+  VFS Linux (`dispatch/fs/mount.rs`), vistas `/proc`/`/sys`/cgroup2/`/dev`/
+  `/dev/pts`/`kmsg`, consola/termios/ioctls, poll/select Linux, SysV IPC
+  estado/uAPI, klog y marshalling Linux de timers, ioctls `BLK*` y sellos
+  `F_SEAL_*`/`EFD_*`/`CLONE_NEW*`/direcciones pendientes. Todo ello vive en
+  `abi-linux`. `services/src/fd/dirent.rs` y el wire `getdents` ya no existen;
+  el empaquetado está en `abi-linux/src/dispatch/fs/io.rs`.
+- Superficies residuales documentadas (inventario honesto):
+  - Modelo POSIX de proceso en services: `setpgid`/`setsid` en
+    `process/session.rs` (`~85-170`), tty de sesión en `process/tty.rs`
+    (`~32-118`), semántica fork/clone en `process/fork.rs` (`~57,280`) y
+    nombres/comentarios `CLONE_NEWUTS` en `process/uts.rs`; la uAPI/flags
+    Linux y los codecs de frame/wait están en `abi-linux`. No se renombró toda
+    la API de proceso para no romper kernel/services/ABI.
+  - DAC de VFS: `vfs/permissions.rs` (`~197-245`) conserva comprobaciones de
+    owner/fsuid y capabilities neutrales de `kavrion-abi`; mount/mknod/
+    capability gate ya están en hooks. `fd/mount.rs` (`~291-333`) conserva la
+    validación de nombres de opciones tmpfs (`is_tmpfs_option`).
+  - Rutas/sysfs DRM: `drm/mod.rs` mantiene las rutas de nodo `dri/card0`/
+    `dri/renderD128` y `drm/sysfs_hooks.rs` el formateo de conectores/DPMS;
+    números, master/auth y VT ya están en `abi-linux`.
+  - `input/evdev.rs` mantiene el nombre interno `evdev` y metadatos de
+    capacidades (modelo neutral); no quedan layouts/ioctls Linux en services.
+  - `net/icmp_socket.rs` conserva la política/sysctl `ping_group_range`;
+    `process/uts.rs` conserva comentarios `CLONE_NEWUTS`; `fd/ops/meta.rs`
+    mantiene algún comentario residual (`/dev/ttyS0`).
+  - `vfs/state/test_support.rs` guarda el catálogo de nodos Linux de host solo
+    bajo `cfg(test)`/`test-support`; en producción el catálogo es vacío y las
+    vistas Linux completas se instalan desde `abi-linux/src/linux_views/`. Los
+    fallbacks `sysfs/fallback.rs` y `devfs/catalog.rs` de `kernel-fs` son
+    neutrales vacíos; `ninep/wire.rs` aísla la tabla de errores wire 9P2000.L
+    como contrato de protocolo documentado y `btrfs.rs` no tiene ABI de
+    userspace.
+  - `repos/abi-linux/abi-linux.toml` mantiene `signed=false`; `TASK_SPAWN` está
+    reservado (`NotSupported`) y `EVENT_WAIT` usa polling/`yield_current`.
+    Canales sin transferencia de handles, VM anónimo privado sin
+    SHARED/RESERVE/GUARD/parcial, FS solo ficheros regulares/directorios y
+    timers/reloj KNA con polling/yield son límites vigentes.
+  - `repos/core/src/policy.rs` usa `WriteExecutePolicy::Strict` por defecto;
+    `AllowUser` solo lo instala `abi-linux/src/linux_entry.rs`. La política
+    W+X de VMA de services es el hook neutral `set_exec_map_policy` que instala
+    `abi-linux`.
+  - `repos/tests/userland/linux/` concentra los fixtures Linux x86_64;
+    `build.sh` sin `KAVRION_ABI=linux`/`KAVRION_BUILD_LINUX_FIXTURES=1` sale
+    rc=2 por defecto. El compositor fixture define su uAPI DRM local.
 - `init.rs` mantiene el asignador de frames, la imagen initramfs/kernel y los
   helpers de espacio de direcciones usados por los servicios; `repos/kernel/src/init.rs`
   integra su inicialización con `kernel_services::init::with_frames` sin
-  statics duplicados y llama `abi_linux::dispatch::install_kernel_hooks()` y
+  statics duplicados y llama `abi_linux::linux_entry::install()`,
+  `abi_linux::dispatch::install_kernel_hooks()` y
   `abi_linux::linux_views::install()` en compat.
 
 ## Validación
@@ -332,6 +423,7 @@ cargo test -p kernel-services --all-targets --offline -- --test-threads=1
 cargo fmt -p kernel-services -p kavrion-abi
 ```
 
-Referencia local: **705 tests de librería** en verde y 33 tests en
-`kavrion-abi`; el total del workspace es 3006 passed / 0 failed / 1 ignored
-(validación 2026-12-29).
+Referencia local: **703 tests de librería** en verde y 33 tests en
+`kavrion-abi`; `abi-linux` suma **811** (50 contrato + 761 adaptador) y el
+total del workspace es **3067 passed / 0 failed / 1 ignored** (validación
+2026-12-29, commiteada y pusheada a `dev`, sin merge a `main`; sin QEMU/libvirt/ISO/E2E en esta pasada).

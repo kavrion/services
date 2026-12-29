@@ -57,7 +57,10 @@ mod signal_wait;
 mod tests;
 
 pub use accept::block_on_net_accept;
-pub use complete::complete_pending;
+pub use complete::{
+    PendingAddressWriter, PendingPeerAddress, clear_pending_address_writer, complete_pending,
+    pending_address_writer_registered, set_pending_address_writer,
+};
 pub use deadline::{IdleAction, idle_action, next_io_deadline, wait_until, wake_expired_io};
 pub use signal_wait::{
     SignalWaitInfo, SignalWaitWriter, complete_signal_wait, set_signal_wait_writer,

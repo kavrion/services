@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::mem::Frame;
 use kernel_core::user_space::{USER_HIGH_BASE, USER_HIGH_LIMIT};
 use kernel_core::{KernelError, KernelResult};

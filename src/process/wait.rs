@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+use kernel_core::arch::TaskFrame;
 use kernel_core::mem::Frame;
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
@@ -380,7 +380,7 @@ pub fn wait_in(
 pub fn complete_wait(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     status_ptr: u64,
     pid: i64,
     options: Wait4Options,
@@ -454,7 +454,7 @@ pub fn complete_wait(
 pub fn cancel_wait_for_signal(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
 ) -> bool {
     if !pending_deliverable(table, slot) {
         return false;

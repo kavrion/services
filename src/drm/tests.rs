@@ -8,6 +8,10 @@ use kernel_gfx::drm::DrmError;
 
 use super::*;
 
+const TEST_DRM_NODE_MAJOR: u32 = 240;
+const TEST_DRM_PRIMARY_MINOR: u32 = 3;
+const TEST_DRM_RENDER_NODE_MINOR: u32 = 40;
+
 fn setup() {
     crate::vfs::init().unwrap();
     crate::fd::fd_init(0).unwrap();
@@ -19,6 +23,10 @@ fn cleanup() {
     crate::fd::fd_init(0).unwrap();
     devfs::reset_char_devices();
     clear_ioctl_hook();
+    clear_file_open_hook();
+    clear_file_close_hook();
+    clear_vt_switch_hook();
+    clear_node_numbers();
 }
 
 #[test]
@@ -48,7 +56,6 @@ fn kernel_error_maps_every_drm_error() {
 fn test_hook(file: &file::DrmFile, request: u32, arg: u64) -> KernelResult<i64> {
     match request {
         1 => Ok(arg as i64),
-        2 if file.is_master() => Ok(2),
         3 if file.is_render() => Ok(3),
         _ => Err(KernelError::NotATerminal),
     }
@@ -58,8 +65,22 @@ fn test_hook(file: &file::DrmFile, request: u32, arg: u64) -> KernelResult<i64> 
 fn init_publishes_a_root_only_card_node() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
+    set_node_numbers(
+        TEST_DRM_NODE_MAJOR,
+        TEST_DRM_PRIMARY_MINOR,
+        TEST_DRM_RENDER_NODE_MINOR,
+    );
 
     init().unwrap();
+    let numbers = devfs::char_device_numbers();
+    assert!(numbers.iter().any(|(name, major, minor)| {
+        name == "dri/card0" && *major == TEST_DRM_NODE_MAJOR && *minor == TEST_DRM_PRIMARY_MINOR
+    }));
+    assert!(numbers.iter().any(|(name, major, minor)| {
+        name == "dri/renderD128"
+            && *major == TEST_DRM_NODE_MAJOR
+            && *minor == TEST_DRM_RENDER_NODE_MINOR
+    }));
     let metadata = crate::vfs::stat_path(CARD_DEVICE_PATH).unwrap();
     assert_eq!(metadata.mode, S_IFCHR | 0o600);
     assert_eq!(metadata.size, 0);
@@ -84,7 +105,6 @@ fn init_publishes_a_root_only_card_node() {
     set_ioctl_hook(test_hook);
     assert!(ioctl_hook_installed());
     assert_eq!(crate::fd::fd_char_ioctl(0, fd, 1, 9), Ok(Some(9)));
-    assert_eq!(crate::fd::fd_char_ioctl(0, fd, 2, 0), Ok(Some(2)));
     assert_eq!(
         crate::fd::fd_char_ioctl(0, fd, 0xdead_beef, 0),
         Err(KernelError::NotATerminal)
@@ -118,6 +138,11 @@ fn init_publishes_a_root_only_card_node() {
 fn init_is_idempotent_only_until_unregister() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
+    set_node_numbers(
+        TEST_DRM_NODE_MAJOR,
+        TEST_DRM_PRIMARY_MINOR,
+        TEST_DRM_RENDER_NODE_MINOR,
+    );
     init().unwrap();
     assert_eq!(init().err(), Some(KernelError::AlreadyExists));
     devfs::unregister_char_device("dri/card0").unwrap();
@@ -127,6 +152,89 @@ fn init_is_idempotent_only_until_unregister() {
         Some(KernelError::NotFound)
     );
     assert!(init().is_ok());
+    cleanup();
+}
+
+#[test]
+fn node_numbers_default_neutral_and_are_configurable() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup();
+    assert_eq!(node_numbers(), DrmNodeNumbers::NEUTRAL);
+    set_node_numbers(
+        TEST_DRM_NODE_MAJOR,
+        TEST_DRM_PRIMARY_MINOR,
+        TEST_DRM_RENDER_NODE_MINOR,
+    );
+    assert_eq!(
+        node_numbers(),
+        DrmNodeNumbers {
+            card_major: TEST_DRM_NODE_MAJOR,
+            card_minor: TEST_DRM_PRIMARY_MINOR,
+            render_minor: TEST_DRM_RENDER_NODE_MINOR,
+        }
+    );
+    cleanup();
+}
+
+#[test]
+fn file_lifecycle_hooks_receive_identity_and_render_flag() {
+    use alloc::vec::Vec;
+    use kernel_core::sync::SpinLock;
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup();
+    static OPEN: SpinLock<Vec<(usize, u64, bool)>> = SpinLock::new(Vec::new());
+    static CLOSE: SpinLock<Vec<(usize, u64, bool)>> = SpinLock::new(Vec::new());
+    fn on_open(backend_key: usize, file_id: u64, render: bool) {
+        OPEN.lock().push((backend_key, file_id, render));
+    }
+    fn on_close(backend_key: usize, file_id: u64, render: bool) {
+        CLOSE.lock().push((backend_key, file_id, render));
+    }
+    OPEN.lock().clear();
+    CLOSE.lock().clear();
+    set_file_open_hook(on_open);
+    set_file_close_hook(on_close);
+
+    let backend: Arc<dyn DrmBackendOps> = Arc::new(DrmBackend::new());
+    let card = file::DrmFile::new(Arc::clone(&backend));
+    let key = card.backend_key();
+    let card_id = card.file_id();
+    assert_eq!(*OPEN.lock(), [(key, card_id, false)]);
+    assert!(!card.is_render());
+    drop(card);
+    assert_eq!(*CLOSE.lock(), [(key, card_id, false)]);
+
+    let render = file::DrmFile::new_render(Arc::clone(&backend));
+    let render_id = render.file_id();
+    assert_eq!(
+        *OPEN.lock(),
+        [(key, card_id, false), (key, render_id, true)]
+    );
+    assert!(render.is_render());
+    drop(render);
+    assert_eq!(
+        *CLOSE.lock(),
+        [(key, card_id, false), (key, render_id, true)]
+    );
+    cleanup();
+}
+
+#[test]
+fn notify_vt_switch_invokes_the_installed_hook() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup();
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    fn on_vt_switch() {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    CALLS.store(0, Ordering::Relaxed);
+    set_vt_switch_hook(on_vt_switch);
+    notify_vt_switch();
+    notify_vt_switch();
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     cleanup();
 }
 

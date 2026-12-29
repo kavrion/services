@@ -19,6 +19,8 @@ use crate::fd::{
 };
 
 const TEST_RECORD: usize = 8;
+const TEST_EVENT_MAJOR: u32 = 200;
+const TEST_EVENT_MINOR_BASE: u32 = 30;
 
 fn test_encode(event: &InputEvent, _clock: TimestampClock, out: &mut [u8]) -> bool {
     if out.len() < TEST_RECORD {
@@ -82,6 +84,7 @@ fn install() {
 
 fn clear() {
     INPUTS.lock().clear();
+    clear_node_numbers();
 }
 
 fn push(event: InputEvent, sec: i64, usec: i64) {
@@ -198,7 +201,7 @@ fn poll_ready_reports_queued_events_and_respects_the_mask() {
 }
 
 #[test]
-fn split_monotonic_nanos_matches_evdev_timeval() {
+fn split_monotonic_nanos_matches_timeval() {
     assert_eq!(split_monotonic_nanos(0), (0, 0));
     assert_eq!(split_monotonic_nanos(1_000), (0, 1));
     assert_eq!(split_monotonic_nanos(1_500_000_000), (1, 500_000));
@@ -512,21 +515,47 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
             });
         }
     }
+    set_node_numbers(TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE);
+    assert_eq!(
+        node_numbers_for(0),
+        (TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE)
+    );
+    assert_eq!(
+        node_numbers_for(1),
+        (TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE + 1)
+    );
     kernel_fs::devfs::reset_char_devices();
+    let (major0, minor0) = node_numbers_for(0);
     kernel_fs::devfs::register_char_device(
         "input/event0",
-        INPUT_MAJOR,
-        INPUT_MINOR,
+        major0,
+        minor0,
         Arc::new(InputNode { device: 0 }),
     )
     .unwrap();
+    let (major1, minor1) = node_numbers_for(1);
     kernel_fs::devfs::register_char_device(
         "input/event1",
-        INPUT_MAJOR,
-        INPUT_MINOR + 1,
+        major1,
+        minor1,
         Arc::new(InputNode { device: 1 }),
     )
     .unwrap();
+    let numbers = kernel_fs::devfs::char_device_numbers();
+    assert!(
+        numbers
+            .iter()
+            .any(|(name, major, minor)| name == "input/event0"
+                && *major == TEST_EVENT_MAJOR
+                && *minor == TEST_EVENT_MINOR_BASE)
+    );
+    assert!(
+        numbers
+            .iter()
+            .any(|(name, major, minor)| name == "input/event1"
+                && *major == TEST_EVENT_MAJOR
+                && *minor == TEST_EVENT_MINOR_BASE + 1)
+    );
     let node0 = kernel_fs::devfs::char_device("input/event0").unwrap();
     let node1 = kernel_fs::devfs::char_device("input/event1").unwrap();
     assert!(node0.open().unwrap().is_some());
@@ -571,11 +600,13 @@ fn multiple_open_files_receive_independent_event_copies() {
             grab: None,
         });
     }
+    set_node_numbers(TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE);
     kernel_fs::devfs::reset_char_devices();
+    let (major, minor) = node_numbers_for(0);
     kernel_fs::devfs::register_char_device(
         "input/event0",
-        INPUT_MAJOR,
-        INPUT_MINOR,
+        major,
+        minor,
         Arc::new(InputNode { device: 0 }),
     )
     .unwrap();
@@ -611,6 +642,51 @@ fn multiple_open_files_receive_independent_event_copies() {
     kernel_fs::devfs::reset_char_devices();
     clear();
     clear_event_codec();
+}
+
+#[test]
+fn node_numbers_default_neutral_and_are_configurable() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    assert_eq!(node_numbers(), InputNodeNumbers::NEUTRAL);
+    set_node_numbers(TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE);
+    assert_eq!(
+        node_numbers(),
+        InputNodeNumbers {
+            major: TEST_EVENT_MAJOR,
+            minor_base: TEST_EVENT_MINOR_BASE,
+        }
+    );
+    assert_eq!(
+        node_numbers_for(4),
+        (TEST_EVENT_MAJOR, TEST_EVENT_MINOR_BASE + 4)
+    );
+    clear();
+    assert_eq!(node_numbers(), InputNodeNumbers::NEUTRAL);
+}
+
+#[test]
+fn console_routing_uses_neutral_keymap_and_modifier_state() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let mut state = EvdevState::new();
+    let a = InputEvent::new(EventType::Key, kernel_gfx::input::key::A, 1);
+    assert_eq!(
+        evdev::route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        Some(vec![b'a'])
+    );
+    let shift_press = InputEvent::new(EventType::Key, kernel_gfx::input::key::SHIFT_LEFT, 1);
+    assert_eq!(evdev::route_console_event(&shift_press, &mut state), None);
+    assert_eq!(
+        evdev::route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        Some(vec![b'A'])
+    );
+    let shift_release = InputEvent::new(EventType::Key, kernel_gfx::input::key::SHIFT_LEFT, 0);
+    assert_eq!(evdev::route_console_event(&shift_release, &mut state), None);
+    let up = InputEvent::new(EventType::Key, kernel_gfx::input::key::UP, 1);
+    assert_eq!(
+        evdev::route_console_event(&up, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        Some(b"\x1b[A".to_vec())
+    );
 }
 
 #[test]

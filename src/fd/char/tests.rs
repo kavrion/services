@@ -8,7 +8,7 @@ use kernel_core::KernelError;
 use kernel_fs::vfs::S_IFCHR;
 
 use crate::fd::{
-    Readiness, fd_access, fd_close, fd_close_all, fd_getdents, fd_init, fd_is_tty, fd_lseek,
+    Readiness, fd_access, fd_close, fd_close_all, fd_init, fd_is_tty, fd_lseek, fd_next_dir_entry,
     fd_open, fd_poll, fd_read, fd_stat, fd_write,
 };
 
@@ -71,7 +71,7 @@ fn dynamic_character_descriptors_route_read_write_ioctl_and_poll() {
         KernelError::NotSeekable
     );
     assert_eq!(
-        fd_getdents(SLOT, fd, &mut [0u8; 64]).unwrap_err(),
+        fd_next_dir_entry(SLOT, fd).unwrap_err(),
         KernelError::NotADirectory
     );
     assert!(matches!(

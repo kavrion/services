@@ -23,17 +23,14 @@
 //! - Post-exec recomputation without file privilege metadata keeps ambient and
 //!   inheritable, collapses permitted/effective to ambient, and keeps a full
 //!   bounding set for an identity that retains the authority shortcut.
-//! - The capability fixup of a UID change treats any transition of `uid` or
-//!   `euid` away from zero as leaving the special identity and drops ambient
-//!   whenever `euid` or `fsuid` leaves zero.
 //!
 //! Privilege-transition switches live in [`PrivilegePolicy`], a neutral
-//! semantic flag set. ABI personalities map their own wire bit layouts onto
-//! these flags in their adapter.
+//! semantic flag set. ABI personalities map their own wire bit layouts and
+//! identity-transition rules onto these neutral fields in their adapter.
 
 use core::sync::atomic::Ordering;
 
-use kavrion_abi::caps::{LAST_CAP, SETGID, SETUID};
+use kavrion_abi::caps::LAST_CAP;
 use kernel_core::{KernelError, KernelResult};
 
 use super::table::{INIT_OK, PROCESSES, ProcessTable, current_process, current_process_mut};
@@ -295,220 +292,6 @@ impl Credentials {
         self.caps.has_permitted(cap)
     }
 
-    /// Apply an identity change that sets the real, effective and saved UID.
-    ///
-    /// With `SETUID` (or the identity shortcut) the real, effective and saved
-    /// IDs move together. Without it only the effective ID may change, and
-    /// only to one of the current real/effective/saved IDs.
-    pub fn apply_setuid(&mut self, uid: u32) -> KernelResult<()> {
-        if uid == u32::MAX {
-            return Err(KernelError::InvalidArgument);
-        }
-        let old = *self;
-        if old.has_cap_effective(SETUID) {
-            self.uid = uid;
-            self.euid = uid;
-            self.suid = uid;
-        } else if uid == old.uid || uid == old.euid || uid == old.suid {
-            self.euid = uid;
-        } else {
-            return Err(KernelError::NotPermitted);
-        }
-        self.fsuid = self.euid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a group-ID change with the `SETGID` rules.
-    pub fn apply_setgid(&mut self, gid: u32) -> KernelResult<()> {
-        if gid == u32::MAX {
-            return Err(KernelError::InvalidArgument);
-        }
-        let old = *self;
-        if old.has_cap_effective(SETGID) {
-            self.gid = gid;
-            self.egid = gid;
-            self.sgid = gid;
-        } else if gid == old.gid || gid == old.egid || gid == old.sgid {
-            self.egid = gid;
-        } else {
-            return Err(KernelError::NotPermitted);
-        }
-        self.fsgid = self.egid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a split real/effective UID change; `None` means "leave unchanged".
-    pub fn apply_setreuid(&mut self, ruid: Option<u32>, euid: Option<u32>) -> KernelResult<()> {
-        let old = *self;
-        let privileged = old.has_cap_effective(SETUID);
-        if let Some(id) = ruid
-            && !privileged
-            && id != old.uid
-            && id != old.euid
-        {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = euid
-            && !privileged
-            && id != old.uid
-            && id != old.euid
-            && id != old.suid
-        {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = ruid {
-            self.uid = id;
-        }
-        if let Some(id) = euid {
-            self.euid = id;
-        }
-        if ruid.is_some() || euid.is_some_and(|id| id != old.uid) {
-            self.suid = self.euid;
-        }
-        self.fsuid = self.euid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a split real/effective GID change; `None` means "leave unchanged".
-    pub fn apply_setregid(&mut self, rgid: Option<u32>, egid: Option<u32>) -> KernelResult<()> {
-        let old = *self;
-        let privileged = old.has_cap_effective(SETGID);
-        if let Some(id) = rgid
-            && !privileged
-            && id != old.gid
-            && id != old.egid
-        {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = egid
-            && !privileged
-            && id != old.gid
-            && id != old.egid
-            && id != old.sgid
-        {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = rgid {
-            self.gid = id;
-        }
-        if let Some(id) = egid {
-            self.egid = id;
-        }
-        if rgid.is_some() || egid.is_some_and(|id| id != old.gid) {
-            self.sgid = self.egid;
-        }
-        self.fsgid = self.egid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a full real/effective/saved UID change; `None` means "leave unchanged".
-    pub fn apply_setresuid(
-        &mut self,
-        ruid: Option<u32>,
-        euid: Option<u32>,
-        suid: Option<u32>,
-    ) -> KernelResult<()> {
-        let old = *self;
-        if ruid.is_none() && euid.is_none() && suid.is_none() {
-            return Ok(());
-        }
-        let privileged = old.has_cap_effective(SETUID);
-        let outside = |id: Option<u32>| {
-            id.is_some_and(|id| id != old.uid && id != old.euid && id != old.suid)
-        };
-        if !privileged && (outside(ruid) || outside(euid) || outside(suid)) {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = ruid {
-            self.uid = id;
-        }
-        if let Some(id) = euid {
-            self.euid = id;
-        }
-        if let Some(id) = suid {
-            self.suid = id;
-        }
-        self.fsuid = self.euid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a full real/effective/saved GID change; `None` means "leave unchanged".
-    pub fn apply_setresgid(
-        &mut self,
-        rgid: Option<u32>,
-        egid: Option<u32>,
-        sgid: Option<u32>,
-    ) -> KernelResult<()> {
-        let old = *self;
-        if rgid.is_none() && egid.is_none() && sgid.is_none() {
-            return Ok(());
-        }
-        let privileged = old.has_cap_effective(SETGID);
-        let outside = |id: Option<u32>| {
-            id.is_some_and(|id| id != old.gid && id != old.egid && id != old.sgid)
-        };
-        if !privileged && (outside(rgid) || outside(egid) || outside(sgid)) {
-            return Err(KernelError::NotPermitted);
-        }
-        if let Some(id) = rgid {
-            self.gid = id;
-        }
-        if let Some(id) = egid {
-            self.egid = id;
-        }
-        if let Some(id) = sgid {
-            self.sgid = id;
-        }
-        self.fsgid = self.egid;
-        self.fixup_caps_after_uid_change(&old);
-        Ok(())
-    }
-
-    /// Apply a filesystem UID change and return the previous filesystem UID.
-    ///
-    /// Never fails: a value outside the allowed set (or the `u32::MAX`
-    /// sentinel) is ignored.
-    pub fn apply_setfsuid(&mut self, uid: u32) -> u32 {
-        let old_fsuid = self.fsuid;
-        if uid == u32::MAX {
-            return old_fsuid;
-        }
-        let allowed = uid == self.uid
-            || uid == self.euid
-            || uid == self.suid
-            || uid == self.fsuid
-            || self.has_cap_effective(SETUID);
-        if allowed && uid != self.fsuid {
-            self.fsuid = uid;
-            self.fixup_caps_after_fsuid_change(old_fsuid);
-        }
-        old_fsuid
-    }
-
-    /// Apply a filesystem GID change and return the previous filesystem GID.
-    ///
-    /// Never fails, with the same rules as [`Self::apply_setfsuid`].
-    pub fn apply_setfsgid(&mut self, gid: u32) -> u32 {
-        let old_fsgid = self.fsgid;
-        if gid == u32::MAX {
-            return old_fsgid;
-        }
-        let allowed = gid == self.gid
-            || gid == self.egid
-            || gid == self.sgid
-            || gid == self.fsgid
-            || self.has_cap_effective(SETGID);
-        if allowed && gid != self.fsgid {
-            self.fsgid = gid;
-        }
-        old_fsgid
-    }
-
     /// Recompute capability sets after a successful execution without file
     /// privilege metadata.
     ///
@@ -531,40 +314,6 @@ impl Credentials {
             self.caps.effective = ambient;
         }
         self.policy.clear_exec_flags();
-    }
-
-    /// Recompute capability sets after a UID/GID transition.
-    fn fixup_caps_after_uid_change(&mut self, old: &Credentials) {
-        if self.policy.freezes_id_fixup() {
-            return;
-        }
-        let keep = self.policy.retains_caps_on_id_change();
-        let left_root = (old.uid == 0 && self.uid != 0) || (old.euid == 0 && self.euid != 0);
-        if left_root && !keep {
-            self.caps.permitted = 0;
-            self.caps.effective = 0;
-        }
-        if old.euid == 0 && self.euid != 0 {
-            self.caps.effective = 0;
-        } else if old.euid != 0 && self.euid == 0 {
-            self.caps.effective = self.caps.permitted;
-        }
-        if (old.euid == 0 && self.euid != 0) || (old.fsuid == 0 && self.fsuid != 0) {
-            self.caps.ambient = 0;
-        }
-    }
-
-    /// Drop ambient when `fsuid` leaves zero.
-    ///
-    /// Only ambient state is cleared on this transition, the conservative
-    /// behaviour for the programs the rule protects.
-    fn fixup_caps_after_fsuid_change(&mut self, old_fsuid: u32) {
-        if self.policy.freezes_id_fixup() {
-            return;
-        }
-        if old_fsuid == 0 && self.fsuid != 0 {
-            self.caps.ambient = 0;
-        }
     }
 }
 

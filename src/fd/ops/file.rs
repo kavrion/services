@@ -9,14 +9,16 @@ use kernel_core::KernelError;
 use kernel_core::KernelResult;
 use kernel_fs::vfs::{FileType, S_IFREG};
 
-use super::super::table::{FdObject, FileObject, fd_insert, fd_object};
+use super::super::table::{
+    FdObject, FileObject, SealSet, decode_wire_seals, encode_wire_seals, fd_insert, fd_object,
+};
 
 /// Install an anonymous `memfd_create(2)` file in the descriptor table.
 ///
 /// The file is a private tmpfs inode that is never linked into a mount; the
 /// descriptor owns the only reference. It supports read/write/seek/truncate
 /// like a regular file, which is the surface systemd uses for its serialization
-/// memfds. `cloexec` mirrors `MFD_CLOEXEC`.
+/// memfds. `cloexec` marks the descriptor close-on-exec.
 pub fn fd_memfd_alloc(slot: usize, cloexec: bool, allow_sealing: bool) -> KernelResult<u64> {
     let filesystem = kernel_fs::Tmpfs::new();
     let inode = filesystem
@@ -37,12 +39,11 @@ pub fn fd_memfd_alloc(slot: usize, cloexec: bool, allow_sealing: bool) -> Kernel
 
 /// Truncate a regular file descriptor to `size` bytes.
 ///
-/// `O_PATH` references are `EBADF`; non-file and non-regular descriptors are
-/// `EINVAL`, and read-only descriptors are `EINVAL` as in Linux
-/// (`do_sys_ftruncate` checks `FMODE_WRITE`, not the inode mode bits again).
-/// Permission was enforced at open time, so a descriptor opened writable keeps
-/// working after `fchmod(fd, 0)` (the shm-pair pattern used by Wayland
-/// compositors and Mesa).
+/// Path-only references are `EBADF`; non-file and non-regular descriptors are
+/// `EINVAL`, and read-only descriptors are `EINVAL` (writability is checked on
+/// the open descriptor, not re-evaluated against inode mode bits). Permission
+/// was enforced at open time, so a descriptor opened writable keeps working
+/// after the mode is cleared.
 pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
@@ -56,10 +57,10 @@ pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let current = file.inode().size();
-    if size > current && file.seals() & super::super::table::F_SEAL_GROW != 0 {
+    if size > current && file.seals().contains(SealSet::GROW) {
         return Err(KernelError::NotPermitted);
     }
-    if size < current && file.seals() & super::super::table::F_SEAL_SHRINK != 0 {
+    if size < current && file.seals().contains(SealSet::SHRINK) {
         return Err(KernelError::NotPermitted);
     }
     let result = file.inode().truncate(size);
@@ -77,18 +78,20 @@ pub fn fd_truncate(slot: usize, fd: u64, size: u64) -> KernelResult<()> {
     result
 }
 
-/// `fallocate(fd, mode, offset, len)` for regular VFS files.
+/// `fallocate(fd, keep_size, offset, len)` for regular VFS files.
 ///
-/// The in-memory filesystems allocate on demand, so mode 0 only extends the
-/// file to `offset + len` with zeroed bytes when that is larger than the
-/// current size. `FALLOC_FL_KEEP_SIZE` is accepted as a validated no-op; any
-/// other mode is `EOPNOTSUPP`. Read-only, path-only and non-file descriptors
+/// The in-memory filesystems allocate on demand, so without `keep_size` the
+/// call only extends the file to `offset + len` with zeroed bytes when that is
+/// larger than the current size. With `keep_size` the range is validated
+/// without changing the size. Read-only, path-only and non-file descriptors
 /// return `EBADF`.
-pub fn fd_fallocate(slot: usize, fd: u64, mode: u32, offset: u64, len: u64) -> KernelResult<()> {
-    const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
-    if mode & !FALLOC_FL_KEEP_SIZE != 0 {
-        return Err(KernelError::OperationNotSupported);
-    }
+pub fn fd_fallocate(
+    slot: usize,
+    fd: u64,
+    keep_size: bool,
+    offset: u64,
+    len: u64,
+) -> KernelResult<()> {
     let end = offset.checked_add(len).ok_or(KernelError::FileTooLarge)?;
     if end > i64::MAX as u64 {
         return Err(KernelError::FileTooLarge);
@@ -104,7 +107,7 @@ pub fn fd_fallocate(slot: usize, fd: u64, mode: u32, offset: u64, len: u64) -> K
     if file.inode().file_type() != FileType::File {
         return Err(KernelError::BadHandle);
     }
-    if mode & FALLOC_FL_KEEP_SIZE != 0 {
+    if keep_size {
         return Ok(());
     }
     if end > file.inode().size() {
@@ -124,22 +127,33 @@ pub fn fd_fallocate(slot: usize, fd: u64, mode: u32, offset: u64, len: u64) -> K
     Ok(())
 }
 
-/// Add `F_SEAL_*` bits to a memfd descriptor.
-pub fn fd_add_seals(slot: usize, fd: u64, mask: u32) -> KernelResult<()> {
+/// Add neutral seals to a sealed file descriptor.
+pub fn fd_add_seals_set(slot: usize, fd: u64, seals: SealSet) -> KernelResult<()> {
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
     match &mut *entry {
-        FdObject::File(file) => file.add_seals(mask),
+        FdObject::File(file) => file.add_seals(seals),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
-/// Read the applied `F_SEAL_*` mask of a memfd descriptor.
-pub fn fd_get_seals(slot: usize, fd: u64) -> KernelResult<u32> {
+/// Read the applied neutral seal set of a sealed file descriptor.
+pub fn fd_get_seals_set(slot: usize, fd: u64) -> KernelResult<SealSet> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
     match &*entry {
         FdObject::File(file) => Ok(file.seals()),
         _ => Err(KernelError::InvalidArgument),
     }
+}
+
+/// Add an ABI-encoded seal mask to a sealed file descriptor.
+pub fn fd_add_seals(slot: usize, fd: u64, mask: u32) -> KernelResult<()> {
+    let seals = decode_wire_seals(mask)?;
+    fd_add_seals_set(slot, fd, seals)
+}
+
+/// Read the applied seals and encode them as an ABI wire mask.
+pub fn fd_get_seals(slot: usize, fd: u64) -> KernelResult<u32> {
+    Ok(encode_wire_seals(fd_get_seals_set(slot, fd)?))
 }

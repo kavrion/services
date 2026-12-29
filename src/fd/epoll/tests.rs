@@ -417,8 +417,8 @@ fn epoll_eventfd_counter_edges_are_per_registration() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
     let epfd = fd_epoll_create(SLOT, true).unwrap();
-    let first = crate::fd::fd_eventfd(SLOT, 0, 0).unwrap();
-    let second = crate::fd::fd_eventfd(SLOT, 0, 0).unwrap();
+    let first = crate::fd::fd_eventfd(SLOT, 0, crate::fd::EventfdFlags::NONE).unwrap();
+    let second = crate::fd::fd_eventfd(SLOT, 0, crate::fd::EventfdFlags::NONE).unwrap();
     let state = fd_epoll_state(SLOT, epfd).unwrap();
     fd_epoll_ctl(
         SLOT,

@@ -24,7 +24,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kernel_core::arch::x86_64::syscall::{current_frame, reset_frame_for_exec};
+use kernel_core::arch::{current_frame, reset_frame_for_exec};
 use kernel_core::mem::PAGE_SIZE;
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder};
 use kernel_core::sync::SpinLock;

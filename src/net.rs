@@ -27,9 +27,9 @@
 //! [`NetlinkSocket`] is the documented neutral message-socket service for
 //! inventory, control and device-event protocol roles: `bind` stores the
 //! neutral port/group address, group membership is tracked through typed
-//! options and the bounded queue exposes readiness. Linux protocol numbers,
-//! option identifiers, `sockaddr_nl` layouts, request handlers and device-event
-//! snapshots live in the ABI adapter (`abi-linux`), which installs them through
+//! options and the bounded queue exposes readiness. Compatibility protocol
+//! numbers, option identifiers, address layouts, request handlers and
+//! device-event snapshots live in the ABI adapter, which installs them through
 //! the neutral transport hooks.
 //!
 //! Socket options are stored as neutral [`SocketOption`]/[`SocketOptionValue`]
@@ -46,8 +46,9 @@ use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-// Neutral re-exports of the kernel-net API. Linux user ABI constants and wire
-// layouts live in `abi-linux`; the service surface only exposes neutral types.
+// Neutral re-exports of the kernel-net API. Compatibility user ABI constants
+// and wire layouts live in the ABI adapter; the service surface only exposes
+// neutral types.
 pub use kernel_net::{
     AddressFamily, ArpCache, ArpOperation, ArpPacket, DeviceType, DhcpClient, DhcpClientState,
     DhcpEvent, DhcpHeader, DhcpLease, DhcpMessage, DhcpMessageType, DhcpOptions, DhcpTimers,

@@ -130,8 +130,12 @@ fn unshare_isolates_slots_and_inherit_shares_cells() {
     reset_namespaces();
 }
 
+fn deny_mount_authorization() -> kernel_core::KernelResult<()> {
+    Err(kernel_core::KernelError::NotPermitted)
+}
+
 #[test]
-fn namespace_operations_require_sys_admin() {
+fn namespace_operations_follow_the_mount_authorization_hook() {
     let _vfs = crate::vfs::TEST_LOCK.lock();
     let _guard = UTS_TEST_LOCK.lock();
     let _table = TABLE_TEST_LOCK.lock();
@@ -141,6 +145,9 @@ fn namespace_operations_require_sys_admin() {
     test_support::set_credentials(0, nonroot());
     test_support::set_current(0);
 
+    // The neutral default has no capability policy; the hook enforces it.
+    assert!(set_current_hostname(b"allowed").is_ok());
+    crate::vfs::permissions::set_mount_authorization_hook(deny_mount_authorization);
     assert_eq!(
         set_current_hostname(b"denied"),
         Err(KernelError::NotPermitted)
@@ -152,7 +159,8 @@ fn namespace_operations_require_sys_admin() {
     assert_eq!(unshare_current(), Err(KernelError::NotPermitted));
     let reference = current_reference();
     assert_eq!(setns_current(&reference), Err(KernelError::NotPermitted));
-    assert_eq!(current_hostname(), b"kavrion");
+    crate::vfs::permissions::clear_mount_authorization_hook();
+    assert_eq!(current_hostname(), b"allowed");
 
     test_support::clear();
     reset_namespaces();

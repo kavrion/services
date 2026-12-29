@@ -5,13 +5,13 @@
 //! 1. [`backend`] defines the [`DrmBackendOps`] seam, the memory fallback and
 //!    the shared dumb-buffer/framebuffer bookkeeping.
 //! 2. [`file`] holds per-open handle ownership and implements [`CharDevice`].
-//! 3. [`file`] delegates raw ioctls to the ABI personality hook, which parses
-//!    the Linux uAPI and calls the typed operations.
+//! 3. [`file`] delegates raw ioctls to an ABI personality hook, which parses
+//!    its wire layout and calls the typed operations.
 //! 4. [`init`] probes the modern virtio-gpu device, selects virtio-gpu or the
 //!    memory backend and publishes `dri/card0` in devtmpfs.
 //!
-//! Both backends serve the same dumb-scanout uAPI. The guest frames behind a
-//! dumb buffer are the same frames the device reads through the attached
+//! Both backends serve the same dumb-scanout contract. The guest frames behind
+//! a dumb buffer are the same frames the device reads through the attached
 //! virtio-gpu backing, so `mmap` keeps working unchanged.
 //!
 //! `mmap` uses `handle << PAGE_SHIFT` offsets (with `0` accepted as the
@@ -47,12 +47,112 @@ use virtio::VirtioGpuBackend;
 pub const CARD_DEVICE_PATH: &str = "/dev/dri/card0";
 /// Devtmpfs render-node path published by [`init`].
 pub const RENDER_DEVICE_PATH: &str = "/dev/dri/renderD128";
-/// DRM major used by `card0`/`renderD128` (Linux `drm` major).
-pub const CARD_MAJOR: u32 = 226;
-/// `card0` minor.
-pub const CARD_MINOR: u32 = 0;
-/// First render-node minor (`128` for `renderD128`).
-pub const RENDER_MINOR: u32 = 128;
+
+/// Device numbers assigned to the primary and render DRM nodes.
+///
+/// The neutral default is `0:0`, leaving numbering to a personality or devfs
+/// policy installed before [`init`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmNodeNumbers {
+    pub card_major: u32,
+    pub card_minor: u32,
+    pub render_minor: u32,
+}
+
+impl DrmNodeNumbers {
+    pub const NEUTRAL: Self = Self {
+        card_major: 0,
+        card_minor: 0,
+        render_minor: 0,
+    };
+}
+
+static NODE_NUMBERS: kernel_core::sync::SpinLock<DrmNodeNumbers> =
+    kernel_core::sync::SpinLock::new(DrmNodeNumbers::NEUTRAL);
+
+/// Install the device numbers used for `card0` and its render node.
+pub fn set_node_numbers(card_major: u32, card_minor: u32, render_minor: u32) {
+    *NODE_NUMBERS.lock() = DrmNodeNumbers {
+        card_major,
+        card_minor,
+        render_minor,
+    };
+}
+
+/// Restore the neutral `0:0` node numbering (host tests).
+pub fn clear_node_numbers() {
+    *NODE_NUMBERS.lock() = DrmNodeNumbers::NEUTRAL;
+}
+
+/// Current DRM node numbering policy.
+pub fn node_numbers() -> DrmNodeNumbers {
+    *NODE_NUMBERS.lock()
+}
+
+/// Neutral per-open file lifecycle hook: `(backend_key, file_id, render)`.
+pub type DrmFileHook = fn(usize, u64, bool);
+
+/// Neutral hook invoked when the active console/VT changes.
+pub type DrmVtSwitchHook = fn();
+
+static FILE_OPEN_HOOK: kernel_core::sync::SpinLock<Option<DrmFileHook>> =
+    kernel_core::sync::SpinLock::new(None);
+static FILE_CLOSE_HOOK: kernel_core::sync::SpinLock<Option<DrmFileHook>> =
+    kernel_core::sync::SpinLock::new(None);
+static VT_SWITCH_HOOK: kernel_core::sync::SpinLock<Option<DrmVtSwitchHook>> =
+    kernel_core::sync::SpinLock::new(None);
+
+/// Install the hook notified when a DRM file description is created.
+pub fn set_file_open_hook(hook: DrmFileHook) {
+    *FILE_OPEN_HOOK.lock() = Some(hook);
+}
+
+/// Clear the DRM file-open hook (host tests).
+pub fn clear_file_open_hook() {
+    *FILE_OPEN_HOOK.lock() = None;
+}
+
+/// Install the hook notified when a DRM file description is closed.
+pub fn set_file_close_hook(hook: DrmFileHook) {
+    *FILE_CLOSE_HOOK.lock() = Some(hook);
+}
+
+/// Clear the DRM file-close hook (host tests).
+pub fn clear_file_close_hook() {
+    *FILE_CLOSE_HOOK.lock() = None;
+}
+
+/// Install the hook notified on VT switches.
+pub fn set_vt_switch_hook(hook: DrmVtSwitchHook) {
+    *VT_SWITCH_HOOK.lock() = Some(hook);
+}
+
+/// Clear the DRM VT-switch hook (host tests).
+pub fn clear_vt_switch_hook() {
+    *VT_SWITCH_HOOK.lock() = None;
+}
+
+/// Notify the installed hook that the active VT changed.
+pub fn notify_vt_switch() {
+    let hook = *VT_SWITCH_HOOK.lock();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(crate) fn file_opened(backend_key: usize, file_id: u64, render: bool) {
+    let hook = *FILE_OPEN_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(backend_key, file_id, render);
+    }
+}
+
+pub(crate) fn file_closed(backend_key: usize, file_id: u64, render: bool) {
+    let hook = *FILE_CLOSE_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(backend_key, file_id, render);
+    }
+}
 
 /// Publish `/dev/dri/card0` behind the selected backend.
 ///
@@ -65,12 +165,16 @@ pub const RENDER_MINOR: u32 = 128;
 pub fn init() -> KernelResult<()> {
     let backend = select_backend();
     log_kind(backend.kind());
+    let numbers = node_numbers();
     let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(Arc::clone(&backend)));
-    devfs::register_char_device("dri/card0", CARD_MAJOR, CARD_MINOR, node)?;
+    devfs::register_char_device("dri/card0", numbers.card_major, numbers.card_minor, node)?;
     let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(Arc::clone(&backend)));
-    if let Err(error) =
-        devfs::register_char_device("dri/renderD128", CARD_MAJOR, RENDER_MINOR, render)
-    {
+    if let Err(error) = devfs::register_char_device(
+        "dri/renderD128",
+        numbers.card_major,
+        numbers.render_minor,
+        render,
+    ) {
         let _ = devfs::unregister_char_device("dri/card0");
         return Err(error);
     }

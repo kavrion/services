@@ -4,7 +4,7 @@
 //! locates the xHCI function by PCI class (`0c:03:30`) on bus 0, maps BAR0
 //! through [`ActivePageTablesMapper`], allocates one contiguous DMA window for
 //! the controller, and runs the full reset/enumeration sequence in
-//! [`XhciController::start`]. A boot keyboard is published through the evdev
+//! [`XhciController::start`]. A boot keyboard is published through the input
 //! metadata read by [`super::init`].
 //!
 //! The controller is polled from [`crate::input::poll`]; MSI-X is optional:
@@ -48,7 +48,7 @@ const PCI_CLASS_USB: u8 = 0x03;
 const PCI_CLASS_XHCI: u8 = 0x30;
 /// Largest physical address representable by four-level paging.
 const MAX_PHYS_EXCLUSIVE: u64 = 1 << 52;
-/// evdev name reported for the fallback keyboard.
+/// Input node name reported for the fallback keyboard.
 const XHCI_NAME: &[u8] = b"xhci-kbd";
 /// MSI vector assigned to the xHCI controller (0x50 is e1000e, 0x51 NVMe).
 pub const XHCI_MSI_VECTOR: u8 = 0x52;
@@ -144,7 +144,7 @@ fn bar0(bars: &[Bar; 6]) -> KernelResult<(PhysAddr, u64)> {
     Ok((base, size))
 }
 
-/// Build the evdev metadata published for the xHCI keyboard.
+/// Build the input metadata published for the xHCI keyboard.
 fn input_info(ids: XhciIds) -> InputInfo {
     let mut info = InputInfo::new();
     info.set_name(XHCI_NAME);

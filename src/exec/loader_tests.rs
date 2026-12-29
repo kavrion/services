@@ -15,7 +15,7 @@ use crate::user::{
     USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_SIZE, USER_HIGH_STACK_TOP, USER_STACK_BOTTOM,
 };
 use alloc::string::String;
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
 use kernel_libs::elf::{EHDR_SIZE, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD};
 

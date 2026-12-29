@@ -11,7 +11,6 @@ use kernel_fs::vfs::{DirEntry, FileType, InodeRef, S_IFCHR, S_IFIFO, S_IFREG, S_
 use crate::pty::PtySide;
 use crate::vfs::Metadata;
 
-use super::super::dirent::{dirent_record_len, dirent64_record_len, pack_dirent, pack_dirent64};
 use super::super::pipe::{PipeReadEnd, PipeWriteEnd};
 use super::super::table::{FD_TABLES, FdObject, FileObject, fd_index, fd_object, table_mut};
 
@@ -84,21 +83,12 @@ pub fn fd_console_readable(slot: usize, fd: u64) -> bool {
     }
 }
 
-/// Whether `file` is one of the devtmpfs console/tty character nodes.
+/// Whether `file` is a devtmpfs console/tty character node.
 ///
-/// The path is checked by suffix because systemd runs chrooted and records
-/// `/mnt/dev/...` VFS paths. Mode bits cannot be used: udev changes
-/// `/dev/ttyS0` to `0660` (group `uucp`) and terminals must remain ttys.
+/// The inode itself reports terminal semantics; the descriptor layer does not
+/// depend on device names or permission bits.
 pub fn is_devfs_console_file(file: &FileObject) -> bool {
-    file.inode().file_type() == FileType::CharDevice
-        && file.path().is_some_and(|path| {
-            ["console", "tty", "tty0", "tty1", "ttyS0"]
-                .iter()
-                .any(|name| {
-                    path.strip_suffix(name)
-                        .is_some_and(|prefix| prefix.ends_with("/dev/"))
-                })
-        })
+    file.inode().file_type() == FileType::CharDevice && file.inode().is_terminal()
 }
 
 /// Whether the PTY descriptor behind `fd` is non-blocking.
@@ -172,31 +162,14 @@ pub fn blocking_char_read(
     }
 }
 
-/// Pack directory entries as Linux `struct linux_dirent64` records.
+/// Read the next directory entry at the descriptor cursor.
 ///
-/// The file offset is the index of the next entry to return, so consecutive
-/// calls continue where the previous one stopped. A short buffer returns the
-/// records that fit, or `EINVAL` when not even the first one fits. Console and
-/// pipe descriptors are `ENOTDIR`.
-pub fn fd_getdents(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents_impl(slot, fd, buffer, dirent64_record_len, pack_dirent64)
-}
-
-/// Pack directory entries as legacy Linux `struct linux_dirent` records.
-///
-/// Same cursor and short-buffer rules as [`fd_getdents`]; only the header
-/// layout changes (18 bytes, no `d_type`, eight-byte alignment).
-pub fn fd_getdents_classic(slot: usize, fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents_impl(slot, fd, buffer, dirent_record_len, pack_dirent)
-}
-
-fn fd_getdents_impl(
-    slot: usize,
-    fd: u64,
-    buffer: &mut [u8],
-    record_len: fn(usize) -> usize,
-    pack: fn(&mut [u8], &DirEntry, i64) -> KernelResult<()>,
-) -> KernelResult<usize> {
+/// The file offset is used as the next entry index and advances by one on each
+/// successful call, so consecutive calls walk the directory in order and a
+/// seek resets or moves the cursor. Console and pipe descriptors are
+/// `ENOTDIR`, path-only descriptors are `EBADF`, and the end of the directory
+/// returns `None`.
+pub fn fd_next_dir_entry(slot: usize, fd: u64) -> KernelResult<Option<DirEntry>> {
     let object = fd_object(slot, fd)?;
     let mut entry = object.lock();
     let FdObject::File(file) = &mut *entry else {
@@ -209,35 +182,13 @@ fn fd_getdents_impl(
         return Err(KernelError::NotADirectory);
     }
     let entries = file.inode().readdir()?;
-    let mut index = usize::try_from(file.offset()).map_err(|_| KernelError::Overflow)?;
-    if index >= entries.len() {
-        return Ok(0);
-    }
-
-    let mut written = 0;
-    while index < entries.len() {
-        let directory_entry = &entries[index];
-        let length = record_len(directory_entry.name.len());
-        let remaining = buffer.len().saturating_sub(written);
-        if length > remaining {
-            if written == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            break;
-        }
-        let next = i64::try_from(index + 1).map_err(|_| KernelError::Overflow)?;
-        pack(
-            &mut buffer[written..written + length],
-            directory_entry,
-            next,
-        )?;
-        written += length;
-        index += 1;
-    }
-
-    let offset = i64::try_from(index).map_err(|_| KernelError::Overflow)?;
-    file.seek(Off::new(offset), seek::SET)?;
-    Ok(written)
+    let index = usize::try_from(file.offset()).map_err(|_| KernelError::Overflow)?;
+    let Some(directory_entry) = entries.get(index).cloned() else {
+        return Ok(None);
+    };
+    let next = i64::try_from(index + 1).map_err(|_| KernelError::Overflow)?;
+    file.seek(Off::new(next), seek::SET)?;
+    Ok(Some(directory_entry))
 }
 
 /// Report metadata for an open descriptor.
@@ -505,7 +456,7 @@ pub fn fd_access(slot: usize, fd: u64) -> Option<(bool, bool)> {
 ///
 /// File descriptors carry the absolute path they were opened through when the
 /// VFS knows it; every other object maps to the synthetic filesystem that
-/// Linux reports for it (`pipefs`, `sockfs`, `anon_inodefs`, devtmpfs, devpts).
+/// Neutral filesystem class reported for it.
 pub enum FdFsClass {
     /// A VFS file with its recorded absolute path, if known.
     File(Option<String>),

@@ -3,17 +3,17 @@
 //! An outgoing rights payload keeps its references alive by cloning the
 //! shared `FdObject` handles from the sender table into an opaque payload
 //! carried by `kernel-net` with the message. No hidden sender descriptors are
-//! allocated, so passing descriptors does not consume sender table slots or
-//! depend on the sender's `RLIMIT_NOFILE` (matching Linux, which attaches
-//! `struct file` references).
+//! allocated, so attaching descriptor references does not consume sender
+//! table slots.
 //!
 //! Receiving installs the shared object references directly into the receiver
-//! table with [`fd_install_shared`], respecting the receiver's soft
-//! `RLIMIT_NOFILE`. The receiver gets the same open file description as the
-//! sender: socket options, `accept`/`listen`, address queries, peer
-//! credentials, `shutdown`, pipe ends and regular-file cursor/flags all work
-//! without a forwarding wrapper. Dropping a queued or truncated payload
-//! releases the references automatically.
+//! table with [`fd_install_shared`], which enforces the receiver's neutral
+//! descriptor-table capacity and soft descriptor limit. The receiver gets the
+//! same open file description as the sender: socket options,
+//! `accept`/`listen`, address queries, peer credentials, `shutdown`, pipe ends
+//! and regular-file cursor/flags all work without a forwarding wrapper.
+//! Dropping a queued or truncated payload releases the references
+//! automatically.
 //!
 //! The ABI adapter parses/encodes its descriptor-rights control message and
 //! hands the neutral [`SocketRights`] descriptor list to this module.
@@ -122,10 +122,9 @@ pub fn intake_rights(
 /// Receive up to `max_fds` descriptors into `receiver_slot`.
 ///
 /// Returns the installed descriptor numbers and whether at least one received
-/// descriptor could not be delivered (control truncation, receiver fd-table
-/// pressure or the receiver's soft `RLIMIT_NOFILE`). Undelivered references
-/// are dropped before returning, and the payloads are emptied so their later
-/// drop is a no-op.
+/// descriptor could not be delivered (control truncation or receiver
+/// descriptor-table limit pressure). Undelivered references are dropped before
+/// returning, and the payloads are emptied so their later drop is a no-op.
 pub fn deliver_rights(
     receiver_slot: usize,
     handles: &[Arc<dyn Any + Send + Sync>],
@@ -159,4 +158,38 @@ pub fn deliver_rights(
     }
     let truncated = installed.len() < total;
     (installed, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::test_support;
+    use kernel_core::task::TaskState;
+
+    #[test]
+    fn delivery_is_bounded_by_the_receiver_descriptor_limit() {
+        let _vfs = crate::vfs::TEST_LOCK.lock();
+        let _table = test_support::TABLE_TEST_LOCK.lock();
+        crate::vfs::init().unwrap();
+        test_support::clear();
+        test_support::install(0, 100, TaskState::Running);
+        test_support::install(1, 200, TaskState::Running);
+        test_support::set_current(0);
+        crate::fd::fd_close_all(0);
+        crate::fd::fd_close_all(1);
+        crate::fd::fd_init(0).unwrap();
+        crate::fd::fd_init(1).unwrap();
+        test_support::set_nofile_soft_limit(1, 4);
+
+        let rights = SocketRights::from_descriptors(alloc::vec![0, 1]);
+        let handles = intake_rights(0, &rights).unwrap();
+        let (installed, truncated) = deliver_rights(1, &handles, 8, false);
+        assert_eq!(installed, alloc::vec![3]);
+        assert!(truncated);
+
+        crate::fd::fd_close_all(1);
+        crate::fd::fd_close_all(0);
+        crate::fd::fd_init(0).unwrap();
+        test_support::clear();
+    }
 }

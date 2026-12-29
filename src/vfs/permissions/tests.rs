@@ -6,7 +6,13 @@ use kavrion_abi::types::Mode;
 use kernel_core::KernelError;
 use kernel_core::task::TaskState;
 use kernel_fs::mount::MountFlags;
-use kernel_fs::vfs::{S_IFCHR, S_IFMT};
+use kernel_fs::vfs::{S_IFBLK, S_IFCHR, S_IFMT};
+
+use crate::vfs::permissions::{
+    clear_capability_gate_hook, clear_mknod_authorization_hook, clear_mount_authorization_hook,
+    has_effective_cap, set_capability_gate_hook, set_mknod_authorization_hook,
+    set_mount_authorization_hook,
+};
 
 use crate::process::test_support;
 use crate::process::{CapabilitySets, Credentials};
@@ -100,6 +106,95 @@ fn make_dir(path: &str, mode: u32) {
     let _ = vfs::mkdir(path, Mode::new(mode));
 }
 
+fn test_mount_authorization() -> kernel_core::KernelResult<()> {
+    let creds = crate::process::current_credentials_or_root();
+    if creds.has_cap_effective(SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
+
+fn test_capability_gate(cap: u32) -> kernel_core::KernelResult<()> {
+    let creds = crate::process::current_credentials_or_root();
+    if creds.has_cap_effective(cap) {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
+
+fn test_mknod_authorization(mode: u32) -> kernel_core::KernelResult<()> {
+    let kind = mode & S_IFMT;
+    if (kind == S_IFCHR || kind == S_IFBLK) && !has_effective_cap(kavrion_abi::caps::MKNOD) {
+        return Err(KernelError::NotPermitted);
+    }
+    Ok(())
+}
+
+struct AuthorizationHooks;
+
+impl AuthorizationHooks {
+    fn install() -> Self {
+        set_mount_authorization_hook(test_mount_authorization);
+        set_capability_gate_hook(test_capability_gate);
+        set_mknod_authorization_hook(test_mknod_authorization);
+        Self
+    }
+}
+
+impl Drop for AuthorizationHooks {
+    fn drop(&mut self) {
+        clear_mount_authorization_hook();
+        clear_capability_gate_hook();
+        clear_mknod_authorization_hook();
+    }
+}
+
+#[test]
+fn neutral_authorization_defaults_accept_and_hooks_override() {
+    let _lock = TEST_LOCK.lock();
+    setup();
+    set_creds(credentials(1000, 1000, &[], &[]));
+    clear_mount_authorization_hook();
+    clear_capability_gate_hook();
+    clear_mknod_authorization_hook();
+    assert_eq!(
+        crate::vfs::permissions::require_mount_authorization(),
+        Ok(())
+    );
+    assert_eq!(crate::vfs::permissions::require_cap(SYS_ADMIN), Ok(()));
+    assert_eq!(
+        crate::vfs::permissions::check_mknod_mode(S_IFCHR | 0o600),
+        Ok(())
+    );
+
+    let hooks = AuthorizationHooks::install();
+    assert_eq!(
+        crate::vfs::permissions::require_mount_authorization(),
+        Err(KernelError::NotPermitted)
+    );
+    assert_eq!(
+        crate::vfs::permissions::require_sys_admin(),
+        Err(KernelError::NotPermitted)
+    );
+    assert_eq!(
+        crate::vfs::permissions::require_cap(SYS_ADMIN),
+        Err(KernelError::NotPermitted)
+    );
+    assert_eq!(
+        crate::vfs::permissions::check_mknod_mode(S_IFCHR | 0o600),
+        Err(KernelError::NotPermitted)
+    );
+    assert_eq!(crate::vfs::permissions::check_mknod_mode(0o010644), Ok(()));
+    drop(hooks);
+    assert_eq!(
+        crate::vfs::permissions::require_mount_authorization(),
+        Ok(())
+    );
+    cleanup();
+}
+
 #[test]
 fn mode_denial_root_bypass_and_dac_capabilities() {
     let _lock = TEST_LOCK.lock();
@@ -145,6 +240,7 @@ fn mode_denial_root_bypass_and_dac_capabilities() {
 #[test]
 fn create_mkdir_mknod_and_ownership_follow_credentials() {
     let _lock = TEST_LOCK.lock();
+    let _hooks = AuthorizationHooks::install();
     setup();
     make_dir("/perm-open", 0o777);
     set_creds(credentials(1000, 1000, &[], &[50]));
@@ -318,7 +414,7 @@ fn fd_operations_use_open_mode_and_survive_chmod_zero() {
         KernelError::InvalidArgument
     );
     assert_eq!(
-        crate::fd::fd_fallocate(0, ro, 0, 0, 4).unwrap_err(),
+        crate::fd::fd_fallocate(0, ro, false, 0, 4).unwrap_err(),
         KernelError::BadHandle
     );
     vfs::close(ro).unwrap();
@@ -335,7 +431,7 @@ fn fd_operations_use_open_mode_and_survive_chmod_zero() {
     crate::fd::fd_truncate(0, fd, 4).unwrap();
     assert_eq!(vfs::write(fd, b"data").unwrap(), 4);
     assert_eq!(crate::fd::fd_pwrite(0, fd, b"xy", 1).unwrap(), 2);
-    crate::fd::fd_fallocate(0, fd, 0, 0, 8).unwrap();
+    crate::fd::fd_fallocate(0, fd, false, 0, 8).unwrap();
     assert_eq!(crate::fd::fd_stat(0, fd).unwrap().size, 8);
     vfs::close(fd).unwrap();
     assert_eq!(
@@ -352,7 +448,7 @@ fn fd_operations_use_open_mode_and_survive_chmod_zero() {
     set_creds(credentials(1000, 1000, &[], &[]));
     assert_eq!(vfs::write(fd, b"open-granted").unwrap(), 12);
     crate::fd::fd_truncate(0, fd, 4).unwrap();
-    crate::fd::fd_fallocate(0, fd, 0, 0, 6).unwrap();
+    crate::fd::fd_fallocate(0, fd, false, 0, 6).unwrap();
     vfs::close(fd).unwrap();
     cleanup();
 }
@@ -363,7 +459,7 @@ fn default_tmpfs_mount_allows_unprivileged_shm_pair() {
     setup();
     set_creds(Credentials::root());
     make_dir("/perm-shm", 0o755);
-    vfs::mount_with_data("/perm-shm", "tmpfs", Some("tmpfs"), 0, "").unwrap();
+    vfs::mount_with_data("/perm-shm", "tmpfs", Some("tmpfs"), 0, "mode=1777").unwrap();
     set_creds(credentials(1000, 1000, &[], &[]));
     assert_eq!(
         vfs::stat_path("/perm-shm").unwrap().mode,
@@ -439,7 +535,8 @@ fn read_only_mount_erofs_wins_over_permission_checks() {
         KernelError::ReadOnlyFilesystem
     );
 
-    // Mount and unmount require SYS_ADMIN.
+    // Mount and unmount follow the installed authorization hook.
+    let hooks = AuthorizationHooks::install();
     assert_eq!(
         vfs::mount_with_request(
             "/perm-ro",
@@ -459,5 +556,6 @@ fn read_only_mount_erofs_wins_over_permission_checks() {
 
     set_creds(credentials(1000, 1000, &[SYS_ADMIN], &[]));
     vfs::umount("/perm-ro").unwrap();
+    drop(hooks);
     cleanup();
 }

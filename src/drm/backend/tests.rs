@@ -50,7 +50,6 @@ fn caps_ids_and_resources_match_the_mock_contract() {
         device.get_encoder(MOCK_ENCODER_ID).unwrap().id,
         MOCK_ENCODER_ID
     );
-    assert_eq!(device.get_magic(), MOCK_MAGIC);
 }
 
 #[test]

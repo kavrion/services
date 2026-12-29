@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
+use kernel_core::arch::{USER_BASE, USER_LIMIT};
 use kernel_core::mem::Frame;
 use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
@@ -69,7 +69,7 @@ fn fault_record(slot: usize, last_page: u64) {
 /// Kernel mapping changes still use the shooting-down path elsewhere.
 fn flush_fault_tlb(start: u64, end: u64) {
     #[cfg(not(any(test, feature = "test-support")))]
-    kernel_core::arch::x86_64::ipi::flush_local_range(start, end);
+    kernel_core::arch::flush_local_tlb_range(start, end);
     #[cfg(any(test, feature = "test-support"))]
     let _ = (start, end);
 }

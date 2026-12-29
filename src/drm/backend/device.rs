@@ -23,22 +23,6 @@ impl DrmDevice for DrmBackend {
         DrmBackend::get_cap(self, capability)
     }
 
-    fn set_master(&mut self) -> Result<(), DrmError> {
-        DrmBackend::acquire_master(self, 0)
-    }
-
-    fn drop_master(&mut self) -> Result<(), DrmError> {
-        DrmBackend::release_master(self, 0)
-    }
-
-    fn get_magic(&self) -> u32 {
-        DrmBackend::get_magic(self)
-    }
-
-    fn auth_magic(&mut self, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, 0, magic)
-    }
-
     fn dumb_limits(&self) -> DumbLimits {
         self.limits
     }
@@ -134,22 +118,6 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::unique_id(self)
     }
 
-    fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
-        DrmBackend::acquire_master(self, owner)
-    }
-
-    fn release_master(&self, owner: u64) -> Result<(), DrmError> {
-        DrmBackend::release_master(self, owner)
-    }
-
-    fn is_master(&self, owner: u64) -> bool {
-        DrmBackend::is_master(self, owner)
-    }
-
-    fn revoke_master(&self) {
-        DrmBackend::revoke_master(self);
-    }
-
     fn connector_dpms(&self) -> Dpms {
         DrmBackend::connector_dpms(self)
     }
@@ -164,14 +132,6 @@ impl DrmBackendOps for DrmBackend {
 
     fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError> {
         DrmBackend::set_gamma_ramp(self, ramp)
-    }
-
-    fn get_magic(&self) -> u32 {
-        DrmBackend::get_magic(self)
-    }
-
-    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
-        DrmBackend::auth_magic(self, owner, magic)
     }
 
     fn vblank_sequence(&self) -> u32 {

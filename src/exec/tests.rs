@@ -10,7 +10,7 @@ use super::file::read_executable_with_limit;
 use super::test_support;
 use super::test_support::{build_image, segment};
 use super::*;
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
 use kernel_libs::cpio::{CpioBuilder, DEFAULT_FILE_MODE, DEFAULT_SYMLINK_MODE};
 use kernel_libs::elf::{ET_DYN, ET_EXEC, PF_R, PF_X, PT_LOAD};

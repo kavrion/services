@@ -1,9 +1,9 @@
 //! Neutral input device operations, event codec and ABI ioctl hooks.
 //!
-//! The Linux evdev ioctl surface and event/abs wire layouts live in the
-//! `abi-linux` personality. It installs an [`InputEventCodec`] for
-//! `read`/`write` and an [`InputIoctlHook`] for `ioctl`, then drives the typed
-//! [`InputDeviceOps`] methods exposed by the service layer.
+//! The ABI personality owns its ioctl surface and event/abs wire layouts. It
+//! installs an [`InputEventCodec`] for `read`/`write` and an [`InputIoctlHook`]
+//! for `ioctl`, then drives the typed [`InputDeviceOps`] methods exposed by
+//! the service layer.
 
 use kernel_core::KernelResult;
 use kernel_core::sync::SpinLock;

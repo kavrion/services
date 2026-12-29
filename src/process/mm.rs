@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 
 use kernel_core::sync::SpinLock;
 
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags};
 use kernel_core::paging::IdentityPageMemory;
 use kernel_core::user_space::{self, USER_HIGH_BASE, USER_HIGH_LIMIT};
@@ -27,8 +27,8 @@ use super::mm_device::{DeviceMapGuard, materialize_device};
 use super::table::{INIT_OK, PROCESSES, mapping_target, resource_index};
 pub use super::vma::page_flags;
 use super::vma::{
-    Vma, VmaKind, VmaTable, allows_write_execute, file_sharing_policy, materialize_file,
-    release_vma, with_table,
+    Vma, VmaKind, VmaTable, allows_write_execute, allows_write_execute_for, file_sharing_policy,
+    materialize_file, release_vma, with_table,
 };
 
 mod cow;
@@ -237,9 +237,15 @@ fn validate_mmap(
         return Err(KernelError::InvalidArgument);
     }
     let anonymous = flags & MAP_ANONYMOUS != 0;
-    // Linux allows writable+executable anonymous private mappings for libffi,
-    // ctypes and JITs. File-backed and device mappings stay W^X-enforced.
-    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) && !anonymous {
+    let shared = flags & MAP_SHARED != 0;
+    let kind = if anonymous {
+        VmaKind::Anon
+    } else {
+        VmaKind::File
+    };
+    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
+        && !allows_write_execute_for(kind, shared)
+    {
         return Err(KernelError::InvalidArgument);
     }
     if anonymous {
@@ -285,9 +291,8 @@ fn validate_mmap(
 /// through pinned PTEs; private writable mappings keep private copies.
 /// `MAP_SHARED` writable file mappings are `EINVAL` unless the inode reports
 /// `kernel_fs::vfs::Inode::shared_writable`. Writability plus execution is
-/// accepted for anonymous private mappings (Linux ABI allowance for
-/// libffi/ctypes/JITs) and rejected with `EINVAL` for file and device
-/// mappings.
+/// delegated to the installed `process::vma` mapping policy; the neutral
+/// service default rejects it for every backing kind.
 ///
 /// A character-device descriptor that implements `mmap` accepts only
 /// `MAP_SHARED` and never `PROT_EXEC`; the driver supplies the physical pages
@@ -650,9 +655,9 @@ fn validate_mprotect(address: u64, length: u64, protection: u64) -> KernelResult
 /// that grants permissions. Shared file mappings of `shared_writable` inodes
 /// keep their pins and page sharing when write permission is enabled; other
 /// shared file mappings reject `PROT_WRITE` with `EINVAL`. Writable plus
-/// executable is accepted only when every covered VMA is anonymous private;
-/// file and device VMAs reject it with `EINVAL`. Low-window ranges keep the
-/// previous successful no-op behavior.
+/// executable is delegated to the installed `process::vma` mapping policy
+/// for every covered VMA; the neutral default rejects it with `EINVAL`.
+/// Low-window ranges keep the previous successful no-op behavior.
 pub fn mprotect(address: u64, length: u64, protection: u64) -> KernelResult<()> {
     let _mem = MEM_LOCK.lock();
     let Some(end) = validate_mprotect(address, length, protection)? else {
@@ -713,8 +718,7 @@ fn mprotect_request(
         return Err(KernelError::InvalidArgument);
     }
 
-    // Writable plus executable is allowed only for anonymous private VMAs
-    // (libffi/ctypes/JITs); file and device mappings stay W^X-enforced.
+    // Writable plus executable follows the installed mapping policy.
     if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC)
         && segments
             .iter()

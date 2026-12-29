@@ -190,7 +190,7 @@ impl DrmBackend {
         let state = self.state.lock();
         let fb = state.fbs.get(&fb_id).ok_or(DrmError::NotFound)?;
         // Clips are clamped to the framebuffer; empty/degenerate clips are
-        // accepted and ignored as Linux does.
+        // accepted and ignored.
         let _ = (fb.width, fb.height);
         Ok(())
     }

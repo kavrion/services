@@ -12,49 +12,25 @@ use kernel_fs::char::DeviceMapping;
 
 use super::table::{FdObject, fd_object};
 
-/// Route an ioctl to a block device descriptor (for example loop devices).
+/// Look up the block device and declared size behind a descriptor.
 ///
-/// Returns `Ok(None)` for non-block descriptors so the caller can continue
-/// with the terminal paths.
-pub fn fd_block_ioctl(slot: usize, fd: u64, request: u32, arg: u64) -> KernelResult<Option<i64>> {
-    const BLKROSET: u32 = 0x125d;
-    const BLKROGET: u32 = 0x125e;
-    const BLKRRPART: u32 = 0x125f;
-    const BLKGETSIZE: u32 = 0x1260;
-    const BLKFLSBUF: u32 = 0x1261;
-    const BLKSSZGET: u32 = 0x1268;
-    const BLKGETSIZE64: u32 = 0x8008_1272;
-    const BLKPBSZGET: u32 = 0x127b;
-
+/// Returns `Ok(None)` for non-block descriptors so an ABI layer can continue
+/// with its own request dispatch. Request numbers and user-memory copies stay
+/// in the ABI personality.
+pub fn fd_block_device(
+    slot: usize,
+    fd: u64,
+) -> KernelResult<Option<(Arc<dyn kernel_fs::block::BlockDevice>, u64)>> {
     let object = fd_object(slot, fd)?;
     let entry = object.lock();
-    let (device, size) = match &*entry {
-        FdObject::File(file) => match file.inode().block_device() {
-            Some(device) => (device, file.inode().size()),
-            None => return Ok(None),
-        },
-        _ => return Ok(None),
+    let result = match &*entry {
+        FdObject::File(file) => file
+            .inode()
+            .block_device()
+            .map(|device| (device, file.inode().size())),
+        _ => None,
     };
-    drop(entry);
-    let result = match request {
-        BLKGETSIZE64 => crate::user_mem::write_user::<u64>(arg, size).map(|()| 0),
-        BLKGETSIZE => {
-            let sectors = size / u64::from(kernel_fs::block::BLOCK_SIZE);
-            crate::user_mem::write_user::<u64>(arg, sectors).map(|()| 0)
-        }
-        BLKSSZGET | BLKPBSZGET => {
-            crate::user_mem::write_user::<u32>(arg, device.block_size()).map(|()| 0)
-        }
-        BLKROGET => {
-            let read_only = i32::from(!device.is_writable());
-            crate::user_mem::write_user::<i32>(arg, read_only).map(|()| 0)
-        }
-        BLKROSET => Ok(0),
-        BLKFLSBUF => device.flush().map(|()| 0),
-        BLKRRPART => device.ioctl(request, arg),
-        _ => device.ioctl(request, arg),
-    };
-    result.map(Some)
+    Ok(result)
 }
 
 /// Route an ioctl to a dynamic character device.

@@ -1,17 +1,18 @@
 //! Per-open DRM state for `/dev/dri/card0` and `/dev/dri/renderD128`.
 //!
-//! Linux keeps GEM dumb-buffer handles, framebuffer ids, client caps, the
-//! client name and the DRM event queue per DRM file description. The kernel
-//! node stores the shared backend plus an ownership set; the ioctl layer only
-//! accepts handles created through this descriptor, so two processes cannot
-//! destroy each other's buffers. `dup`/`fork` share the same [`DrmFile`]
-//! through the descriptor `Arc`, matching an open file description.
+//! Each DRM file description keeps its own GEM dumb-buffer handles,
+//! framebuffer ids, client caps, client name, DRM event queue and ownership
+//! set; the ioctl layer only accepts handles created through this descriptor,
+//! so two processes cannot destroy each other's buffers. `dup`/`fork` share
+//! the same [`DrmFile`] through the descriptor `Arc`, matching an open file
+//! description. Open and close lifecycle hooks expose `(backend_key, file_id,
+//! render)` to a personality that needs per-file state such as authorization.
 //!
-//! Closing the last descriptor removes framebuffers and user blobs, drops the
-//! file's GEM handle references and releases DRM master if this file held it.
-//! A buffer still referenced by a live user mapping is marked
-//! `destroy_on_unmap` instead; the backend frees its frames when the last VMA
-//! goes away, so a mapping keeps its pages valid after `close`.
+//! Closing the last descriptor removes framebuffers and user blobs and drops
+//! the file's GEM handle references. A buffer still referenced by a live user
+//! mapping is marked `destroy_on_unmap` instead; the backend frees its frames
+//! when the last VMA goes away, so a mapping keeps its pages valid after
+//! `close`.
 
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -90,7 +91,7 @@ impl DrmNode {
         }
     }
 
-    /// Render node (`renderD128`): GEM/dumb operations only, never master.
+    /// Render node (`renderD128`): GEM/dumb object operations only.
     pub fn new_render(backend: Arc<dyn DrmBackendOps>) -> Self {
         Self {
             backend,
@@ -114,6 +115,7 @@ impl CharDevice for DrmNode {
 pub struct DrmFile {
     backend: Arc<dyn DrmBackendOps>,
     id: u64,
+    backend_key: usize,
     render: bool,
     owned: SpinLock<OwnedHandles>,
     client: SpinLock<ClientState>,
@@ -121,57 +123,44 @@ pub struct DrmFile {
 }
 
 impl DrmFile {
-    /// Open the primary node; the first opener becomes DRM master if free.
+    /// Open the primary node.
     pub fn new(backend: Arc<dyn DrmBackendOps>) -> Self {
         Self::new_with_mode(backend, false)
     }
 
-    /// Open a render node; render files never become DRM master.
+    /// Open a render node.
     pub fn new_render(backend: Arc<dyn DrmBackendOps>) -> Self {
         Self::new_with_mode(backend, true)
     }
 
     fn new_with_mode(backend: Arc<dyn DrmBackendOps>, render: bool) -> Self {
         let id = allocate_file_id();
-        if !render {
-            // Linux grants master to the first opener of the primary node.
-            let _ = backend.acquire_master(id);
-        }
-        Self {
+        let backend_key = super::dma_buf::backend_key_of(&backend);
+        let file = Self {
             backend,
             id,
+            backend_key,
             render,
             owned: SpinLock::new(OwnedHandles::default()),
             client: SpinLock::new(ClientState::default()),
             events: SpinLock::new(EventQueue::new()),
-        }
+        };
+        super::file_opened(backend_key, id, render);
+        file
     }
 
     pub fn is_render(&self) -> bool {
         self.render
     }
 
-    pub fn is_master(&self) -> bool {
-        !self.render && self.backend.is_master(self.id)
+    /// Unique id of this open file description.
+    pub fn file_id(&self) -> u64 {
+        self.id
     }
 
     /// Stable identity of the shared backend instance.
     pub fn backend_key(&self) -> usize {
-        super::dma_buf::backend_key_of(&self.backend)
-    }
-
-    pub fn acquire_master(&self) -> Result<(), DrmError> {
-        if self.render {
-            return Err(DrmError::AccessDenied);
-        }
-        self.backend.acquire_master(self.id)
-    }
-
-    pub fn release_master(&self) -> Result<(), DrmError> {
-        if self.render {
-            return Err(DrmError::AccessDenied);
-        }
-        self.backend.release_master(self.id)
+        self.backend_key
     }
 
     pub fn version(&self) -> DriverVersion {
@@ -184,14 +173,6 @@ impl DrmFile {
 
     pub fn unique_id(&self) -> &'static str {
         self.backend.unique_id()
-    }
-
-    pub fn get_magic(&self) -> u32 {
-        self.backend.get_magic()
-    }
-
-    pub fn auth_magic(&self, magic: u32) -> Result<(), DrmError> {
-        self.backend.auth_magic(self.id, magic)
     }
 
     /// Create a syncobj owned by this file.
@@ -438,9 +419,7 @@ impl Drop for DrmFile {
         for handle in dumbs {
             let _ = self.backend.gem_release(handle);
         }
-        if !self.render && self.backend.is_master(self.id) {
-            let _ = self.backend.release_master(self.id);
-        }
+        super::file_closed(self.backend_key, self.id, self.render);
     }
 }
 

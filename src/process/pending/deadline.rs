@@ -7,8 +7,7 @@
 //! space. Tick-based deadlines (`Poll`/`Epoll`/`TimerfdRead`) and absolute
 //! monotonic nanosecond deadlines (futex, `rt_sigtimedwait`) are merged here.
 
-use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::timer;
+use kernel_core::arch::{monotonic_nanos, ticks};
 use kernel_core::irq;
 use kernel_core::task::TaskState;
 
@@ -24,7 +23,7 @@ use crate::process::table::ProcessTable;
 /// the same clock and tick sources as the timer hook.
 pub fn next_io_deadline(table: &ProcessTable) -> Option<u64> {
     let pending = PENDING.lock();
-    let now_ticks = timer::ticks();
+    let now_ticks = ticks();
     let now_ns = monotonic_nanos();
     let mut earliest = None;
     for (slot, entry) in pending.iter().enumerate() {
@@ -101,12 +100,12 @@ fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 /// Wake blocked waiters whose deadline has expired.
 ///
 /// Called from the timer hook and the idle loop with `PROCESSES` held.
-/// Tick-based deadlines compare against `timer::ticks()`; nanosecond deadlines
+/// Tick-based deadlines compare against `ticks()`; nanosecond deadlines
 /// compare against the calibrated monotonic clock. Completion rechecks the
 /// same condition before returning `ETIMEDOUT`/`EAGAIN` or events/0.
 pub fn wake_expired_io(table: &mut ProcessTable) {
     crate::fd::note_activity();
-    let now_ticks = timer::ticks();
+    let now_ticks = ticks();
     let now_ns = monotonic_nanos();
     let pending = PENDING.lock();
     for (slot, entry) in pending.iter().enumerate() {
@@ -212,7 +211,7 @@ pub fn idle_action(
 /// ring-0 frame and return through the hook without scheduling, but they still
 /// advance the tick counter used by the deadline.
 pub fn wait_until(deadline: u64) {
-    let now = timer::ticks();
+    let now = ticks();
     if now >= deadline {
         return;
     }

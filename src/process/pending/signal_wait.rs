@@ -7,8 +7,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kernel_core::KernelError;
+use kernel_core::arch::TaskFrame;
 use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
 use kernel_core::task::TaskState;
 
@@ -97,7 +97,7 @@ pub fn signal_wait_info(signal: u64, queued: Option<QueuedSiginfo>) -> SignalWai
 pub fn complete_signal_wait(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     mask: u64,
     info_ptr: u64,
     deadline_ns: Option<u64>,

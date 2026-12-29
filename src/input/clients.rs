@@ -1,4 +1,4 @@
-//! Per-open evdev client queues and device-event broadcast.
+//! Per-open input client queues and device-event broadcast.
 
 use alloc::sync::Arc;
 
@@ -9,11 +9,11 @@ use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 use super::EvdevState;
 use super::evdev::{self, observe_event_at, route_console_event};
 
-/// Per-open evdev client queue.
+/// Per-open input client queue.
 ///
-/// Linux delivers every device event to every open file description
-/// independently, so one reader (for example systemd-logind watching for power
-/// keys) never steals events from another.
+/// Every open file description receives its own copy of device events, so one
+/// reader (for example a session daemon watching for power keys) never steals
+/// events from another.
 pub struct ClientQueue {
     pub id: u64,
     pub queue: SpinLock<EventQueue>,

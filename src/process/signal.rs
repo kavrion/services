@@ -3,8 +3,8 @@
 use core::sync::atomic::Ordering;
 
 use kavrion_abi::caps::KILL as KILL_CAP;
+use kernel_core::arch::TaskFrame;
 use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
@@ -942,7 +942,7 @@ pub enum DeliveryOutcome {
 pub fn deliver_pending(
     table: &mut ProcessTable,
     index: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
 ) -> DeliveryOutcome {
     loop {
         let Some((pending, blocked, in_sigsuspend, old_mask, altstack)) = table

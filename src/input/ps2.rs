@@ -1,7 +1,7 @@
 //! Polling PS/2 (i8042) keyboard and mouse backend.
 //!
 //! One shared controller state demultiplexes keyboard and auxiliary bytes into
-//! separate decoded event queues consumed by the keyboard and pointer evdev
+//! separate decoded event queues consumed by the keyboard and pointer input
 //! devices. The controller is polled from [`crate::input::poll`]; no IRQ
 //! handler is required.
 
@@ -63,7 +63,7 @@ impl Ps2Shared {
     }
 }
 
-/// One PS/2 evdev device sharing the i8042 controller with its peer.
+/// One PS/2 input device sharing the i8042 controller with its peer.
 pub struct Ps2Input {
     shared: Arc<SpinLock<Ps2Shared>>,
     role: Ps2Role,

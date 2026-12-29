@@ -6,7 +6,8 @@
 //! wraps the `kernel-fs` permission helpers so every path and descriptor
 //! operation applies the same rules.
 
-use kavrion_abi::caps::{CHOWN, FOWNER, LAST_CAP, MKNOD, SYS_ADMIN};
+use kavrion_abi::caps::{CHOWN, FOWNER, LAST_CAP};
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::{
     AccessMode, Credentials as FsCredentials, Inode, InodeMeta, check_rename, check_sticky_delete,
@@ -31,22 +32,83 @@ pub fn current_fs_credentials() -> FsCredentials {
 }
 
 /// Whether the running process has the effective capability `cap`.
+///
+/// This is the neutral credential query used by the DAC mode-bit helpers; the
+/// capability numbers come from the neutral `kavrion_abi` contract.
 pub fn has_effective_cap(cap: u32) -> bool {
     crate::process::current_credentials_or_root().has_cap_effective(cap)
 }
 
-/// Require an effective capability, returning `NotPermitted` otherwise.
+/// Hook enforcing a neutral capability requirement for an ABI personality.
+pub type CapabilityGateHook = fn(u32) -> KernelResult<()>;
+
+static CAPABILITY_GATE_HOOK: SpinLock<Option<CapabilityGateHook>> = SpinLock::new(None);
+
+/// Install the ABI capability-gate policy.
+pub fn set_capability_gate_hook(hook: CapabilityGateHook) {
+    *CAPABILITY_GATE_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI capability-gate policy.
+pub fn clear_capability_gate_hook() {
+    *CAPABILITY_GATE_HOOK.lock() = None;
+}
+
+/// Require capability `cap` under the installed ABI policy.
+///
+/// The neutral default has no capability policy and accepts the request.
 pub fn require_cap(cap: u32) -> KernelResult<()> {
-    if has_effective_cap(cap) {
-        Ok(())
-    } else {
-        Err(KernelError::NotPermitted)
+    match *CAPABILITY_GATE_HOOK.lock() {
+        Some(hook) => hook(cap),
+        None => Ok(()),
     }
 }
 
-/// Require `SYS_ADMIN` for mount namespace administration.
+/// Hook enforcing the neutral mount authorization policy.
+pub type MountAuthorizationHook = fn() -> KernelResult<()>;
+
+static MOUNT_AUTHORIZATION_HOOK: SpinLock<Option<MountAuthorizationHook>> = SpinLock::new(None);
+
+/// Install the ABI mount/namespace authorization policy.
+pub fn set_mount_authorization_hook(hook: MountAuthorizationHook) {
+    *MOUNT_AUTHORIZATION_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI mount/namespace authorization policy.
+pub fn clear_mount_authorization_hook() {
+    *MOUNT_AUTHORIZATION_HOOK.lock() = None;
+}
+
+/// Require mount/namespace administration authorization under the installed
+/// ABI policy. The neutral default accepts the request.
+pub fn require_mount_authorization() -> KernelResult<()> {
+    match *MOUNT_AUTHORIZATION_HOOK.lock() {
+        Some(hook) => hook(),
+        None => Ok(()),
+    }
+}
+
+/// Require administrative authorization for namespace/mount operations.
+///
+/// Kept as a neutral alias for callers outside the mount service; the active
+/// ABI hook decides which capability (if any) is required.
 pub fn require_sys_admin() -> KernelResult<()> {
-    require_cap(SYS_ADMIN)
+    require_mount_authorization()
+}
+
+/// Hook enforcing the neutral mknod authorization policy for a mode word.
+pub type MknodAuthorizationHook = fn(u32) -> KernelResult<()>;
+
+static MKNOD_AUTHORIZATION_HOOK: SpinLock<Option<MknodAuthorizationHook>> = SpinLock::new(None);
+
+/// Install the ABI mknod authorization policy.
+pub fn set_mknod_authorization_hook(hook: MknodAuthorizationHook) {
+    *MKNOD_AUTHORIZATION_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI mknod authorization policy.
+pub fn clear_mknod_authorization_hook() {
+    *MKNOD_AUTHORIZATION_HOOK.lock() = None;
 }
 
 /// Filesystem IDs assigned to newly created inodes.
@@ -180,14 +242,15 @@ pub fn check_chown(
     Ok(())
 }
 
-/// Require `MKNOD` for device node creation.
+/// Require creation authorization for `mode` under the installed ABI policy.
+///
+/// The neutral default accepts every mode; an ABI personality may require a
+/// device-node capability for character or block nodes.
 pub fn check_mknod_mode(mode: u32) -> KernelResult<()> {
-    use kernel_fs::vfs::{S_IFBLK, S_IFCHR, S_IFMT};
-    let kind = mode & S_IFMT;
-    if kind == S_IFCHR || kind == S_IFBLK {
-        require_cap(MKNOD)?;
+    match *MKNOD_AUTHORIZATION_HOOK.lock() {
+        Some(hook) => hook(mode),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

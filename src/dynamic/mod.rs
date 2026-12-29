@@ -29,9 +29,8 @@
 //! window. A static PIE-like image without an interpreter uses the same
 //! placement policy with `base = 0` and its own entry point.
 
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
-use kernel_libs::elf::Elf64Header;
 
 use crate::exec::image::{ImageInfo, ImageKind};
 use crate::user::{
@@ -76,16 +75,6 @@ pub struct InterpPlan {
     pub bias: u64,
     /// Final entry point (`bias + entry`).
     pub entry: u64,
-}
-
-/// Compatibility wrapper for neutral ELF placement tests.
-///
-/// The Linux personality parses and validates images through its registered
-/// [`crate::exec::image::ImageFormat`]; this helper keeps the neutral ELF
-/// adapter usable with the `kernel-libs` parser.
-pub fn plan_main(header: &Elf64Header, elf: &[u8]) -> Option<MainPlan> {
-    let info = crate::exec::image::image_info_from_elf(header, elf)?;
-    plan_main_image(&info)
 }
 
 /// Compute the load bias, entry, break and program-header address for a

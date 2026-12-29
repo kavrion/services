@@ -37,7 +37,7 @@ fn next_cookie() -> u32 {
 static COOKIE: AtomicU32 = AtomicU32::new(0);
 
 /// Fast path for notification producers: return `true` after discarding any
-/// deferred cgroup paths when no watch can consume them.
+/// deferred notification paths when no watch can consume them.
 fn no_active_watches() -> bool {
     if has_active_watches() {
         return false;
@@ -76,9 +76,8 @@ fn normalized_path(path: &str) -> String {
     }
 }
 
-/// Emit a deferred `cgroup.events` change queued while a descriptor lock was
-/// held, then clear the queue. The caller must not hold descriptor or VFS
-/// locks.
+/// Emit deferred path notifications queued while a descriptor lock was held,
+/// then clear the queue. The caller must not hold descriptor or VFS locks.
 fn flush_pending_paths() {
     if !has_active_watches() {
         let _ = crate::vfs::take_pending_notify_paths();

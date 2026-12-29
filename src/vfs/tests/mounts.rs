@@ -4,24 +4,33 @@ use super::*;
 fn mount_rejects_unknown_filesystems_and_bad_targets() {
     let _guard = TEST_LOCK.lock();
     setup();
-    let _ = umount("/proc");
+    let _ = umount("/tmp");
+    mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
 
     assert_eq!(
-        mount("/proc", "nonesuch", "nonesuch", 0).unwrap_err(),
+        mount("/tmp", "nonesuch", "nonesuch", 0).unwrap_err(),
         KernelError::DeviceNotFound
     );
+    // ABI virtual filesystems are not selected by the neutral service.
+    for fstype in ["proc", "sysfs", "devpts", "cgroup2"] {
+        assert_eq!(
+            mount("/tmp", fstype, fstype, 0).unwrap_err(),
+            KernelError::DeviceNotFound
+        );
+    }
     assert_eq!(
         mount("proc", "proc", "proc", 0).unwrap_err(),
         KernelError::InvalidArgument
     );
     assert_eq!(
-        mount("/missing", "proc", "proc", 0).unwrap_err(),
+        mount("/missing", "tmpfs", "tmpfs", 0).unwrap_err(),
         KernelError::NotFound
     );
     assert_eq!(
-        mount("/hello.txt", "proc", "proc", 0).unwrap_err(),
+        mount("/hello.txt", "tmpfs", "tmpfs", 0).unwrap_err(),
         KernelError::NotADirectory
     );
+    umount("/tmp").unwrap();
 }
 
 #[test]
@@ -45,7 +54,7 @@ fn mount_tmpfs_and_apply_neutral_flags() {
         "",
     )
     .unwrap();
-    assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o1777);
+    assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o755);
     assert_eq!(
         VFS.lock()
             .mounts()
@@ -554,14 +563,18 @@ fn devtmpfs_exposes_registered_block_devices() {
         Mode::new(0o755),
     )
     .unwrap();
-    let mut buffer = [0u8; 1024];
-    let written = getdents64(dir, &mut buffer).unwrap();
-    let entries = parse_dirents(&buffer, written);
-    let entry = entries
-        .iter()
-        .find(|entry| entry.name == "vda1")
-        .unwrap_or_else(|| panic!("missing /dev/vda1"));
-    assert_eq!(entry.file_type, 6, "/dev/vda1 is not a block device");
+    let mut found = false;
+    while let Some(entry) = next_dir_entry(dir).unwrap() {
+        if entry.name == "vda1" {
+            assert_eq!(
+                entry.file_type,
+                kernel_fs::vfs::FileType::BlockDevice,
+                "/dev/vda1 is not a block device"
+            );
+            found = true;
+        }
+    }
+    assert!(found, "missing /dev/vda1");
     close(dir).unwrap();
 }
 
@@ -605,41 +618,39 @@ fn mount_ext4_resolves_sources_and_reports_errors() {
 }
 
 #[test]
-fn resolve_root_path_walks_a_cgroup_mount_behind_a_chroot_prefix() {
+fn resolve_root_path_walks_a_mount_behind_a_chroot_prefix() {
     let _guard = TEST_LOCK.lock();
     setup();
-    let _ = umount("/mnt/sys/fs/cgroup");
+    let _ = umount("/mnt/sys/fs/group");
     let _ = umount("/mnt");
     mount("/mnt", "tmpfs", "tmpfs", 0).unwrap();
     mkdir("/mnt/sys", Mode::new(0o755)).unwrap();
     mkdir("/mnt/sys/fs", Mode::new(0o755)).unwrap();
-    mkdir("/mnt/sys/fs/cgroup", Mode::new(0o755)).unwrap();
-    mount("/mnt/sys/fs/cgroup", "cgroup2", "cgroup2", 0).unwrap();
+    mkdir("/mnt/sys/fs/group", Mode::new(0o755)).unwrap();
+    mount("/mnt/sys/fs/group", "tmpfs", "tmpfs", 0).unwrap();
 
-    // systemd runs inside a chroot and resolves its cgroup names against the
-    // global mount; the result must stay anchored at the logical root.
-    let absolute = resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "init.scope", false).unwrap();
-    assert_eq!(absolute, "/mnt/sys/fs/cgroup/init.scope");
+    let absolute = resolve_root_path("/mnt", "/mnt/sys/fs/group", "init.scope", false).unwrap();
+    assert_eq!(absolute, "/mnt/sys/fs/group/init.scope");
     mkdir(&absolute, Mode::new(0o755)).unwrap();
     assert_eq!(stat_path(&absolute).unwrap().mode & 0o170000, 0o040000);
 
     let dir = open(
-        "/mnt/sys/fs/cgroup",
+        "/mnt/sys/fs/group",
         OpenFlags::PATH | OpenFlags::DIRECTORY,
         Mode::new(0o755),
     )
     .unwrap();
     assert_eq!(
         crate::fd::fd_dir_path(0, dir).unwrap(),
-        Some(String::from("/mnt/sys/fs/cgroup"))
+        Some(String::from("/mnt/sys/fs/group"))
     );
     assert_eq!(
-        resolve_root_path("/mnt", "/mnt/sys/fs/cgroup", "system.slice", false).unwrap(),
-        "/mnt/sys/fs/cgroup/system.slice"
+        resolve_root_path("/mnt", "/mnt/sys/fs/group", "system.slice", false).unwrap(),
+        "/mnt/sys/fs/group/system.slice"
     );
     close(dir).unwrap();
 
-    umount("/mnt/sys/fs/cgroup").unwrap();
+    umount("/mnt/sys/fs/group").unwrap();
     umount("/mnt").unwrap();
 }
 

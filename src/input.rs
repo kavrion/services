@@ -1,4 +1,4 @@
-//! Virtio-input / xHCI keyboard, pointer and the `/dev/input/eventN` evdev nodes.
+//! Virtio-input / xHCI keyboard, pointer and the `/dev/input/eventN` input nodes.
 //!
 //! [`init`] probes every modern virtio-pci input function `1af4:1052`,
 //! programs each event split queue over a contiguous DMA window, negotiates
@@ -7,11 +7,11 @@
 //! from the device configuration capability. When no virtio-input device is found (or every
 //! probe fails), the xHCI boot-keyboard fallback in [`xhci`] enumerates
 //! `qemu-xhci`/`usb-kbd` or a real xHCI controller and publishes a single
-//! keyboard node. Probed devices are classified from their evdev capability
+//! keyboard node. Probed devices are classified from their input capability
 //! bitmaps: the first keyboard is published as `/dev/input/event0` and the
 //! first pointer as `/dev/input/event1` (remaining devices follow up to
 //! [`MAX_INPUT_DEVICES`]); a single device keeps `/dev/input/event0` as before.
-//! Each node uses command major 13 and minor `64 + index` with mode `0600`; a
+//! Each node uses the configured [`InputNodeNumbers`] with mode `0600`; a
 //! missing or broken device leaves its node absent and the boot path intact.
 //!
 //! The driver is polled, not interrupt driven. [`poll`] drains completed event
@@ -22,12 +22,12 @@
 //! zero before it is queued; each open file selects the monotonic or realtime
 //! clock used by the ABI event codec.
 //!
-//! Each open descriptor gets its own [`InputFile`] bound to one evdev device,
+//! Each open descriptor gets its own [`InputFile`] bound to one input device,
 //! with a unique id for exclusive grab/ungrab and timestamp clock selection,
-//! while the device, event queue and metadata remain shared per node. The
-//! evdev ioctl surface supports version/ids/name/phys/uniq/properties,
-//! per-type bitmaps, ABS info, key/LED/switch state, grab/ungrab and clock
-//! selection.
+//! while the device, event queue and metadata remain shared per node. An ABI
+//! ioctl hook installed by the personality supports version/ids/name/phys/
+//! uniq/properties, per-type bitmaps, ABS info, key/LED/switch state,
+//! grab/ungrab and clock selection.
 //!
 //! Limits: at most [`MAX_INPUT_DEVICES`] virtio-input nodes, polling only, no
 //! repeat timer, no LED output queue, no force feedback, no multi-touch slots
@@ -79,11 +79,50 @@ pub mod test_support;
 use ops::{event_codec, ioctl_hook};
 use queue::ModernInputQueue;
 
-/// Linux input major.
-pub const INPUT_MAJOR: u32 = 13;
-/// `event0` minor; device `index` uses `INPUT_MINOR + index`.
-pub const INPUT_MINOR: u32 = 64;
-/// Maximum number of evdev nodes published (`event0`..`event7`).
+/// Device numbers assigned to the published input nodes.
+///
+/// The neutral default is `0:0`, leaving numbering to a personality or devfs
+/// policy installed before [`init`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputNodeNumbers {
+    pub major: u32,
+    pub minor_base: u32,
+}
+
+impl InputNodeNumbers {
+    pub const NEUTRAL: Self = Self {
+        major: 0,
+        minor_base: 0,
+    };
+}
+
+static NODE_NUMBERS: SpinLock<InputNodeNumbers> = SpinLock::new(InputNodeNumbers::NEUTRAL);
+
+/// Install the device numbers used for `event0`, `event1`, ... .
+pub fn set_node_numbers(major: u32, minor_base: u32) {
+    *NODE_NUMBERS.lock() = InputNodeNumbers { major, minor_base };
+}
+
+/// Restore the neutral `0:0` node numbering (host tests).
+pub fn clear_node_numbers() {
+    *NODE_NUMBERS.lock() = InputNodeNumbers::NEUTRAL;
+}
+
+/// Current input node numbering policy.
+pub fn node_numbers() -> InputNodeNumbers {
+    *NODE_NUMBERS.lock()
+}
+
+/// `(major, minor)` for the input node at `index`.
+pub fn node_numbers_for(index: usize) -> (u32, u32) {
+    let numbers = node_numbers();
+    (
+        numbers.major,
+        numbers.minor_base.saturating_add(index as u32),
+    )
+}
+
+/// Maximum number of input nodes published (`event0`..`event31`).
 pub const MAX_INPUT_DEVICES: usize = 32;
 /// Source id stored in every queued [`kernel_gfx::input::EventRecord`].
 const INPUT_WHO: u32 = 0;
@@ -115,7 +154,7 @@ enum Backend {
 }
 
 /// Global input state: optional backend, per-open client queues, metadata and
-/// evdev state.
+/// input state.
 struct Input {
     backend: Option<Backend>,
     queue: EventQueue,
@@ -140,7 +179,7 @@ impl Input {
     /// Drain every completed device buffer and broadcast it to all open
     /// per-file client queues.
     ///
-    /// Returns `true` when at least one evdev event was decoded. Transport
+    /// Returns `true` when at least one input event was decoded. Transport
     /// errors are swallowed after flushing the recycled descriptors: the next
     /// timer tick retries, and a permanently broken device simply stops
     /// producing events instead of spamming the console.
@@ -287,7 +326,7 @@ fn key_words(bytes: &[u8; evdev::KEY_BITS_BYTES]) -> [u64; evdev::KEY_BITS_BYTES
     words
 }
 
-/// Live evdev inventory served to `/sys/class/input/eventN`.
+/// Live input inventory served to `/sys/class/input/eventN`.
 fn sysfs_input_devices() -> Vec<kernel_fs::sysfs::InputDeviceInfo> {
     let guard = INPUTS.lock();
     guard
@@ -454,10 +493,10 @@ fn install_all(devices: Vec<(Backend, InputInfo)>) -> KernelResult<()> {
             console.write_str(name);
             console.write_str("\n");
         }
-        let minor = INPUT_MINOR.saturating_add(index as u32);
+        let (major, minor) = node_numbers_for(index);
         let name = format!("input/event{index}");
         let node: Arc<dyn CharDevice> = Arc::new(InputNode { device: index });
-        if let Err(error) = devfs::register_char_device(&name, INPUT_MAJOR, minor, node) {
+        if let Err(error) = devfs::register_char_device(&name, major, minor, node) {
             for rollback in 0..table.len() {
                 let _ = devfs::unregister_char_device(&format!("input/event{rollback}"));
             }
@@ -626,17 +665,17 @@ fn unregister_client(device: usize, file_id: u64) {
 
 /// Number of open `/dev/input/eventN` client descriptors.
 ///
-/// Polling PS/2/xHCI is pointless when no evdev client and no console waiter
+/// Polling PS/2/xHCI is pointless when no input client and no console waiter
 /// needs key events; the scheduler uses this to skip port-I/O polling while a
 /// long non-interactive job runs.
 static OPEN_INPUT_FILES: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether any evdev client descriptor is currently open.
+/// Whether any input client descriptor is currently open.
 pub fn open_files() -> usize {
     OPEN_INPUT_FILES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Per-open evdev file state: device index, unique id, timestamp clock.
+/// Per-open input file state: device index, unique id, timestamp clock.
 pub struct InputFile {
     device: usize,
     id: u64,

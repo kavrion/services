@@ -1,4 +1,4 @@
-//! Namespace descriptors (`/proc/.../ns/{mnt,uts}`) for `setns(2)`.
+//! Namespace descriptors (`/proc/.../ns/{mnt,uts}`) for namespace entry.
 
 use kernel_core::{KernelError, KernelResult};
 
@@ -6,10 +6,16 @@ use crate::vfs::NamespaceTarget;
 
 use super::table::{FdObject, fd_object};
 
-/// `CLONE_NEWNS`: mount namespace type accepted by `setns(2)`.
-pub const CLONE_NEWNS: u32 = 0x0002_0000;
-/// `CLONE_NEWUTS`: UTS namespace type accepted by `setns(2)`.
-pub const CLONE_NEWUTS: u32 = 0x0400_0000;
+/// Neutral namespace kind selector for namespace descriptor entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceKind {
+    /// Accept any supported namespace type.
+    Any,
+    /// Mount namespace.
+    Mount,
+    /// UTS namespace.
+    Uts,
+}
 
 /// A namespace descriptor opened from `/proc/.../ns/{mnt,uts}`.
 pub struct NamespaceFd {
@@ -30,31 +36,28 @@ impl NamespaceFd {
         self.target.id()
     }
 
-    fn accepts(&self, nstype: u32) -> bool {
+    fn accepts(&self, kind: NamespaceKind) -> bool {
         matches!(
-            (&self.target, nstype),
-            (_, 0)
-                | (NamespaceTarget::Mount(_), CLONE_NEWNS)
-                | (NamespaceTarget::Uts(_), CLONE_NEWUTS)
+            (&self.target, kind),
+            (_, NamespaceKind::Any)
+                | (NamespaceTarget::Mount(_), NamespaceKind::Mount)
+                | (NamespaceTarget::Uts(_), NamespaceKind::Uts)
         )
     }
 }
 
-/// `setns(fd, nstype)` for mount and UTS namespace descriptors.
+/// Enter the namespace referenced by a namespace descriptor.
 ///
-/// `nstype` must be `0` (any supported type), `CLONE_NEWNS` for a mount
-/// descriptor or `CLONE_NEWUTS` for a UTS descriptor; mismatched types and
-/// other namespace types return `EINVAL`. A descriptor that is not a
-/// namespace fd (or is closed) is rejected rather than silently accepted.
-pub fn fd_setns(slot: usize, fd: u64, nstype: u32) -> KernelResult<()> {
-    if !matches!(nstype, 0 | CLONE_NEWNS | CLONE_NEWUTS) {
-        return Err(KernelError::InvalidArgument);
-    }
+/// `kind` selects a mount or UTS namespace or accepts any supported type;
+/// mismatched kinds and unsupported namespace types return `InvalidArgument`.
+/// A descriptor that is not a namespace fd (or is closed) is rejected rather
+/// than silently accepted.
+pub fn fd_setns(slot: usize, fd: u64, kind: NamespaceKind) -> KernelResult<()> {
     let object = fd_object(slot, fd)?;
     let target = {
         let entry = object.lock();
         match &*entry {
-            FdObject::Namespace(namespace) if namespace.accepts(nstype) => namespace.target(),
+            FdObject::Namespace(namespace) if namespace.accepts(kind) => namespace.target(),
             _ => return Err(KernelError::InvalidArgument),
         }
     };

@@ -41,15 +41,95 @@ pub const FD_MAX: usize = 4096;
 
 const _: () = assert!(FD_MAX > 512);
 
-/// `F_SEAL_*` bits accepted by `F_ADD_SEALS`/`F_GET_SEALS`.
-pub const F_SEAL_SEAL: u32 = 0x1;
-pub const F_SEAL_SHRINK: u32 = 0x2;
-pub const F_SEAL_GROW: u32 = 0x4;
-pub const F_SEAL_WRITE: u32 = 0x8;
-pub const F_SEAL_FUTURE_WRITE: u32 = 0x10;
-/// Every seal bit defined on x86_64 Linux.
-pub const F_SEAL_ALL: u32 =
-    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+/// Neutral semantic seal flags for a sealed file description.
+///
+/// The numeric positions are internal to the service; ABI personalities
+/// translate their own wire seal masks to and from this set through
+/// [`set_seal_codec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SealSet(u32);
+
+impl SealSet {
+    /// No seals applied.
+    pub const NONE: Self = Self(0);
+    /// Reject any further seal additions.
+    pub const SEAL: Self = Self(1 << 0);
+    /// Reject shrinking the file.
+    pub const SHRINK: Self = Self(1 << 1);
+    /// Reject growing the file.
+    pub const GROW: Self = Self(1 << 2);
+    /// Reject writes through the descriptor.
+    pub const WRITE: Self = Self(1 << 3);
+    /// Reject writes opened after the seal was added.
+    pub const FUTURE_WRITE: Self = Self(1 << 4);
+    /// Every neutral seal bit.
+    pub const ALL: Self =
+        Self(Self::SEAL.0 | Self::SHRINK.0 | Self::GROW.0 | Self::WRITE.0 | Self::FUTURE_WRITE.0);
+
+    /// Build a seal set from internal bits, rejecting unknown bits.
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !Self::ALL.0 != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    /// Internal semantic bit mask.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit in `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Union of two seal sets.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Add the bits of `other`.
+    pub const fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// ABI codec translating a wire seal mask to and from [`SealSet`].
+#[derive(Clone, Copy)]
+pub struct SealCodec {
+    /// Decode an ABI wire mask; `None` rejects unknown bits.
+    pub decode: fn(u32) -> Option<SealSet>,
+    /// Encode a neutral seal set as the ABI wire mask.
+    pub encode: fn(SealSet) -> u32,
+}
+
+static SEAL_CODEC: SpinLock<Option<SealCodec>> = SpinLock::new(None);
+
+/// Install the ABI seal-mask codec.
+pub fn set_seal_codec(codec: SealCodec) {
+    *SEAL_CODEC.lock() = Some(codec);
+}
+
+/// Remove the ABI seal-mask codec.
+pub fn clear_seal_codec() {
+    *SEAL_CODEC.lock() = None;
+}
+
+pub(super) fn decode_wire_seals(mask: u32) -> KernelResult<SealSet> {
+    match *SEAL_CODEC.lock() {
+        Some(codec) => (codec.decode)(mask).ok_or(KernelError::InvalidArgument),
+        None => SealSet::from_bits(mask).ok_or(KernelError::InvalidArgument),
+    }
+}
+
+pub(super) fn encode_wire_seals(seals: SealSet) -> u32 {
+    match *SEAL_CODEC.lock() {
+        Some(codec) => (codec.encode)(seals),
+        None => seals.bits(),
+    }
+}
 
 /// An open file plus the path it was opened through.
 ///
@@ -69,10 +149,10 @@ pub struct FileObject {
     pub flock_owner: Option<u64>,
     /// Stable inode lock key recorded at open time, when derivable.
     pub flock_key: Option<CacheId>,
-    /// `memfd_create(MFD_ALLOW_SEALING)` descriptor: seals may be added.
+    /// Sealing is enabled for this memfd-style descriptor.
     pub allow_sealing: bool,
-    /// Applied `F_SEAL_*` mask.
-    pub seals: u32,
+    /// Applied neutral seal set.
+    pub seals: SealSet,
     /// `O_NONBLOCK` status flag stored on the open file description.
     pub nonblock: bool,
     /// Opaque per-open state stored for a special poll provider.
@@ -118,7 +198,7 @@ impl FileObject {
             flock_owner: None,
             flock_key: None,
             allow_sealing: false,
-            seals: 0,
+            seals: SealSet::NONE,
             nonblock: false,
             special_poll_state,
         }
@@ -169,23 +249,23 @@ impl FileObject {
         self.flock_key = Some(key);
     }
 
-    /// Applied `F_SEAL_*` mask.
-    pub fn seals(&self) -> u32 {
+    /// Applied neutral seal set.
+    pub fn seals(&self) -> SealSet {
         self.seals
     }
 
-    /// Add `F_SEAL_*` bits, following the memfd seal rules.
+    /// Add neutral `seals`, following the seal rules.
     ///
-    /// Files opened without `MFD_ALLOW_SEALING` are `EINVAL`; once
-    /// `F_SEAL_SEAL` is set every further request is `EPERM`.
-    pub fn add_seals(&mut self, mask: u32) -> KernelResult<()> {
-        if !self.allow_sealing || mask & !F_SEAL_ALL != 0 {
+    /// Files opened without sealing enabled are `EINVAL`; once `SEAL` is set
+    /// every further request is `EPERM`.
+    pub fn add_seals(&mut self, seals: SealSet) -> KernelResult<()> {
+        if !self.allow_sealing {
             return Err(KernelError::InvalidArgument);
         }
-        if self.seals & F_SEAL_SEAL != 0 {
+        if self.seals.contains(SealSet::SEAL) {
             return Err(KernelError::NotPermitted);
         }
-        self.seals |= mask;
+        self.seals.insert(seals);
         Ok(())
     }
 }
@@ -275,7 +355,7 @@ pub enum FdObject {
     FsContext(FsContext),
     /// Detached mount created by `fsmount(2)` or `open_tree(2)`.
     Mount(MountFd),
-    /// Mount namespace descriptor from `/proc/.../ns/mnt`.
+    /// Mount namespace descriptor.
     Namespace(NamespaceFd),
     /// DRM dma-buf descriptor exported through PRIME.
     DmaBuf(Arc<dyn DmaBufObject>),
@@ -421,9 +501,9 @@ pub fn fd_object(slot: usize, fd: u64) -> KernelResult<Arc<SpinLock<FdObject>>> 
 
 /// Whether `fd_a` and `fd_b` name the same open-file description in `slot`.
 ///
-/// Duplicates, `fork` copies and `SCM_RIGHTS` deliveries share the same
-/// `Arc<SpinLock<FdObject>>`, so pointer equality matches Linux's
-/// open-file-description comparison used by `kcmp(KCMP_FILE)`.
+/// Duplicates, `fork` copies and `fd_install_shared` deliveries share the
+/// same `Arc<SpinLock<FdObject>>`, so pointer equality identifies the shared
+/// open file description.
 pub fn same_open_file(slot: usize, fd_a: u64, fd_b: u64) -> KernelResult<bool> {
     let first = fd_object(slot, fd_a)?;
     let second = fd_object(slot, fd_b)?;
@@ -449,7 +529,7 @@ pub fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelResult<u
 /// Install an already-shared descriptor object in the lowest free slot of
 /// `slot`, respecting the process soft descriptor limit.
 ///
-/// `SCM_RIGHTS` delivery uses this to install the sender's shared object
+/// Cross-slot descriptor handoff uses this to install the shared object
 /// reference directly without duplicating a user-visible descriptor in the
 /// sender table.
 pub fn fd_install_shared(
@@ -558,11 +638,9 @@ mod tests {
             16
         );
         assert!(tail.iter().all(|byte| *byte == 0));
-        crate::fd::fd_add_seals(SLOT, fd, F_SEAL_GROW | F_SEAL_WRITE).unwrap();
-        assert_eq!(
-            crate::fd::fd_get_seals(SLOT, fd).unwrap(),
-            F_SEAL_GROW | F_SEAL_WRITE
-        );
+        let seals = SealSet::GROW.union(SealSet::WRITE);
+        crate::fd::fd_add_seals_set(SLOT, fd, seals).unwrap();
+        assert_eq!(crate::fd::fd_get_seals_set(SLOT, fd).unwrap(), seals);
         assert_eq!(
             crate::fd::fd_truncate(SLOT, fd, size + 1).unwrap_err(),
             KernelError::NotPermitted

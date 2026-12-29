@@ -2,15 +2,16 @@
 //!
 //! The bitmaps are word-rounded capability sets over the internal input code
 //! space (8 bytes for most types and 96 bytes for the key/button set up to
-//! `KEY_MAX = 0x2ff`). Linux uAPI layouts and ioctl requests live in the
-//! `abi-linux` personality; this module owns only the neutral model and device
+//! `KEY_MAX = 0x2ff`). Personality-specific layouts and ioctl requests live
+//! in their ABI crate; this module owns only the neutral model and device
 //! state.
 
 use kernel_drivers::virtio_input::VirtioInputDevIds;
 use kernel_gfx::input::{
-    BUTTON_CODE_BASE, EventType, InputEvent, KeySequence, abs as abs_code, button, key,
-    modifier_for_key, rel, terminal_key,
+    BUTTON_CODE_BASE, EventType, InputEvent, abs as abs_code, button, key, modifier_for_key, rel,
 };
+
+use crate::console::keymap::{KeySequence, terminal_key};
 
 /// Maximum key/button code tracked in [`InputInfo::key_bits`].
 pub const KEY_MAX: u16 = 0x2ff;
@@ -508,8 +509,9 @@ pub fn handle_output_event(event: &InputEvent, state: &mut EvdevState) -> bool {
 /// reader.
 ///
 /// Modifier presses update the per-device modifier state; non-modifier key
-/// presses and repeats map through the US keymap and terminal escape tables.
-/// Returns `None` when the event does not produce console input.
+/// presses and repeats map through the neutral console keymap and terminal
+/// escape tables. Returns `None` when the event does not produce console
+/// input.
 pub fn route_console_event(event: &InputEvent, state: &mut EvdevState) -> Option<KeySequence> {
     if event.kind != EventType::Key {
         return None;

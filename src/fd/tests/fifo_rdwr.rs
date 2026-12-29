@@ -9,7 +9,7 @@ use kernel_fs::vfs::{S_IFIFO, S_IFMT};
 
 use crate::fd::{
     EpollOp, Interest, PIPE_CAPACITY, Readiness, epoll_collect, fd_access, fd_close, fd_close_all,
-    fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_getdents, fd_init, fd_is_tty, fd_lseek,
+    fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_init, fd_is_tty, fd_lseek, fd_next_dir_entry,
     fd_open, fd_pipe_read, fd_pipe_write, fd_poll, fd_read, fd_set_status_flags, fd_stat,
     fd_status_flags, fd_write,
 };
@@ -55,7 +55,7 @@ fn fifo_rdwr_open_reads_writes_and_keeps_both_directions_alive() {
         KernelError::NotSeekable
     );
     assert_eq!(
-        fd_getdents(PARENT, fd, &mut [0u8; 64]).unwrap_err(),
+        fd_next_dir_entry(PARENT, fd).unwrap_err(),
         KernelError::NotADirectory
     );
 

@@ -1,7 +1,7 @@
 //! Host tests for copy-on-write address-space cloning.
 #![cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::frame::BitmapFrameAllocator;
 use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::paging::{IdentityPageMemory, PageTableEntry};

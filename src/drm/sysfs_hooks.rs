@@ -2,8 +2,9 @@
 //!
 //! `kernel-fs` cannot depend on `kernel`, so sysfs queries the live DRM
 //! backend through function-pointer hooks registered here from [`super::init`].
-//! The hooks also drive DRM master revocation when the active VT changes and
-//! publish the active VT number back to `/sys/class/tty/tty0/active`.
+//! The hooks also notify the neutral DRM VT-switch hook when the active VT
+//! changes and publish the active VT number back to
+//! `/sys/class/tty/tty0/active`.
 
 use alloc::format;
 use alloc::string::String;
@@ -27,10 +28,7 @@ pub fn install(backend: &Arc<dyn DrmBackendOps>) {
 }
 
 fn on_vt_switch(_active: u16) {
-    let backend = BACKEND.lock().clone();
-    if let Some(backend) = backend {
-        backend.revoke_master();
-    }
+    super::notify_vt_switch();
 }
 
 fn vt_active_hook() -> String {

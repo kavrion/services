@@ -141,22 +141,16 @@ fn closed_context_and_mount_cleanup_the_hidden_mount() {
 }
 
 #[test]
-fn fsopen_rejects_unknown_filesystems_and_flags() {
+fn fsopen_rejects_unknown_filesystems_without_abi_hook() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
-    // procfs is supported by the new mount API for systemd namespace setup.
-    let proc_fd = fd_fsopen(SLOT, "proc", false).unwrap();
-    fd_fsconfig(
-        SLOT,
-        proc_fd,
-        FsConfigCommand::SetString {
-            key: "hidepid",
-            value: "invisible",
-        },
-    )
-    .unwrap();
-    fd_fsconfig(SLOT, proc_fd, FsConfigCommand::Create).unwrap();
-    fd_close(SLOT, proc_fd).unwrap();
+    // ABI virtual filesystems require the ABI-installed context hook.
+    for fstype in ["proc", "sysfs"] {
+        assert_eq!(
+            fd_fsopen(SLOT, fstype, false).unwrap_err(),
+            KernelError::DeviceNotFound
+        );
+    }
     assert_eq!(
         fd_fsopen(SLOT, "ramfs", false).unwrap_err(),
         KernelError::DeviceNotFound

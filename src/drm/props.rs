@@ -2,9 +2,9 @@
 //!
 //! The property ids, names, ranges and enum descriptions follow the standard
 //! KMS property vocabulary so libdrm, wlroots and atomic clients can discover
-//! and drive the pipeline. Linux property flag bit values, fixed-width uAPI
-//! name fields and property-blob wire encodings live in the `abi-linux`
-//! personality, which serializes this neutral catalogue.
+//! and drive the pipeline. Personality-specific property flag bit values,
+//! fixed-width wire name fields and property-blob encodings live in the ABI
+//! layer, which serializes this neutral catalogue.
 
 use alloc::vec;
 use alloc::vec::Vec;

@@ -7,13 +7,10 @@ use alloc::vec::Vec;
 use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::{Mode, seek};
 use kernel_core::KernelError;
-use kernel_fs::vfs::{DirEntry, FileType, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
+use kernel_fs::vfs::{S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
 
 use crate::process::MAX_PROCESSES;
 
-use super::dirent::{
-    dirent_record_len, dirent_type, dirent64_record_len, pack_dirent, pack_dirent64,
-};
 use super::*;
 
 const HELLO: &[u8] = b"hello from tmpfs\n";
@@ -185,7 +182,7 @@ fn open_read_seek_getdents_and_close() {
     assert_eq!(&again[..read], HELLO);
     assert_eq!(fd_stat(PARENT, fd).unwrap().size, HELLO.len() as u64);
     assert_eq!(
-        fd_getdents(PARENT, fd, &mut buffer).unwrap_err(),
+        fd_next_dir_entry(PARENT, fd).unwrap_err(),
         KernelError::NotADirectory
     );
     fd_close(PARENT, fd).unwrap();
@@ -239,7 +236,7 @@ fn fd_inode_resolves_files_and_rejects_uncacheable_objects() {
 }
 
 #[test]
-fn getdents_packs_records_and_advances_the_offset() {
+fn directory_iteration_advances_the_offset_and_ends() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup(PARENT);
 
@@ -250,18 +247,19 @@ fn getdents_packs_records_and_advances_the_offset() {
         Mode::new(0o755),
     )
     .unwrap();
-    let mut buffer = [0u8; 1024];
-    let written = fd_getdents(PARENT, fd, &mut buffer).unwrap();
-    assert!(written > 0);
-    assert!(
-        buffer[..written]
-            .windows(9)
-            .any(|window| window == b"hello.txt")
-    );
-    assert_eq!(fd_getdents(PARENT, fd, &mut buffer).unwrap(), 0);
+    let mut names = Vec::new();
+    while let Some(entry) = fd_next_dir_entry(PARENT, fd).unwrap() {
+        names.push(entry.name);
+    }
+    assert!(names.iter().any(|name| name == "hello.txt"));
+    assert_eq!(fd_next_dir_entry(PARENT, fd).unwrap(), None);
     assert_eq!(
-        fd_getdents(PARENT, 0, &mut buffer).unwrap_err(),
+        fd_next_dir_entry(PARENT, 0).unwrap_err(),
         KernelError::NotADirectory
+    );
+    assert_eq!(
+        fd_next_dir_entry(PARENT, 63).unwrap_err(),
+        KernelError::BadHandle
     );
     fd_close_all(PARENT);
     fd_init(PARENT).unwrap();
@@ -327,84 +325,6 @@ fn invalid_slots_and_descriptors_are_rejected() {
     assert_eq!(
         fd_read(PARENT, FD_MAX as u64, &mut []).unwrap_err(),
         KernelError::BadHandle
-    );
-    fd_close_all(PARENT);
-    fd_init(PARENT).unwrap();
-}
-
-#[test]
-fn dirent_record_layout_is_aligned() {
-    assert_eq!(dirent64_record_len(1), 24);
-    assert_eq!(dirent64_record_len(8), 32);
-    assert_eq!(dirent_record_len(1), 24);
-    assert_eq!(dirent_record_len(8), 32);
-    assert_eq!(dirent_type(FileType::Dir), 4);
-    assert_eq!(dirent_type(FileType::File), 8);
-    let entry = DirEntry {
-        name: String::from("x"),
-        ino: kavrion_abi::types::Ino::new(7),
-        file_type: FileType::File,
-    };
-    let mut record = [0u8; 24];
-    pack_dirent64(&mut record, &entry, 3).unwrap();
-    assert_eq!(u64::from_le_bytes(record[0..8].try_into().unwrap()), 7);
-    assert_eq!(i64::from_le_bytes(record[8..16].try_into().unwrap()), 3);
-    assert_eq!(u16::from_le_bytes(record[16..18].try_into().unwrap()), 24);
-    assert_eq!(record[18], 8);
-    assert_eq!(&record[19..20], b"x");
-
-    let mut classic = [0u8; 24];
-    pack_dirent(&mut classic, &entry, 3).unwrap();
-    assert_eq!(u64::from_le_bytes(classic[0..8].try_into().unwrap()), 7);
-    assert_eq!(u64::from_le_bytes(classic[8..16].try_into().unwrap()), 3);
-    assert_eq!(u16::from_le_bytes(classic[16..18].try_into().unwrap()), 24);
-    assert_eq!(&classic[18..19], b"x");
-    assert_eq!(&classic[19..24], &[0u8; 5]);
-    let _: Vec<u8> = Vec::new();
-}
-
-#[test]
-fn classic_getdents_packs_the_same_entries() {
-    let _guard = crate::vfs::TEST_LOCK.lock();
-    setup(PARENT);
-
-    let fd = fd_open(
-        PARENT,
-        "/",
-        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
-        Mode::new(0o755),
-    )
-    .unwrap();
-    let mut buffer = [0u8; 1024];
-    let written = fd_getdents_classic(PARENT, fd, &mut buffer).unwrap();
-    assert!(written > 0);
-    let mut offset = 0;
-    let mut names = Vec::new();
-    while offset < written {
-        let ino = u64::from_le_bytes(buffer[offset..offset + 8].try_into().unwrap());
-        let next = u64::from_le_bytes(buffer[offset + 8..offset + 16].try_into().unwrap());
-        let reclen =
-            u16::from_le_bytes(buffer[offset + 16..offset + 18].try_into().unwrap()) as usize;
-        assert_eq!(reclen % DIRENT_ALIGN, 0);
-        assert!(reclen > DIRENT_HEADER);
-        let name_start = offset + DIRENT_HEADER;
-        let name_end = buffer[name_start..offset + reclen]
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap()
-            + name_start;
-        let name = core::str::from_utf8(&buffer[name_start..name_end]).unwrap();
-        assert!(ino > 0);
-        assert!(next > 0);
-        names.push(String::from(name));
-        offset += reclen;
-    }
-    assert_eq!(offset, written);
-    assert!(names.iter().any(|name| name == "hello.txt"));
-    assert_eq!(fd_getdents_classic(PARENT, fd, &mut buffer).unwrap(), 0);
-    assert_eq!(
-        fd_getdents_classic(PARENT, 0, &mut buffer).unwrap_err(),
-        KernelError::NotADirectory
     );
     fd_close_all(PARENT);
     fd_init(PARENT).unwrap();
@@ -513,7 +433,7 @@ fn pipe_read_write_eof_and_metadata() {
         KernelError::NotSeekable
     );
     assert_eq!(
-        fd_getdents(PARENT, read_fd, &mut [0u8; 64]).unwrap_err(),
+        fd_next_dir_entry(PARENT, read_fd).unwrap_err(),
         KernelError::NotADirectory
     );
     assert_eq!(
@@ -655,7 +575,7 @@ fn o_path_descriptors_reference_paths_without_io() {
         KernelError::BadHandle
     );
     assert_eq!(
-        fd_getdents(PARENT, file, &mut buffer).unwrap_err(),
+        fd_next_dir_entry(PARENT, file).unwrap_err(),
         KernelError::BadHandle
     );
     assert_eq!(
@@ -692,7 +612,7 @@ fn o_path_descriptors_reference_paths_without_io() {
     );
     assert_eq!(fd_stat(PARENT, dir).unwrap().mode & 0o170000, 0o040000);
     assert_eq!(
-        fd_getdents(PARENT, dir, &mut buffer).unwrap_err(),
+        fd_next_dir_entry(PARENT, dir).unwrap_err(),
         KernelError::BadHandle
     );
     assert!(fd_get_cloexec(PARENT, dir).unwrap());
@@ -972,10 +892,14 @@ fn memfd_alloc_reads_writes_and_truncates() {
     assert_eq!(fd_read(PARENT, fd, &mut tail).unwrap(), 4);
     assert_eq!(&tail[..4], b"seri");
 
-    // memfd seals: WRITE blocks further writes, SEAL blocks new seals, and
+    // Sealed files: WRITE blocks further writes, SEAL blocks new seals, and
     // SHRINK blocks truncation below the current size.
-    fd_add_seals(PARENT, fd, 0x0f).unwrap();
-    assert_eq!(fd_get_seals(PARENT, fd).unwrap(), 0x0f);
+    let seals = SealSet::SEAL
+        .union(SealSet::SHRINK)
+        .union(SealSet::GROW)
+        .union(SealSet::WRITE);
+    fd_add_seals_set(PARENT, fd, seals).unwrap();
+    assert_eq!(fd_get_seals_set(PARENT, fd).unwrap(), seals);
     assert_eq!(
         fd_write(PARENT, fd, b"x").unwrap_err(),
         KernelError::NotPermitted
@@ -985,7 +909,7 @@ fn memfd_alloc_reads_writes_and_truncates() {
         KernelError::NotPermitted
     );
     assert_eq!(
-        fd_add_seals(PARENT, fd, 0).unwrap_err(),
+        fd_add_seals_set(PARENT, fd, SealSet::NONE).unwrap_err(),
         KernelError::NotPermitted
     );
 
@@ -1012,38 +936,35 @@ fn fallocate_extends_regular_files_and_validates_modes() {
     .unwrap();
     assert_eq!(fd_stat(PARENT, fd).unwrap().size, 0);
 
-    // Mode 0 extends the file with zeroed bytes.
-    fd_fallocate(PARENT, fd, 0, 0, 16).unwrap();
+    // Without keep_size the file extends with zeroed bytes.
+    fd_fallocate(PARENT, fd, false, 0, 16).unwrap();
     assert_eq!(fd_stat(PARENT, fd).unwrap().size, 16);
     assert_eq!(fd_lseek(PARENT, fd, 0, seek::SET).unwrap(), 0);
     let mut zeros = [0xffu8; 16];
     assert_eq!(fd_read(PARENT, fd, &mut zeros).unwrap(), 16);
     assert_eq!(zeros, [0u8; 16]);
 
-    // FALLOC_FL_KEEP_SIZE validates the range without changing the size.
-    fd_fallocate(PARENT, fd, 0x1, 32, 8).unwrap();
+    // keep_size validates the range without changing the size.
+    fd_fallocate(PARENT, fd, true, 32, 8).unwrap();
     assert_eq!(fd_stat(PARENT, fd).unwrap().size, 16);
 
     // The service entry point reaches the same helper and validates offsets.
-    assert_eq!(fd_fallocate(PARENT, fd, 0, 0, 32), Ok(()));
+    assert_eq!(fd_fallocate(PARENT, fd, false, 0, 32), Ok(()));
     assert_eq!(fd_stat(PARENT, fd).unwrap().size, 32);
     assert_eq!(
-        fd_fallocate(PARENT, fd, 0, u64::MAX, 1),
+        fd_fallocate(PARENT, fd, false, u64::MAX, 1),
         Err(KernelError::FileTooLarge)
     );
 
-    assert_eq!(
-        fd_fallocate(PARENT, fd, 0x2, 0, 8).unwrap_err(),
-        KernelError::OperationNotSupported
-    );
+    assert_eq!(fd_fallocate(PARENT, fd, false, 0, 8), Ok(()));
     let read_only = fd_open(PARENT, "/hello.txt", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
     assert_eq!(
-        fd_fallocate(PARENT, read_only, 0, 0, 8).unwrap_err(),
+        fd_fallocate(PARENT, read_only, false, 0, 8).unwrap_err(),
         KernelError::BadHandle
     );
     let (read_end, write_end) = fd_pipe(PARENT, false, false).unwrap();
     assert_eq!(
-        fd_fallocate(PARENT, read_end, 0, 0, 8).unwrap_err(),
+        fd_fallocate(PARENT, read_end, false, 0, 8).unwrap_err(),
         KernelError::BadHandle
     );
 

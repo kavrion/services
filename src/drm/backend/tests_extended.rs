@@ -1,4 +1,4 @@
-//! Extended backend tests: master, properties, blobs, atomic and GEM sharing.
+//! Extended backend tests: properties, blobs, atomic and GEM sharing.
 
 use super::*;
 use alloc::sync::Arc;
@@ -54,21 +54,6 @@ fn caps_report_only_supported_features() {
         device.get_cap(Capability::CursorHeight),
         Ok(CapValue::Count(64))
     );
-}
-
-#[test]
-fn master_is_exclusive_and_releasable() {
-    let device = backend();
-    assert!(!device.is_master(1));
-    assert_eq!(device.acquire_master(1), Ok(()));
-    assert!(device.is_master(1));
-    assert_eq!(device.acquire_master(1), Ok(()));
-    assert_eq!(device.acquire_master(2), Err(DrmError::AccessDenied));
-    assert!(!device.is_master(2));
-    assert_eq!(device.release_master(2), Err(DrmError::AccessDenied));
-    assert_eq!(device.release_master(1), Ok(()));
-    assert_eq!(device.acquire_master(2), Ok(()));
-    assert!(device.is_master(2));
 }
 
 #[test]
@@ -173,7 +158,7 @@ fn add_fb2_accepts_linear_modifier_flag_and_ignores_unflagged_modifiers() {
     tiled.modifier[0] = FormatModifier(1);
     assert_eq!(device.add_fb2(tiled), Err(DrmError::InvalidArgument));
 
-    // Without the modifiers flag Linux ignores modifier[].
+    // Without the modifiers flag modifier[] is ignored.
     let mut ignored = base;
     ignored.modifier[0] = FormatModifier(1);
     device.add_fb2(ignored).unwrap();

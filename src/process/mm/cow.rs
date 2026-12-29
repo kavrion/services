@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
+use kernel_core::arch::{USER_BASE, USER_LIMIT};
 use kernel_core::frame::{BitmapFrameAllocator, MAX_FRAMES};
 use kernel_core::mem::Frame;
 use kernel_core::paging::{FrameMemory, IdentityPageMemory, PageTableEntry, PageTableMemory};

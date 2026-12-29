@@ -5,6 +5,7 @@
 //! and [`WindowSize`]. The Linux `termios`/`winsize` encoding and numeric
 //! ioctl values live in the `abi-linux` personality.
 
+pub mod keymap;
 pub mod klog;
 #[cfg(test)]
 mod pty_tests;

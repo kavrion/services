@@ -27,8 +27,8 @@ use kernel_gfx::drm::{
     BlobData, CapValue, Capability, ConnectionState, ConnectorInfo, ConnectorType, CrtcState,
     DisplayFormat, DisplayMode, Dpms, DriverVersion, DrmDevice, DrmError, DumbBuffer, DumbLimits,
     EncoderInfo, EncoderType, FormatModifier, FramebufferDesc, FramebufferDesc2, FramebufferFlags,
-    MAX_DUMB_HEIGHT, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC,
-    PageFlip, PageFlipFlags, ResourceInfo, ScanoutInfo, SetCrtcRequest, VblankKind, VblankReply,
+    MAX_DUMB_HEIGHT, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, PageFlip,
+    PageFlipFlags, ResourceInfo, ScanoutInfo, SetCrtcRequest, VblankKind, VblankReply,
     VblankRequest,
 };
 
@@ -107,44 +107,6 @@ impl DrmBackend {
         "kavrion:card0"
     }
 
-    /// Claim DRM master for `owner`; fails with `EACCES` if another file holds it.
-    pub fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
-        let mut state = self.state.lock();
-        match state.master {
-            Some(current) if current == owner => Ok(()),
-            Some(_) => Err(DrmError::AccessDenied),
-            None => {
-                state.master = Some(owner);
-                Ok(())
-            }
-        }
-    }
-
-    /// Release DRM master held by `owner`.
-    pub fn release_master(&self, owner: u64) -> Result<(), DrmError> {
-        let mut state = self.state.lock();
-        match state.master {
-            Some(current) if current == owner => {
-                state.master = None;
-                Ok(())
-            }
-            _ => Err(DrmError::AccessDenied),
-        }
-    }
-
-    /// Whether `owner` currently holds DRM master.
-    pub fn is_master(&self, owner: u64) -> bool {
-        self.state.lock().master == Some(owner)
-    }
-
-    /// Revoke DRM master (VT switch away from the session).
-    ///
-    /// The next file that opens `card0` becomes master, or the old session's
-    /// compositor can reacquire it with `SET_MASTER` after switching back.
-    pub fn revoke_master(&self) {
-        self.state.lock().master = None;
-    }
-
     /// Connector DPMS state.
     pub fn connector_dpms(&self) -> Dpms {
         self.state.lock().connector_dpms
@@ -213,27 +175,6 @@ impl DrmBackend {
     pub fn vblank_sequence(&self) -> u32 {
         let sequence = self.state.lock().vblank_sequence;
         sequence.min(u64::from(u32::MAX)) as u32
-    }
-
-    pub fn get_magic(&self) -> u32 {
-        MOCK_MAGIC
-    }
-
-    /// `AUTH_MAGIC`: authenticate a client from the master file.
-    ///
-    /// Linux only lets the current master authenticate another client. libdrm
-    /// probes master state with `drmAuthMagic(fd, 0)` and treats `-EACCES` as
-    /// "not master" but every other result (including `-EINVAL`) as "master",
-    /// so the owner check must happen before the zero-magic validation.
-    pub fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
-        let state = self.state.lock();
-        if state.master != Some(owner) {
-            return Err(DrmError::AccessDenied);
-        }
-        if magic == 0 {
-            return Err(DrmError::InvalidArgument);
-        }
-        Ok(())
     }
 
     pub fn get_resources(
@@ -435,9 +376,9 @@ impl DrmBackend {
         {
             return Err(DrmError::InvalidArgument);
         }
-        // Linux ignores `modifier[]` unless FramebufferFlags::MODIFIERS is set. The
-        // only modifier this linear-only device supports is LINEAR (0), which
-        // GBM/EGL clients may pass explicitly with the flag set.
+        // `modifier[]` is ignored unless FramebufferFlags::MODIFIERS is set.
+        // The only modifier this linear-only device supports is LINEAR (0),
+        // which clients may pass explicitly with the flag set.
         if request.handles[0] == 0
             || request.handles[1..].iter().any(|handle| *handle != 0)
             || request.pitches[1..].iter().any(|pitch| *pitch != 0)

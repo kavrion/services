@@ -701,12 +701,39 @@ pub fn release_file_inode_if_unmapped(id: crate::page_cache::CacheId) {
     }
 }
 
-/// Whether a VMA may carry `PROT_WRITE | PROT_EXEC`.
+/// Hook deciding whether a mapping with these attributes may request
+/// `PROT_WRITE | PROT_EXEC`.
 ///
-/// Only anonymous private mappings allow W+X, matching Linux for libffi,
-/// ctypes and JITs. File and device mappings keep the W^X restriction.
+/// The neutral service default rejects every W+X request; an ABI personality
+/// installs its own object-level policy when its compatibility contract allows
+/// controlled W+X mappings.
+pub type ExecMapPolicyHook = fn(VmaKind, bool) -> bool;
+
+static EXEC_MAP_POLICY_HOOK: SpinLock<Option<ExecMapPolicyHook>> = SpinLock::new(None);
+
+/// Install the ABI write+execute mapping policy.
+pub fn set_exec_map_policy(hook: ExecMapPolicyHook) {
+    *EXEC_MAP_POLICY_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI write+execute mapping policy and restore the neutral reject
+/// default.
+pub fn clear_exec_map_policy() {
+    *EXEC_MAP_POLICY_HOOK.lock() = None;
+}
+
+/// Whether a mapping with backing `kind` and `shared` sharing may request
+/// `PROT_WRITE | PROT_EXEC`.
+pub fn allows_write_execute_for(kind: VmaKind, shared: bool) -> bool {
+    match *EXEC_MAP_POLICY_HOOK.lock() {
+        Some(hook) => hook(kind, shared),
+        None => false,
+    }
+}
+
+/// Whether a VMA may carry `PROT_WRITE | PROT_EXEC`.
 pub fn allows_write_execute(vma: &Vma) -> bool {
-    vma.kind == VmaKind::Anon && !vma.shared
+    allows_write_execute_for(vma.kind, vma.shared)
 }
 
 /// Decide how a file mapping interacts with the page cache.

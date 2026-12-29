@@ -3,19 +3,20 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use kavrion_abi::caps::SYS_RESOURCE;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::{USER_BASE, set_kernel_stack};
-use kernel_core::arch::x86_64::tss;
+use kernel_core::arch::{
+    TaskFrame, USER_BASE, set_kernel_rsp0, set_kernel_stack, set_page_fault_hook, set_timer_hook,
+    set_user_exception_hook,
+};
 use kernel_core::fpu::{self, FpuState};
 use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::sync::{Once, SpinLock};
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::sched::NICE_0_LOAD;
+use crate::sched::DEFAULT_WEIGHT;
 use crate::signals::{SIGNAL_COUNT, SigAction};
 use crate::user::USER_STACK_BOTTOM;
 
@@ -24,6 +25,19 @@ use super::limits::{DEFAULT_LIMITS, Resource, ResourceLimit};
 use super::robust::RobustList;
 use super::sched::{on_page_fault, on_syscall_exit, on_timer};
 use super::{CWD_MAX, DEFAULT_UMASK, KERNEL_STACK_SIZE, MAX_PROCESSES};
+
+static DEFAULT_UMASK_VALUE: AtomicU32 = AtomicU32::new(DEFAULT_UMASK);
+
+/// Current neutral default file-creation mask used for new processes and
+/// pre-initialization queries.
+pub fn default_umask() -> u32 {
+    DEFAULT_UMASK_VALUE.load(Ordering::Acquire)
+}
+
+/// Install the global default file-creation mask used for new processes.
+pub fn set_default_umask(mask: u32) {
+    DEFAULT_UMASK_VALUE.store(mask, Ordering::Release);
+}
 
 /// Lock-free cache of the running task's ABI personality.
 ///
@@ -145,7 +159,7 @@ impl Default for AltStack {
 /// Neutral exit or state-change status recorded for a child process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessExitStatus {
-    /// Normal exit with the low eight bits of the requested code.
+    /// Normal exit with the raw requested code.
     Exited { code: i32 },
     /// Terminated by a signal; `core` requests a core dump.
     Signaled { signal: u64, core: bool },
@@ -157,14 +171,11 @@ pub enum ProcessExitStatus {
 
 impl ProcessExitStatus {
     pub const fn exited(code: i32) -> Self {
-        Self::Exited { code: code & 0xff }
+        Self::Exited { code }
     }
 
     pub const fn signaled(signal: u64, core: bool) -> Self {
-        Self::Signaled {
-            signal: signal & 0x7f,
-            core,
-        }
+        Self::Signaled { signal, core }
     }
 }
 
@@ -211,18 +222,18 @@ pub struct Process {
     pub root: Frame,
     pub kstack_top: u64,
     /// Saved user context, restored when this process is scheduled again.
-    pub user: InterruptFrame,
+    pub user: TaskFrame,
     /// User FS base (TLS pointer) restored on task switch.
     pub fs_base: u64,
     /// Saved x87/SSE state restored when this process resumes.
     pub fpu: FpuState,
-    /// Virtual runtime accumulated while running, in nice-0 tick units.
+    /// Virtual runtime accumulated while running, in default-weight tick units.
     pub vruntime: u64,
     /// User-mode CPU time accumulated from timer ticks, in nanoseconds.
     pub utime_ns: u64,
     /// Kernel-mode CPU time accumulated around syscalls, in nanoseconds.
     pub stime_ns: u64,
-    /// Scheduling weight; fixed at [`NICE_0_LOAD`] until a nice syscall exists.
+    /// Scheduling weight for the task priority level.
     pub weight: u32,
     /// Current program break (end of the brk heap).
     pub brk: u64,
@@ -389,7 +400,7 @@ pub static SIG_ACTIONS: SpinLock<[[SigAction; SIGNAL_COUNT]; MAX_PROCESSES]> =
 /// Side table of opaque per-process I/O priority tokens.
 ///
 /// `Process` is copied by value in many tests outside this module, so the
-/// priority lives in a bounded table keyed by PID like the nice-value table.
+/// priority lives in a bounded table keyed by PID like the priority-level table.
 /// The service only stores the 16-bit token; the ABI personality owns the
 /// encoding, validation and class semantics. The default is zero. Fork
 /// inheritance is wired through `process::priority`.
@@ -511,13 +522,13 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 continue_pending: false,
                 root,
                 kstack_top: stack_top,
-                user: InterruptFrame::zeroed(),
+                user: TaskFrame::zeroed(),
                 fs_base: 0,
                 fpu: fpu::default_state(),
                 vruntime: 0,
                 utime_ns: 0,
                 stime_ns: 0,
-                weight: NICE_0_LOAD,
+                weight: DEFAULT_WEIGHT,
                 brk,
                 mmap_base: USER_STACK_BOTTOM,
                 cwd: Cwd::root(),
@@ -527,7 +538,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 in_sigsuspend: false,
                 sigsuspend_old_mask: 0,
                 altstack: AltStack::disabled(),
-                umask: DEFAULT_UMASK,
+                umask: default_umask(),
                 cred: Credentials::root(),
                 limits: DEFAULT_LIMITS,
                 robust_list: RobustList::EMPTY,
@@ -545,17 +556,15 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
             return;
         }
 
-        tss::set_rsp0(stack_top);
+        set_kernel_rsp0(stack_top);
         set_kernel_stack(stack_top);
         kernel_core::cpu::write_fs_base(0);
         kernel_core::arch::set_syscall_exit_hook(on_syscall_exit);
         // IRQ 32 preempts a ring-3 task even when it never issues a syscall.
-        kernel_core::arch::x86_64::timer::set_timer_hook(on_timer);
+        set_timer_hook(on_timer);
         // A ring-3 page fault is delivered as SEGV, never as a kernel halt.
-        kernel_core::arch::x86_64::exceptions::set_page_fault_hook(on_page_fault);
-        kernel_core::arch::x86_64::exceptions::set_user_exception_hook(
-            super::sched::on_user_exception,
-        );
+        set_page_fault_hook(on_page_fault);
+        set_user_exception_hook(super::sched::on_user_exception);
         INIT_OK.store(true, Ordering::Release);
     });
 
@@ -831,10 +840,10 @@ pub fn set_current_fs_root(path: &str) -> KernelResult<()> {
     set_fs_root(&mut table, path)
 }
 
-/// File-creation mask of the running process, or [`DEFAULT_UMASK`] before init.
+/// File-creation mask of the running process, or [`default_umask`] before init.
 pub fn current_umask() -> u32 {
     if !INIT_OK.load(Ordering::Acquire) {
-        return DEFAULT_UMASK;
+        return default_umask();
     }
     let table = PROCESSES.lock();
     process_umask(&table)
@@ -1091,7 +1100,7 @@ pub fn set_fs_root(table: &mut ProcessTable, path: &str) -> KernelResult<()> {
 }
 
 pub fn process_umask(table: &ProcessTable) -> u32 {
-    resource_process(table).map_or(DEFAULT_UMASK, |process| process.umask)
+    resource_process(table).map_or_else(default_umask, |process| process.umask)
 }
 
 pub fn update_umask(table: &mut ProcessTable, mask: u32) -> KernelResult<u32> {
