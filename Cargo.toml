@@ -1,0 +1,20 @@
+[package]
+name = "kernel-services"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later OR LicenseRef-Kavrion-Commercial"
+description = "Kavrion neutral kernel services: processes, VFS glue, console, devices and drivers integration"
+
+[features]
+test-support = []
+
+[dependencies]
+kavrion-abi = { path = "../abi" }
+kernel-boot = { path = "../boot" }
+kernel-core = { path = "../core" }
+kernel-fs = { path = "../fs" }
+kernel-net = { path = "../net" }
+kernel-drivers = { path = "../drivers" }
+kernel-gfx = { path = "../gfx" }
+kernel-libs = { path = "../libs" }
