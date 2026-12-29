@@ -4,25 +4,26 @@
 //! [`TcpSocket`] in [`super::tcp_socket`] and [`UnixSocket`] in
 //! [`super::unix_socket`]); this enum only dispatches the common descriptor
 //! semantics. Accepted handles are created with [`super::TcpSocket::from_accepted`]
-//! or the `AF_UNIX` accept queue and installed through
+//! or the local-socket accept queue and installed through
 //! [`crate::fd::fd_tcp_accepted`].
 
 use kavrion_abi::types::PeerCredentials;
 use kernel_core::{KernelError, KernelResult};
 
+use kernel_net::ShutdownHow;
 use kernel_net::unix::{UnixAddr, UnixSocketType};
 
 use super::{
-    IcmpSocket, Ipv4Addr, NetlinkSocket, SockOptValue, TcpSocket, TimestampState, UdpSocket,
-    UnixSocket,
+    IcmpSocket, Ipv4Addr, NetlinkSocket, SocketOption, SocketOptionValue, TcpSocket,
+    TimestampState, UdpSocket, UnixSocket,
 };
 
 /// Network socket behind one descriptor: UDP datagrams, a TCP stream, a
-/// local `AF_UNIX` socket or an `AF_NETLINK` socket.
+/// local local-socket socket or an message-socket socket.
 pub enum NetSocket {
     /// Datagram socket.
     Udp(UdpSocket),
-    /// ICMP ping (`SOCK_DGRAM`) or raw (`SOCK_RAW`) socket.
+    /// ICMP ping (datagram) or raw (raw) socket.
     Icmp(IcmpSocket),
     /// Stream socket (client, listener or accepted connection).
     Tcp(TcpSocket),
@@ -38,7 +39,7 @@ pub enum NetSocket {
 /// enum keeps the concrete handle typed while `peer_addr()` preserves the
 /// `(IPv4, port)` shape that path already writes for TCP. UNIX peers report
 /// the placeholder `0.0.0.0:0`; the syscall layer branches on the family and
-/// writes a real `sockaddr_un` when it installs the descriptor immediately.
+/// writes a real `local address` when it installs the descriptor immediately.
 pub enum AcceptedSocket {
     /// Accepted TCP connection.
     Tcp(TcpSocket),
@@ -108,7 +109,7 @@ impl NetSocket {
     /// UDP datagram with its source; `EOPNOTSUPP` on TCP/UNIX.
     ///
     /// UNIX `recvfrom` uses [`recv_unix_from`](Self::recv_unix_from) because
-    /// its source address is a `sockaddr_un`, not an IPv4 pair.
+    /// its source address is a `local address`, not an IPv4 pair.
     pub fn recv_from(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
         match self {
             Self::Udp(socket) => socket.recv_from(buf),
@@ -119,7 +120,7 @@ impl NetSocket {
         }
     }
 
-    /// UDP/ICMP datagram with its source, honoring `MSG_DONTWAIT`.
+    /// UDP/ICMP datagram with its source, honoring non-blocking receive.
     pub fn recv_from_nonblock(
         &self,
         buf: &mut [u8],
@@ -168,9 +169,9 @@ impl NetSocket {
                 .map(|accepted| accepted.map(AcceptedSocket::Tcp)),
             Self::Unix(socket) => match socket.accept(nonblock)? {
                 Some(accepted) => {
-                    // `accept4`'s SOCK_NONBLOCK applies to the new socket; a
+                    // `accept4`'s non-blocking flag applies to the new socket; a
                     // non-blocking listener alone does not make it inherit
-                    // the flag (Linux resets file-status flags on accept).
+                    // the flag (the adapter resets file-status flags on accept).
                     accepted.set_nonblock(nonblock);
                     Ok(Some(AcceptedSocket::Unix(accepted)))
                 }
@@ -196,7 +197,7 @@ impl NetSocket {
         }
     }
 
-    /// UNIX datagram send to an explicit `sockaddr_un`.
+    /// UNIX datagram send to an explicit `local address`.
     pub fn send_unix_to(&self, addr: &UnixAddr, data: &[u8]) -> KernelResult<usize> {
         match self {
             Self::Unix(socket) => socket.send_to(addr, data),
@@ -206,8 +207,8 @@ impl NetSocket {
         }
     }
 
-    /// `shutdown(2)` dispatched to the concrete socket.
-    pub fn shutdown(&self, how: u64) -> KernelResult<()> {
+    /// Shutdown direction dispatched to the concrete socket.
+    pub fn shutdown(&self, how: ShutdownHow) -> KernelResult<()> {
         match self {
             Self::Udp(_) | Self::Icmp(_) | Self::Netlink(_) => Ok(()),
             Self::Tcp(socket) => socket.shutdown(how),
@@ -245,7 +246,7 @@ impl NetSocket {
         }
     }
 
-    /// `POLLHUP` readiness; only local streams report a peer close.
+    /// Hangup readiness; only local streams report a peer close.
     pub fn hangup(&self) -> bool {
         match self {
             Self::Udp(_) | Self::Icmp(_) | Self::Tcp(_) | Self::Netlink(_) => false,
@@ -273,7 +274,7 @@ impl NetSocket {
         }
     }
 
-    /// Bound local `sockaddr_un`, `None` for other families.
+    /// Bound local `local address`, `None` for other families.
     pub fn local_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.local_addr(),
@@ -281,7 +282,7 @@ impl NetSocket {
         }
     }
 
-    /// Connected peer `sockaddr_un`, `None` for other families or unnamed.
+    /// Connected peer `local address`, `None` for other families or unnamed.
     pub fn peer_unix(&self) -> Option<UnixAddr> {
         match self {
             Self::Unix(socket) => socket.peer_addr(),
@@ -327,7 +328,7 @@ impl NetSocket {
         }
     }
 
-    /// Store `O_NONBLOCK`/`SOCK_NONBLOCK` on the shared socket description.
+    /// Store non-blocking flag/non-blocking on the shared socket description.
     pub fn set_nonblock(&self, nonblock: bool) {
         match self {
             Self::Udp(socket) => socket.set_nonblock(nonblock),
@@ -338,25 +339,25 @@ impl NetSocket {
         }
     }
 
-    /// Store one `setsockopt` value on the concrete socket.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> KernelResult<()> {
+    /// Store one typed option on the concrete socket.
+    pub fn set_option(&self, option: SocketOption, value: SocketOptionValue) -> KernelResult<()> {
         match self {
-            Self::Udp(socket) => socket.set_option(level, optname, value),
-            Self::Icmp(socket) => socket.set_option(level, optname, value),
-            Self::Tcp(socket) => socket.set_option(level, optname, value),
-            Self::Unix(socket) => socket.set_option(level, optname, value),
-            Self::Netlink(socket) => socket.set_option(level, optname, value),
+            Self::Udp(socket) => socket.set_option(option, value),
+            Self::Icmp(socket) => socket.set_option(option, value),
+            Self::Tcp(socket) => socket.set_option(option, value),
+            Self::Unix(socket) => socket.set_option(option, value),
+            Self::Netlink(socket) => socket.set_option(option, value),
         }
     }
 
-    /// Read one stored `getsockopt` value from the concrete socket.
-    pub fn get_option(&self, level: u64, optname: u64) -> KernelResult<SockOptValue> {
+    /// Read one stored typed option from the concrete socket.
+    pub fn get_option(&self, option: SocketOption) -> KernelResult<SocketOptionValue> {
         match self {
-            Self::Udp(socket) => socket.get_option(level, optname),
-            Self::Icmp(socket) => socket.get_option(level, optname),
-            Self::Tcp(socket) => socket.get_option(level, optname),
-            Self::Unix(socket) => socket.get_option(level, optname),
-            Self::Netlink(socket) => socket.get_option(level, optname),
+            Self::Udp(socket) => socket.get_option(option),
+            Self::Icmp(socket) => socket.get_option(option),
+            Self::Tcp(socket) => socket.get_option(option),
+            Self::Unix(socket) => socket.get_option(option),
+            Self::Netlink(socket) => socket.get_option(option),
         }
     }
 
@@ -371,7 +372,7 @@ impl NetSocket {
         }
     }
 
-    /// Whether `SCM_CREDENTIALS` delivery is enabled on this family.
+    /// Whether credential ancillary data delivery is enabled on this family.
     pub fn passcred(&self) -> bool {
         match self {
             Self::Unix(socket) => socket.passcred(),
@@ -380,7 +381,7 @@ impl NetSocket {
         }
     }
 
-    /// Take the asynchronous socket error (`SO_ERROR`) as a neutral error.
+    /// Take the asynchronous socket error (socket error) as a neutral error.
     pub fn take_error(&self) -> Option<KernelError> {
         match self {
             Self::Tcp(socket) => socket.take_error(),
@@ -389,7 +390,7 @@ impl NetSocket {
         }
     }
 
-    /// `SO_PEERCRED` credentials on `AF_UNIX`, `None` for other families.
+    /// peer credentials credentials on local-socket, `None` for other families.
     pub fn peer_cred(&self) -> Option<PeerCredentials> {
         match self {
             Self::Unix(socket) => Some(socket.peer_cred()),
@@ -397,7 +398,7 @@ impl NetSocket {
         }
     }
 
-    /// `SO_PEERGROUPS` supplementary groups of the connected `AF_UNIX` peer.
+    /// peer groups supplementary groups of the connected local-socket peer.
     pub fn peer_groups(&self) -> Option<alloc::vec::Vec<u32>> {
         match self {
             Self::Unix(socket) => socket.peer_groups(),

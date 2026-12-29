@@ -1,4 +1,4 @@
-//! Mount and unmount syscall wrappers and filesystem driver selection.
+//! Mount and unmount service operations and filesystem driver selection.
 
 use alloc::format;
 use alloc::string::String;
@@ -12,7 +12,7 @@ use kernel_core::console::Console;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::{BlockDevice, PartitionDevice};
 use kernel_fs::ext4_fs::Ext4Fs;
-use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint, OpenTree};
+use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint, MountPropagation, OpenTree};
 use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
@@ -32,85 +32,41 @@ use crate::vfs::path::stat_path;
 use crate::vfs::permissions;
 use crate::vfs::state::{CGROUP_MOUNT_TARGET, bump_result};
 
-/// Linux mount flags (`MS_*`) understood by [`mount_with_data`].
+/// Neutral operation requested by a mount call.
 ///
-/// `MS_REC` only qualifies a bind or a propagation request. The per-mount
-/// translation keeps the internal [`MountFlags`] independent from the ABI.
-pub const MS_RDONLY: u32 = 1;
-pub const MS_NOSUID: u32 = 2;
-pub const MS_NODEV: u32 = 4;
-pub const MS_NOEXEC: u32 = 8;
-const MS_SYNCHRONOUS: u32 = 16;
-pub const MS_REMOUNT: u32 = 32;
-const MS_MANDLOCK: u32 = 64;
-const MS_NOATIME: u32 = 1024;
-const MS_NODIRATIME: u32 = 2048;
-/// Linux `MS_NOSYMFOLLOW` (bit 8).
-pub const MS_NOSYMFOLLOW: u32 = 256;
+/// ABI layers decode their userspace flag words into one of these operations
+/// and provide the neutral per-mount flags separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountRequest {
+    /// Mount a new filesystem instance at the target path.
+    Mount,
+    /// Update the per-mount flags of an existing mount.
+    Remount { merge: bool },
+    /// Bind a source tree onto the target path.
+    Bind { recursive: bool },
+    /// Move an existing mount to a new target path.
+    Move,
+    /// Request a propagation mode (validated as a no-op for now).
+    Propagation(MountPropagation),
+}
 
-/// Internal per-mount flag bit for `nosymfollow`.
-///
-/// `kernel-fs::MountFlags` has no public spare bit for this Linux feature, so
-/// the kernel composition layer tracks it in an otherwise-unused bit of the
-/// same `MountFlags` value. The bit is preserved across bind/move/clone and
-/// updated explicitly by remount and `mount_setattr`.
-pub const MOUNT_FLAG_NOSYMFOLLOW: u32 = 1 << 31;
-pub const MS_BIND: u32 = 4096;
-pub const MS_MOVE: u32 = 8192;
-pub const MS_REC: u32 = 16384;
-pub const MS_UNBINDABLE: u32 = 1 << 17;
-pub const MS_PRIVATE: u32 = 1 << 18;
-pub const MS_SLAVE: u32 = 1 << 19;
-pub const MS_SHARED: u32 = 1 << 20;
-const MS_RELATIME: u32 = 1 << 21;
-
-/// Propagation requests accepted as a no-op until shared subtrees are modelled.
-const MS_PROPAGATION: u32 = MS_SHARED | MS_SLAVE | MS_PRIVATE | MS_UNBINDABLE;
+/// Neutral unmount operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmountRequest {
+    /// Remove the mount, failing when nested mounts are attached.
+    Normal,
+    /// Detach the mount and every nested mount below it.
+    Detach,
+}
 
 /// Next identifier for synthetic detached-mount targets.
 static NEXT_DETACHED_MOUNT: AtomicU64 = AtomicU64::new(1);
 
-/// Prefix of the synthetic mount targets used by `fsmount(2)` before
-/// `move_mount(2)` attaches the mount to a user-visible path.
+/// Prefix of synthetic detached mount targets created before attaching a
+/// mount to a user-visible path.
 pub const DETACHED_MOUNT_PREFIX: &str = "/@kavrion-mnt-";
 
-/// Translate the accepted Linux `MS_*` bits into internal mount flags.
-pub fn mount_flags_from_ms(flags: u32) -> MountFlags {
-    let mut mount_flags = MountFlags::empty();
-    if flags & MS_RDONLY != 0 {
-        mount_flags |= MountFlags::RDONLY;
-    }
-    if flags & MS_NOSUID != 0 {
-        mount_flags |= MountFlags::NOSUID;
-    }
-    if flags & MS_NODEV != 0 {
-        mount_flags |= MountFlags::NODEV;
-    }
-    if flags & MS_NOEXEC != 0 {
-        mount_flags |= MountFlags::NOEXEC;
-    }
-    if flags & MS_SYNCHRONOUS != 0 {
-        mount_flags |= MountFlags::SYNCHRONOUS;
-    }
-    if flags & MS_MANDLOCK != 0 {
-        mount_flags |= MountFlags::MANDLOCK;
-    }
-    if flags & MS_NOATIME != 0 {
-        mount_flags |= MountFlags::NOATIME;
-    }
-    if flags & MS_NODIRATIME != 0 {
-        mount_flags |= MountFlags::NODIRATIME;
-    }
-    if flags & MS_RELATIME != 0 {
-        mount_flags |= MountFlags::RELATIME;
-    }
-    if flags & MS_NOSYMFOLLOW != 0 {
-        mount_flags |= MountFlags(MOUNT_FLAG_NOSYMFOLLOW);
-    }
-    mount_flags
-}
-
-/// Normalize a `mount(2)` target or source and require an absolute path.
+/// Normalize a mount target or source and require an absolute path.
 pub fn absolute_mount_path(path: &str) -> KernelResult<String> {
     let path = path::normalize(path)?;
     if !path::is_absolute(&path) {
@@ -119,48 +75,9 @@ pub fn absolute_mount_path(path: &str) -> KernelResult<String> {
     Ok(path)
 }
 
-/// Translate the accepted Linux `MOUNT_ATTR_*` bits from `fsmount(2)` into
-/// internal per-mount flags.
+/// Translate a neutral mount attribute mask into internal per-mount flags.
 pub fn mount_flags_from_attr(attrs: u32) -> KernelResult<MountFlags> {
-    let known = mount_attrs::RDONLY
-        | mount_attrs::NOSUID
-        | mount_attrs::NODEV
-        | mount_attrs::NOEXEC
-        | mount_attrs::ATIME_MASK
-        | mount_attrs::NODIRATIME
-        | mount_attrs::NOSYMFOLLOW;
-    if attrs & !known != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if attrs & mount_attrs::NOATIME != 0 && attrs & mount_attrs::STRICTATIME != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let mut flags = MountFlags::empty();
-    if attrs & mount_attrs::RDONLY != 0 {
-        flags |= MountFlags::RDONLY;
-    }
-    if attrs & mount_attrs::NOSUID != 0 {
-        flags |= MountFlags::NOSUID;
-    }
-    if attrs & mount_attrs::NODEV != 0 {
-        flags |= MountFlags::NODEV;
-    }
-    if attrs & mount_attrs::NOEXEC != 0 {
-        flags |= MountFlags::NOEXEC;
-    }
-    if attrs & mount_attrs::NOATIME != 0 {
-        flags |= MountFlags::NOATIME;
-    }
-    if attrs & mount_attrs::NODIRATIME != 0 {
-        flags |= MountFlags::NODIRATIME;
-    }
-    if attrs & mount_attrs::STRICTATIME == 0 && attrs & mount_attrs::NOATIME == 0 {
-        flags |= MountFlags::RELATIME;
-    }
-    if attrs & mount_attrs::NOSYMFOLLOW != 0 {
-        flags |= MountFlags(MOUNT_FLAG_NOSYMFOLLOW);
-    }
-    Ok(flags)
+    kernel_fs::mount::flags_from_mount_attrs(attrs)
 }
 
 /// Attach a freshly created filesystem root at a hidden detached-mount target.
@@ -217,11 +134,17 @@ pub fn move_mount_path(source: &str, target: &str) -> KernelResult<()> {
 }
 
 /// Mount `fstype` on `target` without options.
+///
+/// `flags` carries neutral per-mount flag bits (`MountFlags::bits()`).
 pub fn mount(target: &str, source: &str, fstype: &str, flags: u32) -> KernelResult<()> {
     mount_with_data(target, source, Some(fstype), flags, "")
 }
 
-/// Implementation of `mount(2)` with optional `fstype` and `data`.
+/// Mount a new filesystem instance with optional `fstype` and `data`.
+///
+/// `flags` carries neutral per-mount flag bits (`MountFlags::bits()`); ABI
+/// layers that support remount, bind, move or propagation decode the operation
+/// and call [`mount_with_request`].
 pub fn mount_with_data(
     target: &str,
     source: &str,
@@ -229,53 +152,65 @@ pub fn mount_with_data(
     flags: u32,
     data: &str,
 ) -> KernelResult<()> {
+    mount_with_request(
+        target,
+        source,
+        fstype,
+        MountRequest::Mount,
+        MountFlags(flags),
+        data,
+    )
+}
+
+/// Execute a neutral mount request in the calling namespace.
+pub fn mount_with_request(
+    target: &str,
+    source: &str,
+    fstype: Option<&str>,
+    request: MountRequest,
+    flags: MountFlags,
+    data: &str,
+) -> KernelResult<()> {
     permissions::require_sys_admin()?;
-    if flags & MS_MOVE != 0 && flags & (MS_REMOUNT | MS_BIND) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    if flags & MS_REMOUNT != 0 {
-        let target = absolute_mount_path(target)?;
-        let requested_nosymfollow = flags & MS_NOSYMFOLLOW != 0;
-        let current_nosymfollow = mount_nosymfollow_for_path(&target);
-        if requested_nosymfollow != current_nosymfollow {
-            return Err(KernelError::NotSupported);
+    match request {
+        MountRequest::Remount { merge } => {
+            let target = absolute_mount_path(target)?;
+            let requested_nosymfollow = flags.contains(MountFlags::NOSYMFOLLOW);
+            let current_nosymfollow = mount_nosymfollow_for_path(&target);
+            if requested_nosymfollow != current_nosymfollow {
+                return Err(KernelError::NotSupported);
+            }
+            bump_result(with_vfs(|vfs| vfs.remount(&target, flags, merge)))
         }
-        let requested = mount_flags_from_ms(flags);
-        return bump_result(with_vfs(|vfs| {
-            vfs.remount(&target, requested, flags & MS_BIND != 0)
-        }));
-    }
-    if flags & MS_MOVE != 0 {
-        let source = absolute_mount_path(source)?;
-        let target = absolute_mount_path(target)?;
-        return bump_result(with_vfs(|vfs| vfs.move_mount(&source, &target)));
-    }
-    if flags & MS_BIND != 0 {
-        let source = absolute_mount_path(source)?;
-        let target = absolute_mount_path(target)?;
-        return bump_result(with_vfs(|vfs| {
-            vfs.bind_mount(
-                &source,
-                &target,
-                flags & MS_REC != 0,
-                mount_flags_from_ms(flags),
-            )
-        }));
-    }
-    if flags & MS_PROPAGATION != 0 {
-        let target = absolute_mount_path(target)?;
-        let kinds = [MS_SHARED, MS_SLAVE, MS_PRIVATE, MS_UNBINDABLE]
-            .iter()
-            .filter(|bit| flags & **bit != 0)
-            .count();
-        if kinds != 1 {
-            return Err(KernelError::InvalidArgument);
+        MountRequest::Move => {
+            let source = absolute_mount_path(source)?;
+            let target = absolute_mount_path(target)?;
+            bump_result(with_vfs(|vfs| vfs.move_mount(&source, &target)))
         }
-        stat_path(&target)?;
-        return Ok(());
+        MountRequest::Bind { recursive } => {
+            let source = absolute_mount_path(source)?;
+            let target = absolute_mount_path(target)?;
+            bump_result(with_vfs(|vfs| {
+                vfs.bind_mount(&source, &target, recursive, flags)
+            }))
+        }
+        MountRequest::Propagation(propagation) => {
+            let target = absolute_mount_path(target)?;
+            let _ = propagation;
+            stat_path(&target)?;
+            Ok(())
+        }
+        MountRequest::Mount => mount_new(target, source, fstype, flags, data),
     }
+}
 
+fn mount_new(
+    target: &str,
+    source: &str,
+    fstype: Option<&str>,
+    mount_flags: MountFlags,
+    data: &str,
+) -> KernelResult<()> {
     let Some(fstype) = fstype else {
         return Err(KernelError::InvalidArgument);
     };
@@ -285,7 +220,6 @@ pub fn mount_with_data(
         return Err(KernelError::NotADirectory);
     }
 
-    let mount_flags = mount_flags_from_ms(flags);
     bump_result(match fstype {
         "proc" => {
             crate::proc_backend::install();
@@ -538,30 +472,13 @@ pub fn clear_cgroup_mount(target: &str, detach: bool) -> bool {
 
 /// Detach the mount at `target`.
 pub fn umount(target: &str) -> KernelResult<()> {
-    permissions::require_sys_admin()?;
-    let ids = mount_ids_for_umount(target, false);
-    let result = bump_result(with_vfs(|vfs| vfs.umount(target)));
-    if result.is_ok() {
-        clear_cgroup_mount(target, false);
-        crate::fd::Inotify::notify_unmount(&ids);
-    }
-    result
+    umount_with_request(target, UmountRequest::Normal)
 }
 
-/// `MNT_FORCE`: force unmount; no special backend behavior is implemented.
-pub const MNT_FORCE: u32 = 1;
-/// `MNT_DETACH`: lazy detach of the mount and any nested mounts.
-pub const MNT_DETACH: u32 = 2;
-/// `UMOUNT_NOFOLLOW`: do not follow a symlink at the final component.
-const UMOUNT_NOFOLLOW: u32 = 8;
-
-/// Detach the mount at `target` honoring `umount2(2)` flags.
-pub fn umount_with_flags(target: &str, flags: u32) -> KernelResult<()> {
+/// Execute a neutral unmount request in the calling namespace.
+pub fn umount_with_request(target: &str, request: UmountRequest) -> KernelResult<()> {
     permissions::require_sys_admin()?;
-    if flags & !(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let detach = flags & MNT_DETACH != 0;
+    let detach = matches!(request, UmountRequest::Detach);
     let ids = mount_ids_for_umount(target, detach);
     let result = if detach {
         bump_result(with_vfs(|vfs| vfs.umount_detach(target)))
@@ -613,22 +530,21 @@ pub fn mount_flags_for_path(path: &str) -> MountFlags {
 }
 
 /// True when any visible mount in the calling namespace carries the
-/// kernel-tracked nosymfollow flag.
+/// no-symlink-follow flag.
 pub fn has_nosymfollow_mount() -> bool {
     with_current_mounts(|mounts| {
         mounts.iter().any(|mount| {
             !crate::vfs::is_detached_mount_path(mount.target())
-                && mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0
+                && mount.flags().contains(MountFlags::NOSYMFOLLOW)
         })
     })
 }
 
-/// Whether the mount covering `path` carries the kernel-tracked nosymfollow
-/// flag.
+/// Whether the mount covering `path` carries the no-symlink-follow flag.
 pub fn mount_nosymfollow_for_path(path: &str) -> bool {
     with_current_mounts(|mounts| {
         covering_visible_mount(mounts, path)
-            .is_some_and(|mount| mount.flags().bits() & MOUNT_FLAG_NOSYMFOLLOW != 0)
+            .is_some_and(|mount| mount.flags().contains(MountFlags::NOSYMFOLLOW))
     })
 }
 
@@ -638,12 +554,12 @@ pub fn covering_mount_id_current(path: &str) -> Option<u64> {
     with_current_mounts(|mounts| covering_visible_mount(mounts, path).map(MountPoint::id))
 }
 
-/// Apply `mount_setattr(2)` attribute changes in the calling namespace.
+/// Apply neutral mount attribute changes in the calling namespace.
 ///
-/// `MOUNT_ATTR_NOSYMFOLLOW` is carried by the kernel-tracked mount bit set at
-/// mount creation (`MS_NOSYMFOLLOW`/`fsmount`); changing only that bit through
-/// `mount_setattr` is rejected with `EOPNOTSUPP` instead of being silently
-/// ignored. Other attribute bits are delegated to the VFS.
+/// The no-symlink-follow attribute is carried by the per-mount flag set when
+/// the mount is created; attempting to change only that bit here is rejected
+/// with `NotSupported` instead of being silently ignored. Other neutral
+/// attribute bits are delegated to the VFS.
 pub fn set_mount_attrs(
     target: &str,
     attr_set: u32,
@@ -676,13 +592,13 @@ pub fn mount_nosuid_for_path(path: &str) -> bool {
     })
 }
 
-/// `open_tree(2)` helper in the calling namespace.
+/// Open a mount tree in the calling namespace.
 pub fn open_tree_current(target: &str, clone: bool, recursive: bool) -> KernelResult<OpenTree> {
     let target = absolute_mount_path(target)?;
     with_vfs_read(|vfs| vfs.open_tree(&target, clone, recursive))
 }
 
-/// Attach a detached mount tree produced by `open_tree(OPEN_TREE_CLONE)`.
+/// Attach a detached mount tree to a user-visible target.
 pub fn attach_detached_tree(tree: &DetachedMountTree, target: &str) -> KernelResult<()> {
     permissions::require_sys_admin()?;
     let target = absolute_mount_path(target)?;
@@ -702,16 +618,27 @@ mod tests {
 
     #[test]
     fn nosymfollow_flags_are_tracked_by_both_mount_apis() {
-        let legacy = mount_flags_from_ms(MS_NOSYMFOLLOW);
-        assert_eq!(
-            legacy.bits() & MOUNT_FLAG_NOSYMFOLLOW,
-            MOUNT_FLAG_NOSYMFOLLOW
-        );
         let attr = mount_flags_from_attr(mount_attrs::NOSYMFOLLOW).expect("nosymfollow attr");
-        assert_eq!(attr.bits() & MOUNT_FLAG_NOSYMFOLLOW, MOUNT_FLAG_NOSYMFOLLOW);
+        assert_eq!(attr, MountFlags::RELATIME | MountFlags::NOSYMFOLLOW);
+        let plain = mount_flags_from_attr(mount_attrs::RDONLY).expect("rdonly attr");
+        assert!(plain.contains(MountFlags::RDONLY));
+        assert!(plain.contains(MountFlags::RELATIME));
+        assert!(!plain.contains(MountFlags::NOSYMFOLLOW));
+    }
+
+    #[test]
+    fn mount_flags_from_attr_validates_neutral_mask() {
         assert_eq!(
-            mount_flags_from_ms(MS_RDONLY).bits() & MOUNT_FLAG_NOSYMFOLLOW,
-            0
+            mount_flags_from_attr(mount_attrs::IDMAP).unwrap_err(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(
+            mount_flags_from_attr(mount_attrs::NOATIME | mount_attrs::STRICTATIME).unwrap_err(),
+            KernelError::InvalidArgument
+        );
+        assert_eq!(
+            mount_flags_from_attr(0x8000).unwrap_err(),
+            KernelError::InvalidArgument
         );
     }
 }

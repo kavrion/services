@@ -4,9 +4,8 @@
 //! tests do not need the global `PROCESSES` lock or a booted address space.
 
 use super::{
-    CapabilitySets, Credentials, MAX_GROUPS, SECBIT_KEEP_CAPS, SECBIT_NO_SETUID_FIXUP,
-    SECBIT_NOROOT, credentials_in, credentials_of_in, fallback_credentials, set_credentials_in,
-    set_credentials_of_in,
+    CapabilitySets, Credentials, MAX_GROUPS, PrivilegePolicy, credentials_in, credentials_of_in,
+    fallback_credentials, set_credentials_in, set_credentials_of_in,
 };
 use crate::process::fork::child_credentials;
 use crate::process::table::{Process, ProcessTable};
@@ -32,8 +31,7 @@ fn root_credentials_are_privileged() {
     assert_eq!(creds.caps.bounding, CapabilitySets::ALL_KNOWN);
     assert_eq!(creds.caps.inheritable, 0);
     assert_eq!(creds.caps.ambient, 0);
-    assert!(!creds.keepcaps);
-    assert_eq!(creds.securebits, 0);
+    assert_eq!(creds.policy, PrivilegePolicy::NONE);
 }
 
 #[test]
@@ -55,7 +53,7 @@ fn root_shortcut_grants_effective_and_permitted_until_noroot() {
     assert!(creds.has_cap_effective(SYS_ADMIN));
     assert!(creds.has_cap_permitted(SYS_ADMIN));
 
-    creds.securebits = SECBIT_NOROOT;
+    creds.policy.insert(PrivilegePolicy::NO_ROOT_BYPASS);
     assert!(!creds.has_cap_effective(SYS_ADMIN));
     assert!(!creds.has_cap_permitted(SYS_ADMIN));
 
@@ -326,24 +324,26 @@ fn setuid_away_from_root_drops_permitted_and_effective() {
 }
 
 #[test]
-fn keepcaps_preserves_permitted_but_clears_effective() {
+fn keepcap_flags_preserve_permitted_but_clear_effective() {
     let mut creds = Credentials::root();
-    creds.keepcaps = true;
+    creds.policy.insert(PrivilegePolicy::KEEP_CAPS);
     assert_eq!(creds.apply_setuid(1000), Ok(()));
     assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
     assert_eq!(creds.caps.effective, 0);
 
     let mut creds = Credentials::root();
-    creds.securebits = SECBIT_KEEP_CAPS;
+    creds
+        .policy
+        .insert(PrivilegePolicy::RETAIN_CAPS_ON_ID_CHANGE);
     assert_eq!(creds.apply_setuid(1000), Ok(()));
     assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
     assert_eq!(creds.caps.effective, 0);
 }
 
 #[test]
-fn no_setuid_fixup_preserves_every_capability_set() {
+fn frozen_id_fixup_preserves_every_capability_set() {
     let mut creds = Credentials::root();
-    creds.securebits = SECBIT_NO_SETUID_FIXUP;
+    creds.policy.insert(PrivilegePolicy::FREEZE_ID_FIXUP);
     creds.caps.ambient = 1 << CHOWN;
     assert_eq!(creds.apply_setuid(1000), Ok(()));
     assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
@@ -400,8 +400,10 @@ fn after_exec_keeps_root_functional() {
     let mut creds = Credentials::root();
     creds.caps.ambient = 1 << CHOWN;
     creds.caps.inheritable = 1 << SYS_ADMIN;
-    creds.securebits = SECBIT_KEEP_CAPS;
-    creds.keepcaps = true;
+    creds
+        .policy
+        .insert(PrivilegePolicy::RETAIN_CAPS_ON_ID_CHANGE);
+    creds.policy.insert(PrivilegePolicy::KEEP_CAPS);
     creds.after_exec();
 
     assert_eq!(creds.caps.ambient, 1 << CHOWN);
@@ -409,8 +411,12 @@ fn after_exec_keeps_root_functional() {
     assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
     assert_eq!(creds.caps.effective, CapabilitySets::ALL_KNOWN);
     assert_eq!(creds.caps.bounding, CapabilitySets::ALL_KNOWN);
-    assert!(!creds.has_securebit(SECBIT_KEEP_CAPS));
-    assert!(!creds.keepcaps);
+    assert!(
+        !creds
+            .policy
+            .contains(PrivilegePolicy::RETAIN_CAPS_ON_ID_CHANGE)
+    );
+    assert!(!creds.policy.contains(PrivilegePolicy::KEEP_CAPS));
 }
 
 #[test]
@@ -428,9 +434,9 @@ fn after_exec_collapses_capabilities_to_ambient() {
 }
 
 #[test]
-fn after_exec_honours_noroot() {
+fn after_exec_honours_disabled_root_bypass() {
     let mut creds = Credentials::root();
-    creds.securebits = SECBIT_NOROOT;
+    creds.policy.insert(PrivilegePolicy::NO_ROOT_BYPASS);
     creds.after_exec();
     assert_eq!(creds.euid, 0);
     assert_eq!(creds.caps.permitted, 0);

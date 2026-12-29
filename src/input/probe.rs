@@ -20,17 +20,18 @@ use kernel_drivers::pci::{Bar, LegacyPciConfig, PciAddress, PciConfig};
 use kernel_drivers::virtio::feature as virtio_feature;
 use kernel_drivers::virtio::{VirtioQueue, status};
 use kernel_drivers::virtio_input::{
-    self, ConfigReader, VirtioInput, VirtioInputError, config, ev, read_abs_info, read_devids,
+    self, ConfigReader, VirtioInput, VirtioInputError, config, read_abs_info, read_devids,
     read_ev_bits, read_id_name, read_id_serial, read_prop_bits, trim_name,
 };
 use kernel_drivers::virtio_pci_modern::{
     ModernVirtioPci, VirtioPciCapability, VirtioPciCaps, common,
 };
 
-use super::evdev::{ABS_CNT, EV_FF, EV_SND, InputAbsInfo, PROP_BITS_BYTES};
+use super::evdev::{ABS_CNT, AbsInfo, PROP_BITS_BYTES};
 use super::queue::{ModernInputQueue, ModernNotifier, RingLayout, choose_queue_size};
 use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
 use crate::mmio_mapper::ActivePageTablesMapper;
+use kernel_gfx::input::EventType;
 
 /// PCI bus scanned for the modern virtio-input function (q35 root bus).
 /// PCI command register offset.
@@ -153,7 +154,7 @@ fn config_error() -> VirtioInputError {
     VirtioInputError::NotReady
 }
 
-/// Read one `EV_BITS` selector into a fixed bitmap and record its length.
+/// Read one event-type selector into a fixed bitmap and record its length.
 fn read_bits_into<R: ConfigReader + ?Sized>(
     reader: &mut R,
     event_type: u16,
@@ -202,25 +203,25 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
         info.prop_bits[..copy].copy_from_slice(&prop_scratch[..copy]);
         info.prop_bits_len = copy;
     }
-    info.key_bits_len = read_bits_into(&mut reader, ev::KEY, &mut info.key_bits);
-    info.rel_bits_len = read_bits_into(&mut reader, ev::REL, &mut info.rel_bits);
-    info.abs_bits_len = read_bits_into(&mut reader, ev::ABS, &mut info.abs_bits);
-    info.msc_bits_len = read_bits_into(&mut reader, ev::MSC, &mut info.msc_bits);
-    info.sw_bits_len = read_bits_into(&mut reader, ev::SW, &mut info.sw_bits);
-    info.led_bits_len = read_bits_into(&mut reader, ev::LED, &mut info.led_bits);
-    info.snd_bits_len = read_bits_into(&mut reader, EV_SND, &mut info.snd_bits);
-    info.ff_bits_len = read_bits_into(&mut reader, EV_FF, &mut info.ff_bits);
+    info.key_bits_len = read_bits_into(&mut reader, EventType::Key.as_u16(), &mut info.key_bits);
+    info.rel_bits_len = read_bits_into(&mut reader, EventType::Rel.as_u16(), &mut info.rel_bits);
+    info.abs_bits_len = read_bits_into(&mut reader, EventType::Abs.as_u16(), &mut info.abs_bits);
+    info.msc_bits_len = read_bits_into(&mut reader, EventType::Msc.as_u16(), &mut info.msc_bits);
+    info.sw_bits_len = read_bits_into(&mut reader, EventType::Sw.as_u16(), &mut info.sw_bits);
+    info.led_bits_len = read_bits_into(&mut reader, EventType::Led.as_u16(), &mut info.led_bits);
+    info.snd_bits_len = read_bits_into(&mut reader, EventType::Snd.as_u16(), &mut info.snd_bits);
+    info.ff_bits_len = read_bits_into(&mut reader, EventType::Ff.as_u16(), &mut info.ff_bits);
     if let Ok(ids) = read_devids(&mut reader) {
         info.ids = ids;
     }
 
-    // QEMU does not publish an EV_BITS(EV_SYN) selector, so the type bitmap is
+    // QEMU does not publish a SYN event-type selector, so the type bitmap is
     // rebuilt from the per-type bitmaps this driver actually forwards.
     for axis in 0..ABS_CNT {
         if info.supports_abs(axis)
             && let Ok(abs) = read_abs_info(&mut reader, axis as u8)
         {
-            info.abs_info[axis] = InputAbsInfo {
+            info.abs_info[axis] = AbsInfo {
                 value: 0,
                 minimum: abs.min,
                 maximum: abs.max,

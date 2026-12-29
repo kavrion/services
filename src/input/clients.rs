@@ -7,7 +7,7 @@ use kernel_drivers::virtio_input;
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
 use super::EvdevState;
-use super::evdev::{self, observe_event_at, public_event, route_console_event};
+use super::evdev::{self, observe_event_at, route_console_event};
 
 /// Per-open evdev client queue.
 ///
@@ -68,22 +68,20 @@ impl EventBroadcast<'_> {
 pub struct XhciQueueSink<'a, 'b> {
     pub broadcast: &'a mut EventBroadcast<'b>,
     pub state: &'a mut EvdevState,
-    pub abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
+    pub abs_info: &'a mut [crate::input::AbsInfo; evdev::ABS_CNT],
     pub now_ns: u64,
     pub route_console: bool,
 }
 
 impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_, '_> {
-    fn push_event(&mut self, type_: u16, code: u16, value: i32) -> bool {
-        let wire = virtio_input::VirtioInputEvent { type_, code, value };
-        observe_event_at(&wire, self.state, self.abs_info, self.now_ns);
+    fn push_event(&mut self, event: InputEvent) -> bool {
+        observe_event_at(&event, self.state, self.abs_info, self.now_ns);
         if self.route_console
-            && let Some(sequence) = route_console_event(&wire, self.state)
+            && let Some(sequence) = route_console_event(&event, self.state)
         {
             let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
         }
-        let input = public_event(wire);
-        match self.broadcast.push(input) {
+        match self.broadcast.push(event) {
             PushOutcome::Queued => true,
             PushOutcome::Dropped => {
                 self.state.dropped = self.state.dropped.saturating_add(1);
@@ -97,21 +95,20 @@ impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_, '_> {
 pub struct QueueSink<'a, 'b> {
     pub broadcast: &'a mut EventBroadcast<'b>,
     pub state: &'a mut EvdevState,
-    pub abs_info: &'a mut [evdev::InputAbsInfo; evdev::ABS_CNT],
+    pub abs_info: &'a mut [crate::input::AbsInfo; evdev::ABS_CNT],
     pub now_ns: u64,
     pub route_console: bool,
 }
 
 impl virtio_input::EventSink for QueueSink<'_, '_> {
-    fn push_event(&mut self, event: virtio_input::VirtioInputEvent) -> bool {
+    fn push_event(&mut self, event: InputEvent) -> bool {
         observe_event_at(&event, self.state, self.abs_info, self.now_ns);
         if self.route_console
             && let Some(sequence) = route_console_event(&event, self.state)
         {
             let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
         }
-        let input = public_event(event);
-        match self.broadcast.push(input) {
+        match self.broadcast.push(event) {
             PushOutcome::Queued => true,
             PushOutcome::Dropped => {
                 self.state.dropped = self.state.dropped.saturating_add(1);

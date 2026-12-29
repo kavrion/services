@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::{BlockDevice, SECTOR_SIZE};
-use kernel_fs::char::{CHAR_POLLIN, CHAR_POLLOUT, CharDevice};
+use kernel_fs::char::{CharDevice, Readiness};
 use kernel_fs::devfs;
 use kernel_fs::vfs::{FileType, InodeRef};
 
@@ -243,8 +243,8 @@ fn register_loop_node(state: &Arc<LoopState>) -> KernelResult<()> {
 }
 
 impl CharDevice for LoopControl {
-    fn poll(&self, events: i16) -> i16 {
-        events & (CHAR_POLLIN | CHAR_POLLOUT)
+    fn poll(&self, request: Readiness) -> Readiness {
+        request.intersect(Readiness::READABLE.union(Readiness::WRITABLE))
     }
 
     fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {

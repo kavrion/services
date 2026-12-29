@@ -1,6 +1,6 @@
 //! Atomic KMS commit check and apply for the single CRTC/connector/planes.
 //!
-//! `DRM_IOCTL_MODE_ATOMIC` and the legacy `MODE_OBJ_SETPROPERTY` path share
+//! The atomic commit request and the legacy object-property path share
 //! this state machine. A commit is parsed into a pending snapshot, validated
 //! as a whole (all-or-nothing), and only applied when not `TEST_ONLY`. The
 //! primary plane supports full-screen unscaled buffers. The cursor plane
@@ -8,15 +8,14 @@
 //! as the cursor size. Gamma/degamma LUT blobs are validated and stored.
 
 use kernel_gfx::drm::{
-    DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC,
-    DRM_MODE_OBJECT_PLANE, DrmError, DrmModeSetPlane, KmsMode, MOCK_CONNECTOR_ID, MOCK_CRTC_ID,
-    ScanoutInfo,
+    Dpms, DrmError, KmsMode, MAX_DUMB_HEIGHT, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID,
+    ObjectType, PlaneRequest, ScanoutInfo,
 };
 
 use crate::drm::props::{
     CURSOR_PLANE_ID, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W,
     PROP_CRTC_X, PROP_CRTC_Y, PROP_DEGAMMA_LUT, PROP_DPMS, PROP_FB_ID, PROP_GAMMA_LUT,
-    PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y, PROP_TYPE, decode_mode_info,
+    PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y, PROP_TYPE, decode_mode_blob,
     valid_gamma_lut,
 };
 
@@ -27,7 +26,7 @@ use super::state::{BackendState, PlaneState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtomicProp {
     pub obj_id: u32,
-    pub obj_type: u32,
+    pub obj_type: ObjectType,
     pub prop_id: u32,
     pub value: u64,
 }
@@ -49,7 +48,7 @@ struct Pending {
     degamma_lut_blob: u32,
     plane: PlaneState,
     cursor: PlaneState,
-    connector_dpms: u32,
+    connector_dpms: Dpms,
     connector_crtc_id: u32,
     explicit_mode_blob: bool,
     explicit_connector_crtc: bool,
@@ -70,8 +69,8 @@ impl DrmBackend {
         apply_atomic(&mut state, props, test_only)
     }
 
-    /// Legacy `DRM_IOCTL_MODE_SETPLANE` for the primary or cursor plane.
-    pub fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+    /// Legacy plane update for the primary or cursor plane.
+    pub fn set_plane(&self, request: &PlaneRequest) -> Result<(), DrmError> {
         if request.plane_id != PRIMARY_PLANE_ID && request.plane_id != CURSOR_PLANE_ID {
             return Err(DrmError::NotFound);
         }
@@ -111,7 +110,7 @@ impl DrmBackend {
 fn plane_prop(obj_id: u32, prop_id: u32, value: u64) -> AtomicProp {
     AtomicProp {
         obj_id,
-        obj_type: DRM_MODE_OBJECT_PLANE,
+        obj_type: ObjectType::Plane,
         prop_id,
         value,
     }
@@ -221,7 +220,7 @@ fn apply_property(
     prop: &AtomicProp,
 ) -> Result<(), DrmError> {
     match prop.obj_type {
-        DRM_MODE_OBJECT_CRTC => {
+        ObjectType::Crtc => {
             if prop.obj_id != MOCK_CRTC_ID {
                 return Err(DrmError::NotFound);
             }
@@ -241,11 +240,11 @@ fn apply_property(
                         let blob_id =
                             u32::try_from(prop.value).map_err(|_| DrmError::InvalidArgument)?;
                         let blob = state.blobs.get(&blob_id).ok_or(DrmError::NotFound)?;
-                        let info = decode_mode_info(&blob.data).ok_or(DrmError::InvalidArgument)?;
+                        let info = decode_mode_blob(&blob.data).ok_or(DrmError::InvalidArgument)?;
                         if info.hdisplay == 0
                             || info.vdisplay == 0
-                            || u32::from(info.hdisplay) > DRM_MAX_DUMB_WIDTH
-                            || u32::from(info.vdisplay) > DRM_MAX_DUMB_HEIGHT
+                            || u32::from(info.hdisplay) > MAX_DUMB_WIDTH
+                            || u32::from(info.vdisplay) > MAX_DUMB_HEIGHT
                         {
                             return Err(DrmError::InvalidArgument);
                         }
@@ -266,16 +265,14 @@ fn apply_property(
                 _ => return Err(DrmError::InvalidArgument),
             }
         }
-        DRM_MODE_OBJECT_CONNECTOR => {
+        ObjectType::Connector => {
             if prop.obj_id != MOCK_CONNECTOR_ID {
                 return Err(DrmError::NotFound);
             }
             match prop.prop_id {
                 PROP_DPMS => {
-                    if prop.value > u64::from(kernel_gfx::drm::DRM_MODE_DPMS_OFF) {
-                        return Err(DrmError::InvalidArgument);
-                    }
-                    pending.connector_dpms = prop.value as u32;
+                    pending.connector_dpms =
+                        Dpms::from_u64(prop.value).ok_or(DrmError::InvalidArgument)?;
                 }
                 PROP_CRTC_ID => {
                     if prop.value != 0 && prop.value != u64::from(MOCK_CRTC_ID) {
@@ -287,7 +284,7 @@ fn apply_property(
                 _ => return Err(DrmError::InvalidArgument),
             }
         }
-        DRM_MODE_OBJECT_PLANE => {
+        ObjectType::Plane => {
             let is_cursor = if prop.obj_id == PRIMARY_PLANE_ID {
                 false
             } else if prop.obj_id == CURSOR_PLANE_ID {
@@ -427,7 +424,11 @@ fn validate_lut_blob(state: &BackendState, value: u64) -> Result<u32, DrmError> 
     }
     let blob_id = u32::try_from(value).map_err(|_| DrmError::InvalidArgument)?;
     let blob = state.blobs.get(&blob_id).ok_or(DrmError::NotFound)?;
-    if !valid_gamma_lut(&blob.data) {
+    let data = match &blob.data {
+        kernel_gfx::drm::BlobData::Raw(data) => data.as_slice(),
+        _ => return Err(DrmError::InvalidArgument),
+    };
+    if !valid_gamma_lut(data) {
         return Err(DrmError::InvalidArgument);
     }
     Ok(blob_id)

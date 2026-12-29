@@ -2,7 +2,7 @@
 
 use super::super::backend::DrmBackend;
 use super::*;
-use kernel_gfx::drm::{DrmModeFbCmd2, DumbBuffer, SetCrtcRequest};
+use kernel_gfx::drm::{DumbBuffer, FramebufferDesc2, SetCrtcRequest};
 
 fn device() -> Arc<DrmBackend> {
     Arc::new(DrmBackend::new())
@@ -79,13 +79,13 @@ fn framebuffer_handles_are_file_scoped() {
     let first = DrmFile::new(ops(&backend));
     let second = DrmFile::new(ops(&backend));
     let dumb = first.create_dumb(DumbBuffer::new(32, 32, 32)).unwrap();
-    let add = DrmModeFbCmd2 {
+    let add = FramebufferDesc2 {
         width: 32,
         height: 32,
-        pixel_format: kernel_gfx::drm::DRM_FORMAT_XRGB8888,
+        pixel_format: kernel_gfx::drm::DisplayFormat::Xrgb8888,
         handles: [dumb.handle, 0, 0, 0],
         pitches: [dumb.pitch, 0, 0, 0],
-        ..DrmModeFbCmd2::default()
+        ..FramebufferDesc2::default()
     };
     let fb = first.add_fb2(add).unwrap();
     assert_eq!(second.remove_fb(fb), Err(DrmError::NotFound));

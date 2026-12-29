@@ -1,65 +1,68 @@
-//! Kernel log ring buffer, `/dev/kmsg` and `/proc/kmsg` source.
+//! Kernel log ring buffer captured from the console.
+//!
+//! The service stores complete kernel console lines in a fixed ring of records
+//! with a sequence number, a monotonic boot timestamp and an opaque priority
+//! tag. It defines no userspace device node, device numbers, plain-text prefix
+//! or wire layout: the active ABI personality formats records and exposes its
+//! own device and filesystem views on top of this ring.
 //!
 //! Every line written to the kernel console with a `kernel:` prefix is
-//! captured into a fixed ring of records (no allocation in the console write
-//! path). Records carry a monotonic boot timestamp and a syslog priority;
-//! `/dev/kmsg` exposes the Linux `priority,seq,usec,flags;message` record
-//! format consumed by systemd-journald and dmesg, while syslog(2) and
-//! `/proc/kmsg` consume the plain text lines.
-//!
-//! The userland console mirror (`/dev/console`) also goes through the same
-//! `KernelConsole`, so the capture state machine ignores lines that do not
-//! start with `kernel:` instead of polluting the kernel log with getty and
-//! login prompts.
+//! captured into the ring (no allocation in the console write path). The
+//! userland console mirror shares the same `KernelConsole`, so lines that do
+//! not start with `kernel:` are discarded until the next newline instead of
+//! polluting the kernel log with getty and login prompts.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::char::{CHAR_POLLIN, CHAR_POLLOUT, CharDevice};
 
-/// Linux major/minor of `/dev/kmsg`.
-pub const KMSG_MAJOR: u32 = 1;
-/// Linux minor of `/dev/kmsg`.
-pub const KMSG_MINOR: u32 = 11;
 /// Record ring capacity. Boot emits roughly 100 lines; 256 keeps headroom for
 /// runtime messages while staying small in BSS.
 const MAX_RECORDS: usize = 256;
-/// Maximum stored message bytes per record (excluding the `kernel:` prefix
-/// truncation is handled by the caller).
-const MAX_MESSAGE: usize = 256;
-/// Prefix accepted as a kernel log line.
+/// Maximum stored message bytes per record.
+pub const MAX_MESSAGE: usize = 256;
+/// Prefix accepted as a kernel log line on the console.
 const KERNEL_PREFIX: &[u8] = b"kernel:";
-/// Default syslog priority for kernel messages (`LOG_INFO`, facility 0).
-const DEFAULT_PRIORITY: u16 = 6;
+/// Default priority tag stored with captured kernel console lines.
+pub const DEFAULT_PRIORITY: u16 = 6;
 
-#[derive(Clone, Copy)]
-struct Record {
-    seq: u64,
-    sec: u64,
-    usec: u64,
-    priority: u16,
+/// Immutable snapshot of one stored log record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    /// Monotonic record sequence number.
+    pub seq: u64,
+    /// Monotonic boot timestamp in nanoseconds.
+    pub timestamp_ns: u64,
+    /// Opaque caller priority tag mapped by the active ABI personality.
+    pub priority: u16,
     len: u16,
     text: [u8; MAX_MESSAGE],
 }
 
-const EMPTY_RECORD: Record = Record {
+impl LogRecord {
+    /// Stored message bytes without any prefix or trailing newline.
+    pub fn text(&self) -> &[u8] {
+        &self.text[..usize::from(self.len)]
+    }
+
+    /// Number of valid message bytes.
+    pub const fn text_len(&self) -> u16 {
+        self.len
+    }
+}
+
+const EMPTY_RECORD: LogRecord = LogRecord {
     seq: 0,
-    sec: 0,
-    usec: 0,
+    timestamp_ns: 0,
     priority: DEFAULT_PRIORITY,
     len: 0,
     text: [0; MAX_MESSAGE],
 };
 
 struct LogState {
-    records: [Record; MAX_RECORDS],
+    records: [LogRecord; MAX_RECORDS],
     head: usize,
     count: usize,
     next_seq: u64,
@@ -84,24 +87,16 @@ impl LogState {
 
 static KLOG: SpinLock<LogState> = SpinLock::new(LogState::new());
 
-/// Split a monotonic nanosecond timestamp into Linux kmsg seconds/microseconds.
-fn timestamp(now_ns: u64) -> (u64, u64) {
-    let sec = now_ns / 1_000_000_000;
-    let usec = (now_ns % 1_000_000_000) / 1_000;
-    (sec, usec)
-}
-
 /// Append one complete record to `state`, overwriting the oldest when full.
-fn push_locked(state: &mut LogState, priority: u16, text: &[u8], now_ns: u64) {
-    let (sec, usec) = timestamp(now_ns);
+fn push_locked(state: &mut LogState, priority: u16, text: &[u8], now_ns: u64) -> u64 {
     let len = text.len().min(MAX_MESSAGE);
     let mut record = EMPTY_RECORD;
     record.seq = state.next_seq;
-    record.sec = sec;
-    record.usec = usec;
+    record.timestamp_ns = now_ns;
     record.priority = priority;
     record.len = len as u16;
     record.text[..len].copy_from_slice(&text[..len]);
+    let seq = record.seq;
     state.next_seq = state.next_seq.wrapping_add(1);
     if state.count < MAX_RECORDS {
         let index = (state.head + state.count) % MAX_RECORDS;
@@ -111,6 +106,7 @@ fn push_locked(state: &mut LogState, priority: u16, text: &[u8], now_ns: u64) {
         state.records[state.head] = record;
         state.head = (state.head + 1) % MAX_RECORDS;
     }
+    seq
 }
 
 /// Whether `state` has a record with sequence `cursor` or newer.
@@ -136,7 +132,7 @@ pub fn oldest_seq() -> u64 {
     }
 }
 
-/// Whether a `/dev/kmsg` reader at `cursor` has unread records.
+/// Whether a reader at `cursor` has unread records.
 pub fn has_unread(cursor: u64) -> bool {
     let state = KLOG.lock();
     has_unread_locked(&state, cursor)
@@ -145,8 +141,8 @@ pub fn has_unread(cursor: u64) -> bool {
 /// Capture console bytes into the kernel log ring.
 ///
 /// Only complete lines beginning with `kernel:` are stored. The userland
-/// `/dev/console` mirror shares `KernelConsole`, so lines from getty or
-/// systemd are discarded until the next newline.
+/// console mirror shares `KernelConsole`, so lines from getty or systemd are
+/// discarded until the next newline.
 pub fn capture(bytes: &[u8]) {
     let Some(mut state) = KLOG.try_lock() else {
         return;
@@ -218,180 +214,55 @@ pub fn capture(bytes: &[u8]) {
     }
 }
 
-/// Append a user-supplied `/dev/kmsg` line (without the newline).
-fn push_user_line(line: &[u8]) {
+/// Append one already-decoded record and wake log pollers.
+///
+/// `priority` is an opaque tag; ABI personalities parse and validate their own
+/// wire priority syntax before calling this function. Returns the new sequence
+/// number.
+pub fn push(priority: u16, text: &[u8]) -> u64 {
     let now_ns = monotonic_nanos();
-    let (priority, text) = parse_priority(line);
-    if text.is_empty() {
-        return;
-    }
-    {
+    let seq = {
         let mut state = KLOG.lock();
-        push_locked(&mut state, priority, text, now_ns);
-    }
+        push_locked(&mut state, priority, text, now_ns)
+    };
     crate::process::wake_poll_waiters();
+    seq
 }
 
-/// Parse an optional `<priority>` prefix from a `/dev/kmsg` write payload.
-fn parse_priority(line: &[u8]) -> (u16, &[u8]) {
-    if line.first() != Some(&b'<') {
-        return (DEFAULT_PRIORITY, line);
-    }
-    let Some(end) = line.iter().position(|&byte| byte == b'>') else {
-        return (DEFAULT_PRIORITY, line);
-    };
-    if end <= 1 || end > 4 {
-        return (DEFAULT_PRIORITY, line);
-    }
-    let mut priority: u16 = 0;
-    for &byte in &line[1..end] {
-        if !byte.is_ascii_digit() {
-            return (DEFAULT_PRIORITY, line);
-        }
-        priority = priority
-            .saturating_mul(10)
-            .saturating_add(u16::from(byte - b'0'));
-    }
-    if priority > 999 {
-        return (DEFAULT_PRIORITY, line);
-    }
-    (priority, &line[end + 1..])
-}
-
-/// Read one record in `/dev/kmsg` format for a per-open `cursor`.
-pub fn read_record(cursor: &mut u64, out: &mut [u8]) -> KernelResult<usize> {
-    if out.is_empty() {
-        return Ok(0);
-    }
-    let record = {
-        let state = KLOG.lock();
-        if state.count == 0 {
-            return Err(KernelError::WouldBlock);
-        }
-        let oldest = state.records[state.head].seq;
-        let newest = state.records[(state.head + state.count - 1) % MAX_RECORDS].seq;
-        if *cursor < oldest {
-            *cursor = oldest;
-        }
-        if *cursor > newest {
-            return Err(KernelError::WouldBlock);
-        }
-        let offset = usize::try_from(*cursor - oldest).unwrap_or(0);
-        let index = (state.head + offset) % MAX_RECORDS;
-        state.records[index]
-    };
-    let mut formatted = String::new();
-    let _ = write!(
-        formatted,
-        "{},{},{},-;",
-        record.priority, record.seq, record.usec
-    );
-    let text = &record.text[..usize::from(record.len)];
-    if let Ok(text) = core::str::from_utf8(text) {
-        formatted.push_str(text);
-    } else {
-        for &byte in text {
-            formatted.push(char::from(byte));
-        }
-    }
-    formatted.push('\n');
-    let bytes = formatted.as_bytes();
-    if out.len() < bytes.len() {
-        return Err(KernelError::InvalidArgument);
-    }
-    out[..bytes.len()].copy_from_slice(bytes);
-    *cursor = record.seq.wrapping_add(1);
-    Ok(bytes.len())
-}
-
-/// Whether a record belongs to the kernel syslog facility.
-fn is_kernel_priority(priority: u16) -> bool {
-    priority < 8
-}
-
-/// Length of a plain-text line including the `kernel: ` display prefix.
-fn plain_line_len(record: &Record) -> usize {
-    usize::from(record.len)
-        + if is_kernel_priority(record.priority) {
-            KERNEL_PREFIX.len() + 1
-        } else {
-            0
-        }
-}
-
-/// Copy a record as a plain text line with the syslog `kernel: ` prefix.
-fn copy_plain(record: &Record, out: &mut [u8]) -> usize {
-    let text = &record.text[..usize::from(record.len)];
-    let mut position = 0;
-    if is_kernel_priority(record.priority) {
-        out[..KERNEL_PREFIX.len()].copy_from_slice(KERNEL_PREFIX);
-        position = KERNEL_PREFIX.len();
-        out[position] = b' ';
-        position += 1;
-    }
-    out[position..position + text.len()].copy_from_slice(text);
-    position + text.len()
-}
-
-/// Read one plain text line for syslog(2) `READ` and `/proc/kmsg`.
-pub fn read_plain(cursor: &mut u64, out: &mut [u8]) -> KernelResult<usize> {
-    if out.is_empty() {
-        return Ok(0);
-    }
-    let record = {
-        let state = KLOG.lock();
-        if state.count == 0 {
-            return Err(KernelError::WouldBlock);
-        }
-        let oldest = state.records[state.head].seq;
-        let newest = state.records[(state.head + state.count - 1) % MAX_RECORDS].seq;
-        if *cursor < oldest {
-            *cursor = oldest;
-        }
-        if *cursor > newest {
-            return Err(KernelError::WouldBlock);
-        }
-        let offset = usize::try_from(*cursor - oldest).unwrap_or(0);
-        let index = (state.head + offset) % MAX_RECORDS;
-        state.records[index]
-    };
-    let total = plain_line_len(&record) + 1;
-    if out.len() < total {
-        return Err(KernelError::InvalidArgument);
-    }
-    let written = copy_plain(&record, out);
-    out[written] = b'\n';
-    *cursor = record.seq.wrapping_add(1);
-    Ok(total)
-}
-
-/// Plain text of every record currently in the ring, one per line.
-pub fn text_all() -> Vec<u8> {
+/// Peek the record at `cursor`, returning it and the next cursor.
+///
+/// A cursor older than the oldest retained record advances to the oldest
+/// record; a cursor past the newest record reports [`KernelError::WouldBlock`].
+/// An empty ring also reports [`KernelError::WouldBlock`].
+pub fn record_at(cursor: u64) -> KernelResult<(LogRecord, u64)> {
     let state = KLOG.lock();
-    let mut output = Vec::new();
+    if state.count == 0 {
+        return Err(KernelError::WouldBlock);
+    }
+    let oldest = state.records[state.head].seq;
+    let newest = state.records[(state.head + state.count - 1) % MAX_RECORDS].seq;
+    let cursor = cursor.max(oldest);
+    if cursor > newest {
+        return Err(KernelError::WouldBlock);
+    }
+    let offset = usize::try_from(cursor - oldest).unwrap_or(0);
+    let index = (state.head + offset) % MAX_RECORDS;
+    let record = state.records[index];
+    Ok((record, record.seq.wrapping_add(1)))
+}
+
+/// Snapshot every retained record in chronological order.
+pub fn snapshot() -> Vec<LogRecord> {
+    let state = KLOG.lock();
+    let mut records = Vec::with_capacity(state.count);
     for offset in 0..state.count {
         let index = (state.head + offset) % MAX_RECORDS;
-        let record = &state.records[index];
-        let mut line = [0u8; MAX_MESSAGE + KERNEL_PREFIX.len() + 2];
-        let written = copy_plain(record, &mut line);
-        output.extend_from_slice(&line[..written]);
-        output.push(b'\n');
+        records.push(state.records[index]);
     }
-    output
+    records
 }
 
-/// Total bytes of plain text currently stored.
-pub fn text_size() -> u64 {
-    let state = KLOG.lock();
-    let mut total = 0u64;
-    for offset in 0..state.count {
-        let index = (state.head + offset) % MAX_RECORDS;
-        total = total.saturating_add(plain_line_len(&state.records[index]) as u64 + 1);
-    }
-    total
-}
-
-/// Logical size of the kernel log buffer reported by syslog `SIZE_BUFFER`.
+/// Logical size of the kernel log buffer in bytes.
 pub fn buffer_size() -> u64 {
     (MAX_RECORDS * (MAX_MESSAGE + 1)) as u64
 }
@@ -407,7 +278,7 @@ pub fn clear() {
 }
 
 /// Clear the ring and sequence counter for host tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn reset_for_tests() {
     let mut state = KLOG.lock();
     state.records = [EMPTY_RECORD; MAX_RECORDS];
@@ -417,107 +288,6 @@ pub fn reset_for_tests() {
     state.partial = [0; MAX_MESSAGE];
     state.partial_len = 0;
     state.discard = false;
-}
-
-/// Factory object registered as `/dev/kmsg`.
-pub struct KmsgDevice;
-
-impl CharDevice for KmsgDevice {
-    fn open(&self) -> KernelResult<Option<Arc<dyn CharDevice>>> {
-        Ok(Some(Arc::new(KmsgFile::new())))
-    }
-}
-
-struct WriteState {
-    buffer: [u8; 512],
-    len: usize,
-    overflow: bool,
-}
-
-struct KmsgFile {
-    cursor: AtomicU64,
-    write: SpinLock<WriteState>,
-}
-
-impl KmsgFile {
-    fn new() -> Self {
-        Self {
-            cursor: AtomicU64::new(oldest_seq()),
-            write: SpinLock::new(WriteState {
-                buffer: [0; 512],
-                len: 0,
-                overflow: false,
-            }),
-        }
-    }
-}
-
-impl CharDevice for KmsgFile {
-    fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let mut cursor = self.cursor.load(Ordering::Relaxed);
-        match read_record(&mut cursor, buffer) {
-            Ok(read) => {
-                self.cursor.store(cursor, Ordering::Relaxed);
-                Ok(read)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
-        let mut state = self.write.lock();
-        for &byte in data {
-            if state.overflow {
-                if byte == b'\n' {
-                    state.overflow = false;
-                    state.len = 0;
-                }
-                continue;
-            }
-            if byte == b'\n' {
-                let len = state.len;
-                let mut line = [0u8; 512];
-                line[..len].copy_from_slice(&state.buffer[..len]);
-                state.len = 0;
-                drop(state);
-                push_user_line(&line[..len]);
-                state = self.write.lock();
-            } else if byte == b'\r' {
-                continue;
-            } else if state.len < state.buffer.len() {
-                let index = state.len;
-                state.buffer[index] = byte;
-                state.len = index + 1;
-            } else {
-                state.overflow = true;
-            }
-        }
-        Ok(data.len())
-    }
-
-    fn poll(&self, events: i16) -> i16 {
-        let mut revents = 0;
-        if events & CHAR_POLLIN != 0 && has_unread(self.cursor.load(Ordering::Relaxed)) {
-            revents |= CHAR_POLLIN;
-        }
-        if events & CHAR_POLLOUT != 0 {
-            revents |= CHAR_POLLOUT;
-        }
-        revents
-    }
-}
-
-/// New `/dev/kmsg` device object for the devfs registry.
-pub fn kmsg_device() -> Arc<dyn CharDevice> {
-    Arc::new(KmsgDevice)
-}
-
-/// Format helper used by syslog diagnostics in tests.
-pub fn format_record(priority: u16, seq: u64, usec: u64, text: &str) -> String {
-    format!("{priority},{seq},{usec},-;{text}\n")
 }
 
 #[cfg(test)]
@@ -534,70 +304,98 @@ mod tests {
         let _guard = lock();
         reset_for_tests();
         capture(b"kernel: hello");
-        assert!(text_all().is_empty());
+        assert!(snapshot().is_empty());
         capture(b" world\n");
-        assert_eq!(text_all(), b"kernel: hello world\n");
+        let records = snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].text(), b"hello world");
+        assert_eq!(records[0].priority, DEFAULT_PRIORITY);
         capture(b"getty prompt");
         capture(b"\nkernel: second\n");
-        assert_eq!(text_all(), b"kernel: hello world\nkernel: second\n");
+        let records = snapshot();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].text(), b"second");
+        assert_eq!(records[0].seq + 1, records[1].seq);
         reset_for_tests();
     }
 
     #[test]
-    fn kmsg_records_use_linux_devkmsg_layout_and_cursor() {
+    fn record_cursor_clamps_and_reports_would_block() {
         let _guard = lock();
         reset_for_tests();
-        capture(b"kernel: boot ok\n");
-        let mut cursor = oldest_seq();
-        let mut out = [0u8; 128];
-        let read = read_record(&mut cursor, &mut out).expect("record");
-        let text = core::str::from_utf8(&out[..read]).expect("utf8");
-        assert!(text.starts_with("6,0,"), "{text}");
-        assert!(text.ends_with(",-;boot ok\n"), "{text}");
-        assert_eq!(
-            read_record(&mut cursor, &mut out),
-            Err(KernelError::WouldBlock)
-        );
+        assert_eq!(record_at(0), Err(KernelError::WouldBlock));
+        let first = push(6, b"first");
+        let second = push(6, b"second");
+        assert_eq!(first, 0);
+        assert_eq!(second, 1);
+        assert!(has_unread(0));
+        assert!(has_unread(second));
+        let (record, next) = record_at(0).expect("first record");
+        assert_eq!(record.seq, first);
+        assert_eq!(record.text(), b"first");
+        assert_eq!(next, second);
+        let (record, next) = record_at(next).expect("second record");
+        assert_eq!(record.seq, second);
+        assert_eq!(record.text(), b"second");
+        assert_eq!(record_at(next), Err(KernelError::WouldBlock));
+        assert!(!has_unread(next));
+        // Advancing past the newest record is idle, not an error.
+        assert_eq!(record_at(next + 10), Err(KernelError::WouldBlock));
         reset_for_tests();
     }
 
     #[test]
-    fn kmsg_device_reads_formatted_records_and_accepts_writes() {
+    fn ring_overwrites_oldest_and_clamps_stale_cursors() {
         let _guard = lock();
         reset_for_tests();
-        capture(b"kernel: boot ok\n");
-        let device = KmsgDevice
-            .open()
-            .expect("open")
-            .expect("per-open kmsg object");
-        let mut buffer = [0u8; 128];
-        let read = device.read(0, &mut buffer).expect("read record");
-        let text = core::str::from_utf8(&buffer[..read]).expect("utf8");
-        assert!(text.ends_with(",-;boot ok\n"), "{text}");
-        assert_eq!(device.read(0, &mut buffer), Err(KernelError::WouldBlock));
-        assert_eq!(device.poll(CHAR_POLLIN), 0);
-        assert_eq!(device.write(0, b"<14>user: hi\n"), Ok(13));
-        assert_eq!(device.poll(CHAR_POLLIN), CHAR_POLLIN);
-        let written = device.read(0, &mut buffer).expect("user record");
-        let text = core::str::from_utf8(&buffer[..written]).expect("utf8");
-        assert!(text.starts_with("14,1,"), "{text}");
-        assert!(text.ends_with(",-;user: hi\n"), "{text}");
+        for index in 0..(MAX_RECORDS + 2) {
+            let line = [b'a' + (index % 26) as u8];
+            push(6, &line);
+        }
+        let records = snapshot();
+        assert_eq!(records.len(), MAX_RECORDS);
+        assert_eq!(records[0].seq, 2);
+        assert_eq!(records[MAX_RECORDS - 1].seq, MAX_RECORDS as u64 + 1);
+        assert_eq!(oldest_seq(), 2);
+        let (record, next) = record_at(0).expect("clamped cursor");
+        assert_eq!(record.seq, 2);
+        assert_eq!(next, 3);
+        // A cursor before the retained window is clamped, not an error.
+        let (record, _) = record_at(1).expect("clamped cursor inside history");
+        assert_eq!(record.seq, 2);
         reset_for_tests();
     }
 
     #[test]
-    fn priority_prefix_is_parsed_for_user_kmsg_writes() {
-        assert_eq!(
-            parse_priority(b"<14>ident: hi"),
-            (14, b"ident: hi".as_slice())
-        );
-        assert_eq!(
-            parse_priority(b"plain"),
-            (DEFAULT_PRIORITY, b"plain".as_slice())
-        );
-        assert_eq!(
-            parse_priority(b"<abc>no"),
-            (DEFAULT_PRIORITY, b"<abc>no".as_slice())
-        );
+    fn clear_keeps_the_sequence_counter() {
+        let _guard = lock();
+        reset_for_tests();
+        let first = push(6, b"line");
+        assert_eq!(oldest_seq(), first);
+        clear();
+        assert!(snapshot().is_empty());
+        assert!(!has_unread(0));
+        assert_eq!(oldest_seq(), first + 1);
+        let second = push(6, b"next");
+        assert_eq!(second, first + 1);
+        assert_eq!(record_at(second).expect("next record").0.text(), b"next");
+        reset_for_tests();
+    }
+
+    #[test]
+    fn timestamp_and_priority_are_preserved() {
+        let _guard = lock();
+        reset_for_tests();
+        let before = monotonic_nanos();
+        let seq = push(14, b"user: hi");
+        let after = monotonic_nanos();
+        let records = snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, seq);
+        assert_eq!(records[0].priority, 14);
+        assert_eq!(records[0].text_len(), 8);
+        assert!(records[0].timestamp_ns >= before);
+        assert!(records[0].timestamp_ns <= after);
+        reset_for_tests();
     }
 }

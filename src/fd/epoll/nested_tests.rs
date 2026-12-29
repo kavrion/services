@@ -1,7 +1,9 @@
 //! Host tests for polling epoll descriptors and nested epoll instances.
 
 use super::*;
-use crate::fd::{fd_close, fd_close_all, fd_init, fd_pipe, fd_read, fd_write};
+use crate::fd::{
+    EpollOp, Interest, Readiness, fd_close, fd_close_all, fd_init, fd_pipe, fd_read, fd_write,
+};
 
 const SLOT: usize = 0;
 
@@ -19,26 +21,35 @@ fn nested_epoll_and_poll_on_epoll_fd_report_ready_events() {
     let (read_fd, write_fd) = fd_pipe(SLOT, false, false).unwrap();
     let inner_state = fd_epoll_state(SLOT, inner).unwrap();
     let outer_state = fd_epoll_state(SLOT, outer).unwrap();
-    fd_epoll_ctl(SLOT, inner, EPOLL_CTL_ADD, read_fd, POLLIN as u32, 0x11).unwrap();
-    fd_epoll_ctl(SLOT, outer, EPOLL_CTL_ADD, inner, POLLIN as u32, 0x22).unwrap();
+    fd_epoll_ctl(SLOT, inner, EpollOp::Add, read_fd, Interest::READABLE, 0x11).unwrap();
+    fd_epoll_ctl(SLOT, outer, EpollOp::Add, inner, Interest::READABLE, 0x22).unwrap();
 
-    assert_eq!(crate::fd::fd_poll(SLOT, inner, POLLIN), 0);
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, inner, Readiness::READABLE),
+        Readiness::NONE
+    );
     assert!(epoll_collect(SLOT, &outer_state, 8).is_empty());
 
     fd_write(SLOT, write_fd, b"x").unwrap();
-    assert_eq!(crate::fd::fd_poll(SLOT, inner, POLLIN), POLLIN);
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, inner, Readiness::READABLE),
+        Readiness::READABLE
+    );
     assert_eq!(
         epoll_collect(SLOT, &outer_state, 8),
-        [(POLLIN as u32, 0x22)]
+        [(Readiness::READABLE, 0x22)]
     );
     assert_eq!(
         epoll_collect(SLOT, &inner_state, 8),
-        [(POLLIN as u32, 0x11)]
+        [(Readiness::READABLE, 0x11)]
     );
 
     let mut byte = [0u8; 1];
     assert_eq!(fd_read(SLOT, read_fd, &mut byte).unwrap(), 1);
-    assert_eq!(crate::fd::fd_poll(SLOT, inner, POLLIN), 0);
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, inner, Readiness::READABLE),
+        Readiness::NONE
+    );
     assert!(epoll_collect(SLOT, &outer_state, 8).is_empty());
 
     fd_close(SLOT, read_fd).unwrap();
@@ -49,45 +60,92 @@ fn nested_epoll_and_poll_on_epoll_fd_report_ready_events() {
     fd_init(SLOT).unwrap();
 }
 
+struct NestedSpecialProvider;
+
+impl crate::fd::SpecialPollProvider for NestedSpecialProvider {
+    fn handles(&self, path: &str) -> bool {
+        path.ends_with("/test-mounts")
+    }
+
+    fn open_state(&self, _path: &str) -> u64 {
+        crate::vfs::mount_generation()
+    }
+
+    fn readiness(
+        &self,
+        _path: &str,
+        request: Readiness,
+        state: &mut u64,
+        consume: bool,
+    ) -> Readiness {
+        let generation = crate::vfs::mount_generation();
+        if *state != generation {
+            if consume {
+                *state = generation;
+            }
+            if request.contains(Readiness::READABLE) {
+                return Readiness::READABLE;
+            }
+        }
+        Readiness::NONE
+    }
+}
+
 #[test]
-fn polling_nested_epoll_does_not_consume_mountinfo_edge() {
+fn polling_nested_epoll_does_not_consume_special_provider_edge() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
-    let _ = crate::vfs::umount("/proc");
-    crate::vfs::mount("/proc", "proc", "proc", 0).unwrap();
+    crate::fd::clear_special_poll_provider();
+    let fixture = crate::vfs::open(
+        "/test-mounts",
+        kavrion_abi::flags::OpenFlags::CREAT | kavrion_abi::flags::OpenFlags::WRONLY,
+        kavrion_abi::types::Mode::new(0o444),
+    )
+    .unwrap();
+    crate::vfs::close(fixture).unwrap();
+    crate::fd::set_special_poll_provider(alloc::sync::Arc::new(NestedSpecialProvider));
     let inner = fd_epoll_create(SLOT, true).unwrap();
     let outer = fd_epoll_create(SLOT, true).unwrap();
-    let mountinfo = crate::fd::fd_open(
+    let special = crate::fd::fd_open(
         SLOT,
-        "/proc/self/mountinfo",
+        "/test-mounts",
         kavrion_abi::flags::OpenFlags::RDONLY,
         kavrion_abi::types::Mode::new(0o444),
     )
     .unwrap();
     let inner_state = fd_epoll_state(SLOT, inner).unwrap();
     let outer_state = fd_epoll_state(SLOT, outer).unwrap();
-    fd_epoll_ctl(SLOT, inner, EPOLL_CTL_ADD, mountinfo, POLLIN as u32, 0x42).unwrap();
-    fd_epoll_ctl(SLOT, outer, EPOLL_CTL_ADD, inner, POLLIN as u32, 0x24).unwrap();
-    assert_eq!(crate::fd::fd_poll(SLOT, inner, POLLIN), 0);
+    fd_epoll_ctl(SLOT, inner, EpollOp::Add, special, Interest::READABLE, 0x42).unwrap();
+    fd_epoll_ctl(SLOT, outer, EpollOp::Add, inner, Interest::READABLE, 0x24).unwrap();
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, inner, Readiness::READABLE),
+        Readiness::NONE
+    );
 
     crate::vfs::mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
-    // Peeking the outer epoll must not consume the inner mountinfo edge.
-    assert_eq!(crate::fd::fd_poll(SLOT, outer, POLLIN), POLLIN);
+    // Peeking the outer epoll must not consume the inner special edge.
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, outer, Readiness::READABLE),
+        Readiness::READABLE
+    );
     assert_eq!(
         epoll_collect(SLOT, &outer_state, 8),
-        [(POLLIN as u32, 0x24)]
+        [(Readiness::READABLE, 0x24)]
     );
     assert_eq!(
         epoll_collect(SLOT, &inner_state, 8),
-        [(POLLIN as u32, 0x42)]
+        [(Readiness::READABLE, 0x42)]
     );
-    assert_eq!(crate::fd::fd_poll(SLOT, outer, POLLIN), 0);
+    assert_eq!(
+        crate::fd::fd_poll(SLOT, outer, Readiness::READABLE),
+        Readiness::NONE
+    );
 
-    fd_close(SLOT, mountinfo).unwrap();
+    fd_close(SLOT, special).unwrap();
     fd_close(SLOT, inner).unwrap();
     fd_close(SLOT, outer).unwrap();
     crate::vfs::umount("/tmp").unwrap();
-    crate::vfs::umount("/proc").unwrap();
+    crate::fd::clear_special_poll_provider();
     fd_close_all(SLOT);
     fd_init(SLOT).unwrap();
 }

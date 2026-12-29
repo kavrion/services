@@ -6,7 +6,6 @@ use core::ops::{Deref, DerefMut, Index, IndexMut};
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use kavrion_abi::caps::SYS_RESOURCE;
-use kavrion_abi::types::Rlimit;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::arch::x86_64::syscall::{USER_BASE, set_kernel_stack};
 use kernel_core::arch::x86_64::tss;
@@ -21,6 +20,7 @@ use crate::signals::{SIGNAL_COUNT, SigAction};
 use crate::user::USER_STACK_BOTTOM;
 
 use super::cred::Credentials;
+use super::limits::{DEFAULT_LIMITS, Resource, ResourceLimit};
 use super::robust::RobustList;
 use super::sched::{on_page_fault, on_syscall_exit, on_timer};
 use super::{CWD_MAX, DEFAULT_UMASK, KERNEL_STACK_SIZE, MAX_PROCESSES};
@@ -99,32 +99,40 @@ impl Default for Cwd {
     }
 }
 
-/// `SS_DISABLE` value of `stack_t.ss_flags` on x86_64 Linux.
-pub const ALTSTACK_SS_DISABLE: u32 = 2;
-
-/// Per-process alternate signal stack saved by `sigaltstack(2)`.
+/// Per-process alternate signal stack configured through the ABI layer.
 ///
 /// Signal delivery switches to this stack for handlers installed with
-/// `action::ON_STACK`, used by Go, Qt and libc runtimes.
+/// `action::ON_STACK`, used by Go, Qt and libc runtimes. The service models
+/// only the neutral range and enabled state; the userspace `stack_t` flags
+/// and their numeric encoding belong to the ABI personality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AltStack {
     pub sp: u64,
     pub size: u64,
-    pub flags: u32,
+    pub enabled: bool,
 }
 
 impl AltStack {
-    /// Disabled alternate stack, the Linux default.
+    /// Disabled alternate stack, the initial state of every process.
     pub const fn disabled() -> Self {
         Self {
             sp: 0,
             size: 0,
-            flags: ALTSTACK_SS_DISABLE,
+            enabled: false,
+        }
+    }
+
+    /// Enabled alternate stack covering `[sp, sp + size)`.
+    pub const fn new(sp: u64, size: u64) -> Self {
+        Self {
+            sp,
+            size,
+            enabled: true,
         }
     }
 
     pub const fn is_disabled(&self) -> bool {
-        self.flags & ALTSTACK_SS_DISABLE != 0
+        !self.enabled
     }
 }
 
@@ -133,79 +141,6 @@ impl Default for AltStack {
         Self::disabled()
     }
 }
-
-/// Number of Linux `RLIMIT_*` resources (0..=15).
-pub const RLIMIT_COUNT: usize = 16;
-/// Linux `RLIMIT_*` resource numbers (x86_64).
-pub const RLIMIT_CPU: u64 = 0;
-pub const RLIMIT_FSIZE: u64 = 1;
-pub const RLIMIT_DATA: u64 = 2;
-pub const RLIMIT_STACK: u64 = 3;
-pub const RLIMIT_CORE: u64 = 4;
-pub const RLIMIT_RSS: u64 = 5;
-pub const RLIMIT_NPROC: u64 = 6;
-pub const RLIMIT_NOFILE: u64 = 7;
-pub const RLIMIT_MEMLOCK: u64 = 8;
-pub const RLIMIT_AS: u64 = 9;
-pub const RLIMIT_LOCKS: u64 = 10;
-pub const RLIMIT_SIGPENDING: u64 = 11;
-pub const RLIMIT_MSGQUEUE: u64 = 12;
-pub const RLIMIT_NICE: u64 = 13;
-pub const RLIMIT_RTPRIO: u64 = 14;
-pub const RLIMIT_RTTIME: u64 = 15;
-/// Linux `RLIM_INFINITY`.
-pub const RLIM_INFINITY: u64 = u64::MAX;
-
-const RLIMIT_STACK_INDEX: usize = RLIMIT_STACK as usize;
-const RLIMIT_CORE_INDEX: usize = RLIMIT_CORE as usize;
-const RLIMIT_NOFILE_INDEX: usize = RLIMIT_NOFILE as usize;
-const RLIMIT_MEMLOCK_INDEX: usize = RLIMIT_MEMLOCK as usize;
-
-const fn default_rlimit(resource: usize) -> Rlimit {
-    let infinite = Rlimit {
-        rlim_cur: RLIM_INFINITY,
-        rlim_max: RLIM_INFINITY,
-    };
-    match resource {
-        RLIMIT_STACK_INDEX => Rlimit {
-            rlim_cur: 8 * 1024 * 1024,
-            rlim_max: 8 * 1024 * 1024,
-        },
-        RLIMIT_CORE_INDEX => Rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        },
-        RLIMIT_NOFILE_INDEX => Rlimit {
-            rlim_cur: crate::fd::FD_MAX as u64,
-            rlim_max: crate::fd::FD_MAX as u64,
-        },
-        RLIMIT_MEMLOCK_INDEX => Rlimit {
-            rlim_cur: 64 * 1024,
-            rlim_max: 64 * 1024,
-        },
-        _ => infinite,
-    }
-}
-
-/// Default per-process resource limits.
-pub const DEFAULT_RLIMITS: [Rlimit; RLIMIT_COUNT] = [
-    default_rlimit(0),
-    default_rlimit(1),
-    default_rlimit(2),
-    default_rlimit(3),
-    default_rlimit(4),
-    default_rlimit(5),
-    default_rlimit(6),
-    default_rlimit(7),
-    default_rlimit(8),
-    default_rlimit(9),
-    default_rlimit(10),
-    default_rlimit(11),
-    default_rlimit(12),
-    default_rlimit(13),
-    default_rlimit(14),
-    default_rlimit(15),
-];
 
 /// Neutral exit or state-change status recorded for a child process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,8 +191,8 @@ pub struct Process {
     /// True for slots created with `CLONE_THREAD`; they are not waitable.
     pub is_thread: bool,
     /// ABI personality selected for this task. Threads inherit it; `spawn` and
-    /// `exec` may change it. The Linux ABI boot profile starts Linux
-    /// userland, while native KNA-1 tasks select `AbiId::NATIVE`.
+    /// `exec` may change it. A compatibility profile selects its own userland
+    /// personality, while native KNA-1 tasks select `AbiId::NATIVE`.
     pub abi_id: kavrion_abi::AbiId,
     /// User `int *` stored by `set_tid_address`/`CLONE_CHILD_CLEARTID`.
     ///
@@ -310,12 +245,12 @@ pub struct Process {
     pub altstack: AltStack,
     /// File-creation mask.
     pub umask: u32,
-    /// POSIX identity, supplementary groups and capability sets.
+    /// Process identity, supplementary groups and capability sets.
     ///
     /// PID 1 starts as root; `fork` and `CLONE_THREAD` copy the caller's value.
     pub cred: Credentials,
-    /// Per-process Linux resource limits shared by the thread group.
-    pub limits: [Rlimit; RLIMIT_COUNT],
+    /// Per-process resource limits shared by the thread group.
+    pub limits: [ResourceLimit; Resource::COUNT],
     /// Robust futex list saved by `set_robust_list` (stored, not processed).
     pub robust_list: RobustList,
     pub exit_status: ProcessExitStatus,
@@ -451,13 +386,13 @@ pub static INIT_OK: AtomicBool = AtomicBool::new(false);
 pub static SIG_ACTIONS: SpinLock<[[SigAction; SIGNAL_COUNT]; MAX_PROCESSES]> =
     SpinLock::new([[SigAction::DEFAULT; SIGNAL_COUNT]; MAX_PROCESSES]);
 
-/// Side table of per-process I/O priorities (Linux `ioprio` words).
+/// Side table of opaque per-process I/O priority tokens.
 ///
 /// `Process` is copied by value in many tests outside this module, so the
 /// priority lives in a bounded table keyed by PID like the nice-value table.
-/// The default is zero (`IOPRIO_CLASS_NONE`, data 0); the syscall layer
-/// validates class and level before storing. Fork inheritance is not wired
-/// here yet (it belongs in `fork.rs`).
+/// The service only stores the 16-bit token; the ABI personality owns the
+/// encoding, validation and class semantics. The default is zero. Fork
+/// inheritance is wired through `process::priority`.
 #[derive(Clone, Copy)]
 struct IoprioEntry {
     pid: u64,
@@ -594,7 +529,7 @@ pub fn init(root: Frame, bootstrap_stack: u64, brk: u64) -> KernelResult<()> {
                 altstack: AltStack::disabled(),
                 umask: DEFAULT_UMASK,
                 cred: Credentials::root(),
-                limits: DEFAULT_RLIMITS,
+                limits: DEFAULT_LIMITS,
                 robust_list: RobustList::EMPTY,
                 exit_status: ProcessExitStatus::default(),
             });
@@ -687,7 +622,7 @@ pub fn current_resource_slot() -> Option<usize> {
 /// ABI personality of the running task.
 ///
 /// Returns [`kavrion_abi::AbiId::NATIVE`] before the process table exists so
-/// the native KNA-1 personality is the default; Linux ABI profiles switch
+/// the native KNA-1 personality is the default; compatibility profiles switch
 /// PID 1 explicitly during boot.
 pub fn current_abi_id() -> kavrion_abi::AbiId {
     if !INIT_OK.load(Ordering::Acquire) {
@@ -821,7 +756,7 @@ pub fn current_brk() -> u64 {
 /// Replace the program break of the running process.
 ///
 /// The value must stay inside the user window; it does not need to be page
-/// aligned because the break follows the Linux byte-granular contract. Returns
+/// aligned because the break follows the byte-granular contract. Returns
 /// `EAGAIN` (`WouldBlock`) before the process table exists.
 pub fn set_current_brk(brk: u64) -> KernelResult<()> {
     if !INIT_OK.load(Ordering::Acquire) {
@@ -916,21 +851,17 @@ pub fn set_current_umask(mask: u32) -> KernelResult<u32> {
     update_umask(&mut table, mask)
 }
 
-/// Current limit for Linux `RLIMIT_*` resource `resource`.
+/// Current limit for neutral `resource`.
 ///
-/// Unknown resource numbers are `EINVAL`. Before the process table exists the
-/// default limit is returned so early callers and unit tests observe a usable
-/// value.
-pub fn current_rlimit(resource: u64) -> KernelResult<Rlimit> {
-    let index = usize::try_from(resource).map_err(|_| KernelError::InvalidArgument)?;
-    if index >= RLIMIT_COUNT {
-        return Err(KernelError::InvalidArgument);
-    }
+/// Before the process table exists the default limit is returned so early
+/// callers and unit tests observe a usable value.
+pub fn current_resource_limit(resource: Resource) -> KernelResult<ResourceLimit> {
+    let index = resource.index();
     if !INIT_OK.load(Ordering::Acquire) {
-        return Ok(DEFAULT_RLIMITS[index]);
+        return Ok(DEFAULT_LIMITS[index]);
     }
     let table = PROCESSES.lock();
-    Ok(resource_process(&table).map_or(DEFAULT_RLIMITS[index], |process| process.limits[index]))
+    Ok(resource_process(&table).map_or(DEFAULT_LIMITS[index], |process| process.limits[index]))
 }
 
 /// Replace one resource limit of the current process (thread-group shared) and
@@ -938,25 +869,24 @@ pub fn current_rlimit(resource: u64) -> KernelResult<Rlimit> {
 ///
 /// The new soft limit must not exceed the hard limit. Raising the hard limit
 /// requires `SYS_RESOURCE`. Before the process table exists the request is
-/// accepted as a no-op returning the default, matching the previous global
-/// rlimit surface.
-pub fn set_current_rlimit(resource: u64, limit: Rlimit) -> KernelResult<Rlimit> {
-    let index = usize::try_from(resource).map_err(|_| KernelError::InvalidArgument)?;
-    if index >= RLIMIT_COUNT {
-        return Err(KernelError::InvalidArgument);
-    }
-    if limit.rlim_cur > limit.rlim_max {
+/// accepted as a no-op returning the default.
+pub fn set_current_resource_limit(
+    resource: Resource,
+    limit: ResourceLimit,
+) -> KernelResult<ResourceLimit> {
+    let index = resource.index();
+    if !limit.is_valid() {
         return Err(KernelError::InvalidArgument);
     }
     if !INIT_OK.load(Ordering::Acquire) {
-        return Ok(DEFAULT_RLIMITS[index]);
+        return Ok(DEFAULT_LIMITS[index]);
     }
     let mut table = PROCESSES.lock();
     let Some(process) = resource_process_mut(&mut table) else {
-        return Ok(DEFAULT_RLIMITS[index]);
+        return Ok(DEFAULT_LIMITS[index]);
     };
     let previous = process.limits[index];
-    if limit.rlim_max > previous.rlim_max && !process.cred.has_cap_effective(SYS_RESOURCE) {
+    if limit.maximum > previous.maximum && !process.cred.has_cap_effective(SYS_RESOURCE) {
         return Err(KernelError::NotPermitted);
     }
     process.limits[index] = limit;
@@ -965,15 +895,12 @@ pub fn set_current_rlimit(resource: u64, limit: Rlimit) -> KernelResult<Rlimit> 
 
 /// Soft limit of `resource` for process slot `slot`.
 ///
-/// Used by enforcement hooks outside the process module (`fd_insert`, mmap).
-/// It merges the process-table copy with the per-PID table maintained by
-/// `process::limits` so a limit lowered through `prlimit64` is enforced.
-pub fn rlimit_cur_for_slot(slot: usize, resource: usize) -> u64 {
-    if resource >= RLIMIT_COUNT {
-        return RLIM_INFINITY;
-    }
+/// Used by enforcement hooks outside the process module (descriptor install,
+/// mmap). It merges the process-table copy with the per-PID table maintained
+/// by `process::limits` so a limit lowered through the ABI syscall is enforced.
+pub fn resource_limit_for_slot(slot: usize, resource: Resource) -> u64 {
     let table = PROCESSES.lock();
-    rlimit_cur_for_table(&table, slot, resource)
+    resource_limit_for_table(&table, slot, resource)
 }
 
 /// Soft limit of `resource` for process slot `slot` using an already-locked
@@ -981,31 +908,30 @@ pub fn rlimit_cur_for_slot(slot: usize, resource: usize) -> u64 {
 ///
 /// Completion paths run with `PROCESSES` held and must use this variant so
 /// descriptor installation or address-space checks never re-lock the table.
-pub fn rlimit_cur_for_table(table: &ProcessTable, slot: usize, resource: usize) -> u64 {
-    if resource >= RLIMIT_COUNT {
-        return RLIM_INFINITY;
-    }
+pub fn resource_limit_for_table(table: &ProcessTable, slot: usize, resource: Resource) -> u64 {
+    let index = resource.index();
     let leader = resource_slot_for(table, slot);
     let (own, pid) = match table.slots.get(leader).and_then(|slot| slot.as_ref()) {
-        Some(process) => (process.limits[resource].rlim_cur, Some(process.pid)),
-        None => (DEFAULT_RLIMITS[resource].rlim_cur, None),
+        Some(process) => (process.limits[index].current, Some(process.pid)),
+        None => (DEFAULT_LIMITS[index].current, None),
     };
     match pid {
-        Some(pid) => super::limits::limit_of_pid(pid, resource as u64)
-            .map_or(own, |limit| own.min(limit.rlim_cur)),
+        Some(pid) => {
+            super::limits::limit_of_pid(pid, resource).map_or(own, |limit| own.min(limit.current))
+        }
         None => own,
     }
 }
 
-/// Read all resource limits for `pid` from the syscall-layer table.
+/// Read all resource limits for `pid` from the ABI-layer side table.
 ///
 /// Used when copying limits into a child on `fork`/`clone` so limits lowered
-/// or raised through `prlimit64` survive process creation.
-pub fn external_limits_for_pid(pid: u64) -> [Rlimit; RLIMIT_COUNT] {
-    let mut limits = DEFAULT_RLIMITS;
-    for (index, slot) in limits.iter_mut().enumerate() {
-        if let Ok(limit) = super::limits::limit_of_pid(pid, index as u64) {
-            *slot = limit;
+/// or raised through the ABI limit syscall survive process creation.
+pub fn external_limits_for_pid(pid: u64) -> [ResourceLimit; Resource::COUNT] {
+    let mut limits = DEFAULT_LIMITS;
+    for resource in Resource::ALL {
+        if let Ok(limit) = super::limits::limit_of_pid(pid, resource) {
+            limits[resource.index()] = limit;
         }
     }
     limits
@@ -1013,15 +939,13 @@ pub fn external_limits_for_pid(pid: u64) -> [Rlimit; RLIMIT_COUNT] {
 
 /// Combine two limit tables by taking the stricter soft and hard limits.
 pub fn merge_limits(
-    left: &[Rlimit; RLIMIT_COUNT],
-    right: &[Rlimit; RLIMIT_COUNT],
-) -> [Rlimit; RLIMIT_COUNT] {
-    let mut merged = DEFAULT_RLIMITS;
-    for index in 0..RLIMIT_COUNT {
-        merged[index] = Rlimit {
-            rlim_cur: left[index].rlim_cur.min(right[index].rlim_cur),
-            rlim_max: left[index].rlim_max.min(right[index].rlim_max),
-        };
+    left: &[ResourceLimit; Resource::COUNT],
+    right: &[ResourceLimit; Resource::COUNT],
+) -> [ResourceLimit; Resource::COUNT] {
+    let mut merged = DEFAULT_LIMITS;
+    for resource in Resource::ALL {
+        let index = resource.index();
+        merged[index] = left[index].stricter(right[index]);
     }
     merged
 }

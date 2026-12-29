@@ -1,11 +1,11 @@
-//! Dynamic `NETLINK_ROUTE` inventory provider backed by the active NIC.
+//! Dynamic route protocol inventory provider backed by the active NIC.
 //!
 //! The provider reports the loopback interface and, when the network stack is
 //! up, the active Ethernet interface with its MAC address, MTU, flags and
 //! configured IPv4 address. Mutations (`ip link`, `ip addr`, `ip route`,
 //! `ip neigh`) update a mutable overlay, apply reachable changes to the live
 //! [`NetStack`](kernel_net::NetStack) configuration/FIB/ARP cache and trigger
-//! the corresponding rtnetlink broadcasts.
+//! the corresponding neutral route broadcasts.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -15,10 +15,10 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_net::addr::{Ipv4Addr, MacAddr};
 use kernel_net::netdev::NetDevice;
-use kernel_net::netlink::{
-    AF_INET, AF_INET6, IF_OPER_DOWN, IF_OPER_UP, IFF_RUNNING, IFF_UP, RT_SCOPE_LINK,
-    RT_SCOPE_UNIVERSE, RT_TABLE_MAIN, RTN_UNICAST, RTPROT_KERNEL, RouteAddr, RouteEntry, RouteIp,
-    RouteLink, RouteNeighbor, RouteProvider, RouteSnapshot, set_route_provider,
+use kernel_net::{
+    IpFamily, LinkFlags, OperState, RouteAddr, RouteEntry, RouteFlags, RouteIp, RouteKind,
+    RouteLink, RouteNeighbor, RouteProtocol, RouteProvider, RouteScope, RouteSnapshot, RouteTable,
+    set_route_provider,
 };
 
 use super::{STACK, active_config, set_active_config};
@@ -32,18 +32,18 @@ struct InterfaceInfo {
     name: String,
     mac: MacAddr,
     mtu: u32,
-    flags: u32,
+    flags: LinkFlags,
     ip: Ipv4Addr,
     prefix_len: u8,
     gateway: Ipv4Addr,
     dns: Option<Ipv4Addr>,
 }
 
-/// Mutable overlay created on the first rtnetlink mutation.
+/// Mutable overlay created on the first route inventory mutation.
 #[derive(Clone, Default)]
 struct RouteOverlay {
     initialized: bool,
-    flags: u32,
+    flags: LinkFlags,
     addrs: Vec<RouteAddr>,
     routes: Vec<RouteEntry>,
     neighbors: Vec<RouteNeighbor>,
@@ -51,7 +51,7 @@ struct RouteOverlay {
 
 static OVERLAY: SpinLock<RouteOverlay> = SpinLock::new(RouteOverlay {
     initialized: false,
-    flags: 0,
+    flags: LinkFlags::EMPTY,
     addrs: Vec::new(),
     routes: Vec::new(),
     neighbors: Vec::new(),
@@ -72,10 +72,10 @@ fn build_snapshot(interface: Option<InterfaceInfo>) -> RouteSnapshot {
         let mut link = RouteLink::ethernet(2, &info.name, info.mac);
         link.mtu = info.mtu;
         link.flags = info.flags;
-        link.operstate = if info.flags & IFF_UP != 0 {
-            IF_OPER_UP
+        link.operstate = if info.flags.contains(LinkFlags::UP) {
+            OperState::Up
         } else {
-            IF_OPER_DOWN
+            OperState::Down
         };
         snapshot.links.push(link);
         if info.ip != Ipv4Addr::ANY {
@@ -84,15 +84,15 @@ fn build_snapshot(interface: Option<InterfaceInfo>) -> RouteSnapshot {
             snapshot.addrs.push(addr);
             let network = ipv4_network(info.ip, info.prefix_len);
             snapshot.routes.push(RouteEntry {
-                family: AF_INET,
+                family: IpFamily::V4,
                 destination: RouteIp::V4(network),
                 prefix_len: info.prefix_len.min(32),
                 tos: 0,
-                table: RT_TABLE_MAIN,
-                protocol: RTPROT_KERNEL,
-                scope: RT_SCOPE_LINK,
-                route_type: RTN_UNICAST,
-                flags: 0,
+                table: RouteTable::Main,
+                protocol: RouteProtocol::Kernel,
+                scope: RouteScope::Link,
+                route_type: RouteKind::Unicast,
+                flags: RouteFlags::EMPTY,
                 ifindex: 2,
                 gateway: None,
                 priority: 0,
@@ -100,15 +100,15 @@ fn build_snapshot(interface: Option<InterfaceInfo>) -> RouteSnapshot {
             });
             if info.gateway != Ipv4Addr::ANY {
                 snapshot.routes.push(RouteEntry {
-                    family: AF_INET,
+                    family: IpFamily::V4,
                     destination: RouteIp::V4(Ipv4Addr::ANY),
                     prefix_len: 0,
                     tos: 0,
-                    table: RT_TABLE_MAIN,
-                    protocol: RTPROT_KERNEL,
-                    scope: RT_SCOPE_UNIVERSE,
-                    route_type: RTN_UNICAST,
-                    flags: 0,
+                    table: RouteTable::Main,
+                    protocol: RouteProtocol::Kernel,
+                    scope: RouteScope::Universe,
+                    route_type: RouteKind::Unicast,
+                    flags: RouteFlags::EMPTY,
                     ifindex: 2,
                     gateway: Some(RouteIp::V4(info.gateway)),
                     priority: 0,
@@ -129,7 +129,7 @@ fn current_interface() -> Option<InterfaceInfo> {
         name: String::from(device.name()),
         mac: device.mac(),
         mtu: u32::try_from(device.mtu()).unwrap_or(1500),
-        flags: device.flags().bits(),
+        flags: LinkFlags::from_bits(device.flags().bits()),
         ip: config.ip,
         prefix_len: config.prefix_len,
         gateway: config.gateway,
@@ -186,7 +186,7 @@ fn config_from_overlay(overlay: &RouteOverlay, info: &InterfaceInfo) -> kernel_n
         .routes
         .iter()
         .find_map(|route| {
-            if route.family == AF_INET
+            if route.family == IpFamily::V4
                 && route.destination_is_default()
                 && route.ifindex == 2
                 && let Some(RouteIp::V4(gateway)) = route.gateway
@@ -209,9 +209,9 @@ fn config_from_overlay(overlay: &RouteOverlay, info: &InterfaceInfo) -> kernel_n
     }
 }
 
-fn apply_stack_link(flags: u32) {
+fn apply_stack_link(flags: LinkFlags) {
     if let Some(stack) = STACK.lock().as_mut() {
-        stack.set_link_up(flags & IFF_UP != 0);
+        stack.set_link_up(flags.contains(LinkFlags::UP));
     }
 }
 
@@ -220,15 +220,15 @@ fn connected_route(addr: &RouteAddr) -> Option<RouteEntry> {
         RouteIp::V4(ip) => {
             let prefix = addr.prefix_len.min(32);
             Some(RouteEntry {
-                family: AF_INET,
+                family: IpFamily::V4,
                 destination: RouteIp::V4(ipv4_network(ip, prefix)),
                 prefix_len: prefix,
                 tos: 0,
-                table: RT_TABLE_MAIN,
-                protocol: RTPROT_KERNEL,
-                scope: RT_SCOPE_LINK,
-                route_type: RTN_UNICAST,
-                flags: 0,
+                table: RouteTable::Main,
+                protocol: RouteProtocol::Kernel,
+                scope: RouteScope::Link,
+                route_type: RouteKind::Unicast,
+                flags: RouteFlags::EMPTY,
                 ifindex: addr.ifindex,
                 gateway: None,
                 priority: 0,
@@ -249,15 +249,15 @@ fn connected_route(addr: &RouteAddr) -> Option<RouteEntry> {
                 *byte = 0;
             }
             Some(RouteEntry {
-                family: AF_INET6,
+                family: IpFamily::V6,
                 destination: RouteIp::V6(network),
                 prefix_len: prefix,
                 tos: 0,
-                table: RT_TABLE_MAIN,
-                protocol: RTPROT_KERNEL,
-                scope: RT_SCOPE_LINK,
-                route_type: RTN_UNICAST,
-                flags: 0,
+                table: RouteTable::Main,
+                protocol: RouteProtocol::Kernel,
+                scope: RouteScope::Link,
+                route_type: RouteKind::Unicast,
+                flags: RouteFlags::EMPTY,
                 ifindex: addr.ifindex,
                 gateway: None,
                 priority: 0,
@@ -293,10 +293,10 @@ fn effective_snapshot() -> RouteSnapshot {
             let mut link = RouteLink::ethernet(2, &info.name, info.mac);
             link.mtu = info.mtu;
             link.flags = overlay.flags;
-            link.operstate = if overlay.flags & IFF_UP != 0 {
-                IF_OPER_UP
+            link.operstate = if overlay.flags.contains(LinkFlags::UP) {
+                OperState::Up
             } else {
-                IF_OPER_DOWN
+                OperState::Down
             };
             snapshot.links.push(link);
             snapshot.addrs.extend(overlay.addrs.iter().cloned());
@@ -319,8 +319,8 @@ impl RouteProvider for KernelRouteProvider {
         effective_snapshot()
     }
 
-    fn set_link_flags(&self, ifindex: u32, flags: u32) -> KernelResult<()> {
-        if ifindex == kernel_net::netlink::DEFAULT_LOOPBACK_IFINDEX {
+    fn set_link_flags(&self, ifindex: u32, flags: LinkFlags) -> KernelResult<()> {
+        if ifindex == kernel_net::DEFAULT_LOOPBACK_IFINDEX {
             return Err(KernelError::OperationNotSupported);
         }
         let Some(info) = current_interface() else {
@@ -331,9 +331,9 @@ impl RouteProvider for KernelRouteProvider {
         }
         let mut overlay = OVERLAY.lock();
         ensure_overlay(&mut overlay, &info);
-        let mut flags = flags & !IFF_RUNNING;
-        if flags & IFF_UP != 0 {
-            flags |= IFF_RUNNING;
+        let mut flags = flags.without(LinkFlags::RUNNING);
+        if flags.contains(LinkFlags::UP) {
+            flags |= LinkFlags::RUNNING;
         }
         overlay.flags = flags;
         drop(overlay);
@@ -452,8 +452,8 @@ impl RouteProvider for KernelRouteProvider {
             return Err(KernelError::DeviceNotFound);
         }
         let mut route = route.clone();
-        if route.table == 0 {
-            route.table = RT_TABLE_MAIN;
+        if route.table == RouteTable::Unspec {
+            route.table = RouteTable::Main;
         }
         let mut overlay = OVERLAY.lock();
         ensure_overlay(&mut overlay, &info);
@@ -479,8 +479,8 @@ impl RouteProvider for KernelRouteProvider {
             return Err(KernelError::DeviceNotFound);
         };
         let mut wanted = route.clone();
-        if wanted.table == 0 {
-            wanted.table = RT_TABLE_MAIN;
+        if wanted.table == RouteTable::Unspec {
+            wanted.table = RouteTable::Main;
         }
         let mut overlay = OVERLAY.lock();
         ensure_overlay(&mut overlay, &info);
@@ -488,7 +488,7 @@ impl RouteProvider for KernelRouteProvider {
         let mut removed_default = None;
         overlay.routes.retain(|entry| {
             if route_delete_matches(entry, &wanted) {
-                if entry.family == AF_INET && entry.destination_is_default() {
+                if entry.family == IpFamily::V4 && entry.destination_is_default() {
                     removed_default = Some(entry.clone());
                 }
                 false
@@ -600,7 +600,7 @@ pub fn reset_overlay_for_tests() {
 /// Build a deterministic snapshot for host tests without a live NIC.
 #[cfg(test)]
 pub fn test_snapshot(
-    interface: Option<(String, [u8; 6], u32, u32, Ipv4Addr, u8)>,
+    interface: Option<(String, [u8; 6], u32, LinkFlags, Ipv4Addr, u8)>,
 ) -> RouteSnapshot {
     build_snapshot(
         interface.map(|(name, mac, mtu, flags, ip, prefix_len)| InterfaceInfo {
@@ -632,7 +632,7 @@ mod tests {
             name: String::from("eth0"),
             mac: MacAddr::new([0x52, 0x54, 0, 0x12, 0x34, 0x56]),
             mtu: 1500,
-            flags: IFF_UP | IFF_RUNNING,
+            flags: LinkFlags::UP | LinkFlags::RUNNING,
             ip: Ipv4Addr::new(10, 0, 2, 15),
             prefix_len: 24,
             gateway: Ipv4Addr::new(10, 0, 2, 2),
@@ -674,7 +674,7 @@ mod tests {
             String::from("eth0"),
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             1500,
-            IFF_UP | 0x2 | 0x1000,
+            LinkFlags::from_bits(0x2 | 0x1000) | LinkFlags::UP,
             Ipv4Addr::new(10, 0, 2, 15),
             24,
         )));
@@ -683,16 +683,13 @@ mod tests {
         assert_eq!(eth.ifindex, 2);
         assert_eq!(eth.name, "eth0");
         assert_eq!(eth.mtu, 1500);
-        assert_eq!(eth.operstate, IF_OPER_UP);
+        assert_eq!(eth.operstate, OperState::Up);
         let addr = snapshot
             .addrs
             .iter()
             .find(|addr| addr.ifindex == 2)
             .expect("interface address");
-        assert_eq!(
-            addr.address,
-            kernel_net::netlink::RouteIp::V4(Ipv4Addr::new(10, 0, 2, 15))
-        );
+        assert_eq!(addr.address, RouteIp::V4(Ipv4Addr::new(10, 0, 2, 15)));
         assert_eq!(addr.prefix_len, 24);
         assert_eq!(addr.label, "eth0");
         assert_eq!(snapshot.routes.len(), 4);
@@ -706,7 +703,7 @@ mod tests {
             RouteIp::V4(Ipv4Addr::new(10, 0, 2, 0))
         );
         assert_eq!(connected.ifindex, 2);
-        assert_eq!(connected.protocol, RTPROT_KERNEL);
+        assert_eq!(connected.protocol, RouteProtocol::Kernel);
         let default = snapshot
             .routes
             .iter()

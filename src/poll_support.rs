@@ -1,86 +1,130 @@
-//! Poll/epoll user-buffer scanning and event serialization support.
+//! Neutral descriptor readiness and pending-completion hooks for multiplexing.
 //!
-//! Used by pending completion (with an explicit address-space root) and by the
-//! ABI adapter syscall wrappers.
+//! The service exposes semantic [`PollRequest`]/[`Readiness`] values and
+//! configurable descriptor limits. Userspace request/event layouts and
+//! user-buffer scanning live in the active ABI personality, which installs the
+//! hooks used when a blocked multiplexing wait completes.
+//!
+//! [`poll_request`] delegates to the descriptor service's semantic readiness
+//! query; descriptor drivers and epoll registrations also exchange semantic
+//! readiness and interest masks.
 
-use core::mem::size_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kernel_core::mem::Frame;
 use kernel_core::{KernelError, KernelResult};
 
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::fd::fd_timerfd_object;
-use crate::fd::{EpollEvent, fd_poll};
-
-/// Limits of the `poll` family (Linux x86_64 convention).
-pub const MAX_POLL_FDS: u64 = 1024;
-/// Size of `struct pollfd` on x86_64.
-pub const POLLFD_SIZE: usize = 8;
-/// Size of `struct epoll_event` on x86_64 (packed: `events` + `data`).
-pub const EPOLL_EVENT_SIZE: u64 = 12;
-const _: () = assert!(EPOLL_EVENT_SIZE == size_of::<EpollEvent>() as u64);
-
-/// Scan one `pollfd` array and write every `revents`.
+/// Default maximum number of descriptors in one poll request.
 ///
-/// Returns the number of descriptors with non-zero `revents`. Negative
-/// descriptors are ignored and closed descriptors report `POLLNVAL`.
-pub fn poll_scan(slot: usize, fds_ptr: u64, nfds: usize) -> KernelResult<i64> {
-    if nfds == 0 {
-        return Ok(0);
-    }
-    let len = nfds
-        .checked_mul(POLLFD_SIZE)
-        .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = crate::user_mem::user_slice_mut(fds_ptr, len) else {
-        return Err(KernelError::Fault);
-    };
-    poll_scan_buffer(slot, buffer)
+/// Bounded by the descriptor table capacity; the active ABI personality may
+/// impose its own stricter userspace limit.
+pub const DEFAULT_POLL_LIMIT: usize = crate::fd::FD_MAX;
+
+static POLL_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_POLL_LIMIT);
+
+/// Current service poll descriptor limit.
+pub fn poll_limit() -> usize {
+    POLL_LIMIT.load(Ordering::Acquire)
 }
 
-/// `poll_scan` for completion paths that hold `PROCESSES` and know the root.
+/// Replace the service poll descriptor limit.
+pub fn set_poll_limit(limit: usize) {
+    POLL_LIMIT.store(limit, Ordering::Release);
+}
+
+/// Validate a descriptor count against the configured service limit.
+pub fn validate_poll_count(nfds: usize) -> KernelResult<()> {
+    if nfds > poll_limit() {
+        Err(KernelError::InvalidArgument)
+    } else {
+        Ok(())
+    }
+}
+
+pub use crate::fd::Readiness;
+
+/// Neutral readiness query for one descriptor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollRequest {
+    pub fd: i32,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Query one descriptor readiness through the descriptor service.
+///
+/// Negative descriptors are ignored and report an empty readiness snapshot.
+pub fn poll_request(slot: usize, request: PollRequest) -> Readiness {
+    if request.fd < 0 {
+        return Readiness::default();
+    }
+    let mut mask = Readiness::NONE;
+    if request.readable {
+        mask = mask.union(Readiness::READABLE);
+    }
+    if request.writable {
+        mask = mask.union(Readiness::WRITABLE);
+    }
+    crate::fd::fd_readiness(slot, request.fd as u64, mask)
+}
+
+/// Completion hook that scans a userspace descriptor request array in `root`.
+pub type PollScanHook = fn(Frame, usize, u64, usize) -> KernelResult<i64>;
+/// Completion hook that finds the earliest timer deadline in a polled array.
+pub type PollDeadlineHook = fn(Frame, usize, u64, u64) -> Option<u64>;
+/// Completion hook that writes ready-event records into a userspace buffer.
+pub type ReadyEventsWriteHook = fn(Frame, u64, usize, &[(Readiness, u64)]) -> KernelResult<usize>;
+
+static POLL_SCAN_HOOK: AtomicUsize = AtomicUsize::new(0);
+static POLL_DEADLINE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static READY_EVENTS_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the userspace poll array scanner used by pending completion.
+pub fn set_poll_scan_hook(hook: PollScanHook) {
+    POLL_SCAN_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Install the timerfd deadline scanner used by blocked `poll` deadlines.
+pub fn set_poll_deadline_hook(hook: PollDeadlineHook) {
+    POLL_DEADLINE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Install the ready-event serializer used by pending completion.
+pub fn set_ready_events_write_hook(hook: ReadyEventsWriteHook) {
+    READY_EVENTS_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Scan one userspace poll request array and write every result.
+///
+/// Completion paths hold `PROCESSES` and know the target address-space root,
+/// so the ABI personality decodes and encodes the array layout in that root.
 pub fn poll_scan_for(root: Frame, slot: usize, fds_ptr: u64, nfds: usize) -> KernelResult<i64> {
     if nfds == 0 {
         return Ok(0);
     }
-    let len = nfds
-        .checked_mul(POLLFD_SIZE)
-        .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, fds_ptr, len) else {
-        return Err(KernelError::Fault);
-    };
-    poll_scan_buffer(slot, buffer)
-}
-
-fn poll_scan_buffer(slot: usize, buffer: &mut [u8]) -> KernelResult<i64> {
-    let nfds = buffer.len() / POLLFD_SIZE;
-    let mut ready = 0i64;
-    for index in 0..nfds {
-        let offset = index * POLLFD_SIZE;
-        let fd = i32::from_le_bytes([
-            buffer[offset],
-            buffer[offset + 1],
-            buffer[offset + 2],
-            buffer[offset + 3],
-        ]);
-        let events = i16::from_le_bytes([buffer[offset + 4], buffer[offset + 5]]);
-        let revents = if fd < 0 {
-            0
-        } else {
-            fd_poll(slot, fd as u64, events)
-        };
-        buffer[offset + 6..offset + 8].copy_from_slice(&revents.to_le_bytes());
-        if revents != 0 {
-            ready += 1;
-        }
+    validate_poll_count(nfds)?;
+    let raw = POLL_SCAN_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(KernelError::NotSupported);
     }
-    Ok(ready)
+    // SAFETY: only `set_poll_scan_hook` writes this atomic and it always stores
+    // a function pointer with the `PollScanHook` signature.
+    let hook: PollScanHook = unsafe { core::mem::transmute(raw) };
+    hook(root, slot, fds_ptr, nfds)
 }
 
 /// Earliest timerfd deadline among the descriptors of a blocked `poll`.
 ///
-/// Completion and the idle path run with `PROCESSES` held, so the pollfd array
-/// is read through the explicit address-space root.
+/// Completion and the idle path run with `PROCESSES` held, so the hook runs
+/// with the target address space active and decodes the poll array there.
 pub fn poll_timerfd_deadline_for(root: Frame, slot: usize, fds_ptr: u64, nfds: u64) -> Option<u64> {
+    if nfds == 0 {
+        return None;
+    }
+    let raw = POLL_DEADLINE_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
     #[cfg(any(test, feature = "test-support"))]
     {
         let _ = (root, slot, fds_ptr, nfds);
@@ -88,31 +132,20 @@ pub fn poll_timerfd_deadline_for(root: Frame, slot: usize, fds_ptr: u64, nfds: u
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        let nfds = usize::try_from(nfds).ok()?.min(MAX_POLL_FDS as usize);
-        let len = nfds.checked_mul(POLLFD_SIZE)?;
+        // SAFETY: only `set_poll_deadline_hook` writes this atomic and it
+        // always stores a function pointer with the `PollDeadlineHook`
+        // signature.
+        let hook: PollDeadlineHook = unsafe { core::mem::transmute(raw) };
+        let nfds = usize::try_from(nfds).ok()?;
+        if nfds > poll_limit() {
+            return None;
+        }
         let active = kernel_core::cpu::read_cr3();
         let switching = active != root.start().get();
         if switching && kernel_core::cpu::switch_address_space(root).is_err() {
             return None;
         }
-        let earliest = (|| {
-            let buffer = crate::user_mem::user_slice_for(root, fds_ptr, len)?;
-            let mut earliest = None;
-            for chunk in buffer.as_chunks::<POLLFD_SIZE>().0 {
-                let fd = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if fd < 0 {
-                    continue;
-                }
-                let Some(timerfd) = fd_timerfd_object(slot, fd as u64) else {
-                    continue;
-                };
-                let Some(deadline) = timerfd.next_tick_deadline() else {
-                    continue;
-                };
-                earliest = Some(earliest.map_or(deadline, |current: u64| current.min(deadline)));
-            }
-            earliest
-        })();
+        let earliest = hook(root, slot, fds_ptr, nfds as u64);
         if switching {
             let page = kernel_core::mem::PAGE_SIZE as u64;
             let previous = Frame::from_number((active & !(page - 1)) >> 12);
@@ -122,49 +155,60 @@ pub fn poll_timerfd_deadline_for(root: Frame, slot: usize, fds_ptr: u64, nfds: u
     }
 }
 
-/// Write up to `maxevents` packed `epoll_event` records into user memory.
-pub fn write_epoll_events(
-    events_ptr: u64,
-    maxevents: usize,
-    events: &[(u32, u64)],
-) -> KernelResult<usize> {
-    if events.is_empty() {
-        return Ok(0);
-    }
-    let len = maxevents
-        .checked_mul(EPOLL_EVENT_SIZE as usize)
-        .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = crate::user_mem::user_slice_mut(events_ptr, len) else {
-        return Err(KernelError::Fault);
-    };
-    Ok(write_epoll_events_buffer(buffer, events))
-}
-
-/// `write_epoll_events` for completion paths that hold `PROCESSES`.
-pub fn write_epoll_events_for(
+/// Write up to `maxevents` serialized ready-event records into user memory.
+pub fn write_ready_events_for(
     root: Frame,
     events_ptr: u64,
     maxevents: usize,
-    events: &[(u32, u64)],
+    events: &[(Readiness, u64)],
 ) -> KernelResult<usize> {
     if events.is_empty() {
         return Ok(0);
     }
-    let len = maxevents
-        .checked_mul(EPOLL_EVENT_SIZE as usize)
-        .ok_or(KernelError::InvalidArgument)?;
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, events_ptr, len) else {
-        return Err(KernelError::Fault);
-    };
-    Ok(write_epoll_events_buffer(buffer, events))
+    let raw = READY_EVENTS_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(KernelError::NotSupported);
+    }
+    // SAFETY: only `set_ready_events_write_hook` writes this atomic and it
+    // always stores a function pointer with the `ReadyEventsWriteHook`
+    // signature.
+    let hook: ReadyEventsWriteHook = unsafe { core::mem::transmute(raw) };
+    hook(root, events_ptr, maxevents, events)
 }
 
-/// Serialize ready events into an already validated byte buffer.
-pub fn write_epoll_events_buffer(buffer: &mut [u8], events: &[(u32, u64)]) -> usize {
-    for (index, (event_events, data)) in events.iter().enumerate() {
-        let offset = index * EPOLL_EVENT_SIZE as usize;
-        buffer[offset..offset + 4].copy_from_slice(&event_events.to_le_bytes());
-        buffer[offset + 4..offset + 12].copy_from_slice(&data.to_le_bytes());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_limit_is_configurable_and_bounds_counts() {
+        let previous = poll_limit();
+        assert_eq!(previous, DEFAULT_POLL_LIMIT);
+        assert_eq!(validate_poll_count(0), Ok(()));
+        assert_eq!(validate_poll_count(previous), Ok(()));
+        assert_eq!(
+            validate_poll_count(previous + 1),
+            Err(KernelError::InvalidArgument)
+        );
+        set_poll_limit(4);
+        assert_eq!(poll_limit(), 4);
+        assert_eq!(validate_poll_count(4), Ok(()));
+        assert_eq!(validate_poll_count(5), Err(KernelError::InvalidArgument));
+        set_poll_limit(previous);
     }
-    events.len()
+
+    #[test]
+    fn negative_descriptor_requests_are_ignored() {
+        assert_eq!(
+            poll_request(
+                0,
+                PollRequest {
+                    fd: -1,
+                    readable: true,
+                    writable: true,
+                }
+            ),
+            Readiness::default()
+        );
+    }
 }

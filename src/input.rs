@@ -3,8 +3,8 @@
 //! [`init`] probes every modern virtio-pci input function `1af4:1052`,
 //! programs each event split queue over a contiguous DMA window, negotiates
 //! `VIRTIO_F_VERSION_1`, and reads the device name, serial/unique id,
-//! properties, `EV_BITS`, `ABS_INFO` and device ids from the device
-//! configuration capability. When no virtio-input device is found (or every
+//! properties, event-type bitmaps, absolute-axis metadata and device ids
+//! from the device configuration capability. When no virtio-input device is found (or every
 //! probe fails), the xHCI boot-keyboard fallback in [`xhci`] enumerates
 //! `qemu-xhci`/`usb-kbd` or a real xHCI controller and publishes a single
 //! keyboard node. Probed devices are classified from their evdev capability
@@ -19,8 +19,8 @@
 //! [`kernel_gfx::input::EventQueue`] and is called from the timer hook, the
 //! syscall-exit hook, `read` and `poll`. Each event is timestamped from the
 //! calibrated monotonic clock (readable with `IF=0`) and tagged with source id
-//! zero before it is queued; `EVIOCSCLOCKID` can select monotonic or realtime
-//! rendering per open file.
+//! zero before it is queued; each open file selects the monotonic or realtime
+//! clock used by the ABI event codec.
 //!
 //! Each open descriptor gets its own [`InputFile`] bound to one evdev device,
 //! with a unique id for exclusive grab/ungrab and timestamp clock selection,
@@ -45,31 +45,38 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use core::sync::atomic::AtomicUsize;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_drivers::virtio_input::{VirtioInput, VirtioInputEvent};
-use kernel_fs::char::CharDevice;
+use kernel_drivers::virtio_input::VirtioInput;
+use kernel_fs::char::{CharDevice, Readiness};
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
 use kernel_fs::devfs;
-use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
+use kernel_gfx::input::{EventQueue, EventType, InputEvent, PushOutcome, key_state};
 
 mod clients;
 mod evdev;
-mod ioctl;
+mod ops;
 mod probe;
 mod ps2;
 mod queue;
 mod xhci;
 
 use clients::{ClientQueue, EventBroadcast, QueueSink, XhciQueueSink};
-#[cfg(test)]
-pub use evdev::KEY_BITS_BYTES;
-pub use evdev::{EV_BITS_BYTES, InputClass, InputInfo, MAX_NAME_BYTES};
+pub use evdev::{
+    ABS_CNT, AbsInfo, EVENT_BITS_BYTES, FF_MAX_EFFECTS, InputClass, InputInfo, KEY_BITS_BYTES,
+    LED_BITS_BYTES, MAX_NAME_BYTES, MT_SLOTS, SND_BITS_BYTES, SW_BITS_BYTES,
+};
 use evdev::{EvdevState, split_monotonic_nanos};
-use ioctl::DEFAULT_CLOCK;
+pub use ops::{
+    InputDeviceOps, InputEventCodec, InputIoctlHook, TimestampClock, clear_event_codec,
+    clear_ioctl_hook, event_codec_installed, ioctl_hook_installed, set_event_codec, set_ioctl_hook,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+use ops::{event_codec, ioctl_hook};
 use queue::ModernInputQueue;
 
 /// Linux input major.
@@ -78,10 +85,6 @@ pub const INPUT_MAJOR: u32 = 13;
 pub const INPUT_MINOR: u32 = 64;
 /// Maximum number of evdev nodes published (`event0`..`event7`).
 pub const MAX_INPUT_DEVICES: usize = 32;
-/// Size of one Linux `input_event` on x86_64.
-pub const INPUT_EVENT_BYTES: usize = evdev::INPUT_EVENT_BYTES;
-/// POLLIN readiness bit used by the event node.
-const POLLIN: i16 = 0x0001;
 /// Source id stored in every queued [`kernel_gfx::input::EventRecord`].
 const INPUT_WHO: u32 = 0;
 
@@ -197,14 +200,14 @@ impl Input {
                 Backend::Ps2(device) => {
                     let events = device.poll();
                     let mut any = false;
-                    for wire in events {
-                        evdev::observe_event_at(&wire, state, &mut info.abs_info, now_ns);
+                    for event in events {
+                        evdev::observe_event_at(&event, state, &mut info.abs_info, now_ns);
                         if route_console
-                            && let Some(sequence) = evdev::route_console_event(&wire, state)
+                            && let Some(sequence) = evdev::route_console_event(&event, state)
                         {
                             let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
                         }
-                        match broadcast.push(evdev::public_event(wire)) {
+                        match broadcast.push(event) {
                             PushOutcome::Queued => any = true,
                             PushOutcome::Dropped => {
                                 state.dropped = state.dropped.saturating_add(1);
@@ -217,12 +220,8 @@ impl Input {
         };
         let mut queued = queued;
         while let Some(code) = state.next_repeat(now_ns) {
-            let wire = VirtioInputEvent {
-                type_: evdev::EV_KEY,
-                code,
-                value: 2,
-            };
-            if route_console && let Some(sequence) = evdev::route_console_event(&wire, state) {
+            let event = InputEvent::new(EventType::Key, code, key_state::REPEAT);
+            if route_console && let Some(sequence) = evdev::route_console_event(&event, state) {
                 let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
             }
             let mut broadcast = EventBroadcast {
@@ -232,7 +231,7 @@ impl Input {
                 sec,
                 usec,
             };
-            let _ = broadcast.push(evdev::public_event(wire));
+            let _ = broadcast.push(event);
             queued = true;
         }
         queued
@@ -493,42 +492,50 @@ pub fn poll() -> bool {
     drained
 }
 
-/// Read queued events into `buffer` as 24-byte `input_event` records.
+/// Read queued events into an ABI codec buffer.
 ///
-/// Legacy helper using the default monotonic clock and no grab ownership.
-#[cfg(test)]
-pub fn read_events(buffer: &mut [u8]) -> KernelResult<usize> {
-    read_events_for(0, None, DEFAULT_CLOCK, buffer)
-}
-
-fn pop_queue_into(queue: &mut EventQueue, clock_id: i32, buffer: &mut [u8]) -> KernelResult<usize> {
+/// The record size and wire layout belong to the installed
+/// [`InputEventCodec`]; without one the operation is not supported.
+fn pop_queue_into(
+    queue: &mut EventQueue,
+    clock: TimestampClock,
+    buffer: &mut [u8],
+) -> KernelResult<usize> {
+    let codec = event_codec().ok_or(KernelError::NotSupported)?;
+    if codec.record_size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let mut count = 0;
-    while (count + 1) * INPUT_EVENT_BYTES <= buffer.len() {
+    let mut offset = 0;
+    while offset + codec.record_size <= buffer.len() {
         let Some(record) = queue.pop() else {
             break;
         };
-        let start = count * INPUT_EVENT_BYTES;
-        encode_event_clock(
+        if !(codec.encode)(
             &record.event,
-            clock_id,
-            &mut buffer[start..start + INPUT_EVENT_BYTES],
-        );
+            clock,
+            &mut buffer[offset..offset + codec.record_size],
+        ) {
+            break;
+        }
+        offset += codec.record_size;
         count += 1;
     }
     if count == 0 {
         Err(KernelError::WouldBlock)
     } else {
-        Ok(count * INPUT_EVENT_BYTES)
+        Ok(count * codec.record_size)
     }
 }
 
 fn read_events_for(
     device: usize,
     file_id: Option<u64>,
-    clock_id: i32,
+    clock: TimestampClock,
     buffer: &mut [u8],
 ) -> KernelResult<usize> {
-    if buffer.len() < INPUT_EVENT_BYTES {
+    let record_size = event_codec().ok_or(KernelError::NotSupported)?.record_size;
+    if record_size == 0 || buffer.len() < record_size {
         return Err(KernelError::InvalidArgument);
     }
     let mut guard = INPUTS.lock();
@@ -544,71 +551,57 @@ fn read_events_for(
     if let Some(client) = client {
         drop(guard);
         let mut queue = client.queue.lock();
-        return pop_queue_into(&mut queue, clock_id, buffer);
+        return pop_queue_into(&mut queue, clock, buffer);
     }
-    pop_queue_into(&mut input.queue, clock_id, buffer)
+    pop_queue_into(&mut input.queue, clock, buffer)
 }
 
-/// Readiness of the event node for `poll` (legacy no-owner helper).
-#[cfg(test)]
-pub fn poll_ready(events: i16) -> i16 {
-    poll_ready_for(0, None, events)
-}
-
-fn poll_ready_for(device: usize, file_id: Option<u64>, events: i16) -> i16 {
+fn poll_ready_for(device: usize, file_id: Option<u64>, request: Readiness) -> Readiness {
     let mut guard = INPUTS.lock();
     let Some(input) = guard.get_mut(device) else {
-        return 0;
+        return Readiness::NONE;
     };
     input.drain();
     if let (Some(id), Some(owner)) = (file_id, input.grab)
         && owner != id
     {
-        return 0;
+        return Readiness::NONE;
     }
-    if events & POLLIN == 0 {
-        return 0;
+    if !request.contains(Readiness::READABLE) {
+        return Readiness::NONE;
     }
     if let Some(client) =
         file_id.and_then(|id| input.clients.iter().find(|client| client.id == id).cloned())
     {
         let ready = !client.queue.lock().is_empty();
-        return if ready { POLLIN } else { 0 };
+        return if ready {
+            Readiness::READABLE
+        } else {
+            Readiness::NONE
+        };
     }
-    if !input.queue.is_empty() { POLLIN } else { 0 }
-}
-
-/// Encode one queued event with the default monotonic clock.
-#[cfg(test)]
-fn encode_event(event: &InputEvent, out: &mut [u8]) {
-    encode_event_clock(event, DEFAULT_CLOCK, out);
-}
-
-/// Encode one event in the Linux x86_64 `input_event` layout, converting the
-/// stored monotonic timestamp to the selected clock.
-fn encode_event_clock(event: &InputEvent, clock_id: i32, out: &mut [u8]) {
-    let Some(slot) = out.get_mut(..INPUT_EVENT_BYTES) else {
-        return;
-    };
-    let seconds = if clock_id == ioctl::CLOCK_REALTIME {
-        event
-            .sec
-            .saturating_add(kernel_core::time::realtime_epoch())
+    if !input.queue.is_empty() {
+        Readiness::READABLE
     } else {
-        event.sec
-    };
-    slot[0..8].copy_from_slice(&seconds.to_le_bytes());
-    slot[8..16].copy_from_slice(&event.usec.to_le_bytes());
-    slot[16..18].copy_from_slice(&event.type_.to_le_bytes());
-    slot[18..20].copy_from_slice(&event.code.to_le_bytes());
-    slot[20..24].copy_from_slice(&event.value.to_le_bytes());
+        Readiness::NONE
+    }
 }
 
-/// Device-specific ioctl dispatcher (legacy no-owner wrapper for tests).
-#[cfg(test)]
-fn ioctl(request: u32, arg: u64) -> KernelResult<i64> {
-    let mut clock = DEFAULT_CLOCK;
-    ioctl::dispatch(0, 0, &mut clock, request, arg)
+/// Pop neutral events from a queue without an ABI codec (host tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn pop_neutral_events(
+    queue: &mut EventQueue,
+    out: &mut [kernel_gfx::input::InputEvent],
+) -> usize {
+    let mut count = 0;
+    while count < out.len() {
+        let Some(record) = queue.pop() else {
+            break;
+        };
+        out[count] = record.event;
+        count += 1;
+    }
+    count
 }
 
 /// Release `file_id`'s exclusive grab on `device` when its descriptor closes.
@@ -647,7 +640,22 @@ pub fn open_files() -> usize {
 pub struct InputFile {
     device: usize,
     id: u64,
-    clock_id: AtomicI32,
+    clock: core::sync::atomic::AtomicU8,
+}
+
+fn clock_from_byte(value: u8) -> TimestampClock {
+    if value == 1 {
+        TimestampClock::Realtime
+    } else {
+        TimestampClock::Monotonic
+    }
+}
+
+fn clock_to_byte(clock: TimestampClock) -> u8 {
+    match clock {
+        TimestampClock::Monotonic => 0,
+        TimestampClock::Realtime => 1,
+    }
 }
 
 impl InputFile {
@@ -667,65 +675,230 @@ impl InputFile {
         Self {
             device,
             id,
-            clock_id: AtomicI32::new(DEFAULT_CLOCK),
+            clock: core::sync::atomic::AtomicU8::new(clock_to_byte(TimestampClock::Monotonic)),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    pub fn clock_id(&self) -> i32 {
-        self.clock_id.load(Ordering::Relaxed)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn device_index(&self) -> usize {
+        self.device
+    }
+
+    pub fn clock(&self) -> TimestampClock {
+        clock_from_byte(self.clock.load(Ordering::Relaxed))
+    }
+
+    pub fn set_clock_value(&self, clock: TimestampClock) {
+        self.clock.store(clock_to_byte(clock), Ordering::Relaxed);
     }
 }
 
-/// Handle an evdev output write (LED/SND/FF events) from userland.
+/// Find the shared device state for `device`, returning `DeviceNotFound`.
+fn with_device<R>(device: usize, f: impl FnOnce(&Input) -> R) -> KernelResult<R> {
+    let guard = INPUTS.lock();
+    let input = guard.get(device).ok_or(KernelError::DeviceNotFound)?;
+    Ok(f(input))
+}
+
+fn with_device_mut<R>(device: usize, f: impl FnOnce(&mut Input) -> R) -> KernelResult<R> {
+    let mut guard = INPUTS.lock();
+    let input = guard.get_mut(device).ok_or(KernelError::DeviceNotFound)?;
+    Ok(f(input))
+}
+
+impl InputDeviceOps for InputFile {
+    fn info(&self) -> KernelResult<InputInfo> {
+        with_device(self.device, |input| input.info.clone())
+    }
+
+    fn clock(&self) -> TimestampClock {
+        InputFile::clock(self)
+    }
+
+    fn set_clock(&self, clock: TimestampClock) -> KernelResult<()> {
+        self.set_clock_value(clock);
+        Ok(())
+    }
+
+    fn key_state(&self) -> KernelResult<[u8; KEY_BITS_BYTES]> {
+        with_device(self.device, |input| input.state.key)
+    }
+
+    fn led_state(&self) -> KernelResult<[u8; LED_BITS_BYTES]> {
+        with_device(self.device, |input| input.state.led)
+    }
+
+    fn snd_state(&self) -> KernelResult<[u8; SND_BITS_BYTES]> {
+        with_device(self.device, |input| input.state.snd)
+    }
+
+    fn sw_state(&self) -> KernelResult<[u8; SW_BITS_BYTES]> {
+        with_device(self.device, |input| input.state.sw)
+    }
+
+    fn abs_info(&self, axis: usize) -> KernelResult<AbsInfo> {
+        with_device(self.device, |input| {
+            if input.info.supports_abs(axis) {
+                Ok(input.info.abs_info[axis])
+            } else {
+                Err(KernelError::InvalidArgument)
+            }
+        })?
+    }
+
+    fn set_abs_info(&self, axis: usize, info: AbsInfo) -> KernelResult<()> {
+        if axis >= ABS_CNT {
+            return Err(KernelError::InvalidArgument);
+        }
+        with_device_mut(self.device, |input| {
+            if !input.info.supports_abs(axis) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let mut incoming = info;
+            incoming.value = input.info.abs_info[axis].value;
+            input.info.abs_info[axis] = incoming;
+            Ok(())
+        })?
+    }
+
+    fn repeat(&self) -> KernelResult<(u32, u32)> {
+        with_device(self.device, |input| {
+            (input.state.repeat_delay_ms, input.state.repeat_period_ms)
+        })
+    }
+
+    fn set_repeat(&self, delay_ms: u32, period_ms: u32) -> KernelResult<()> {
+        if period_ms == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        with_device_mut(self.device, |input| {
+            input.state.repeat_delay_ms = delay_ms;
+            input.state.repeat_period_ms = period_ms;
+        })
+    }
+
+    fn multitouch_value(&self, code: u16, slot: usize) -> KernelResult<i32> {
+        if !evdev::is_mt_code(code) {
+            return Err(KernelError::InvalidArgument);
+        }
+        with_device(self.device, |input| {
+            evdev::mt_slot_value(&input.state, code, slot)
+        })
+    }
+
+    fn grab(&self) -> KernelResult<()> {
+        with_device_mut(self.device, |input| {
+            if input.grab.is_some() {
+                return Err(KernelError::Busy);
+            }
+            input.grab = Some(self.id);
+            Ok(())
+        })?
+    }
+
+    fn ungrab(&self) -> KernelResult<()> {
+        with_device_mut(self.device, |input| match input.grab {
+            Some(owner) if owner == self.id => {
+                input.grab = None;
+                Ok(())
+            }
+            _ => Err(KernelError::InvalidArgument),
+        })?
+    }
+
+    fn force_feedback_capacity(&self) -> KernelResult<usize> {
+        with_device(self.device, |input| {
+            if input.info.supports_kind(EventType::Ff) {
+                FF_MAX_EFFECTS
+            } else {
+                0
+            }
+        })
+    }
+
+    fn force_feedback_upload(&self, id: Option<u32>, payload: &[u8]) -> KernelResult<u32> {
+        with_device_mut(self.device, |input| {
+            if !input.info.supports_kind(EventType::Ff) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let slot = match id {
+                Some(id) => {
+                    let slot = usize::try_from(id).map_err(|_| KernelError::InvalidArgument)?;
+                    if slot >= FF_MAX_EFFECTS {
+                        return Err(KernelError::InvalidArgument);
+                    }
+                    slot
+                }
+                None => input
+                    .state
+                    .ff_used
+                    .iter()
+                    .position(|used| !*used)
+                    .ok_or(KernelError::NoSpaceLeft)?,
+            };
+            input.state.ff_effects[slot].clear();
+            input.state.ff_effects[slot].extend_from_slice(payload);
+            input.state.ff_used[slot] = true;
+            u32::try_from(slot).map_err(|_| KernelError::InvalidArgument)
+        })?
+    }
+
+    fn force_feedback_erase(&self, id: u32) -> KernelResult<()> {
+        with_device_mut(self.device, |input| {
+            if let Ok(slot) = usize::try_from(id)
+                && slot < FF_MAX_EFFECTS
+            {
+                input.state.ff_used[slot] = false;
+            }
+            Ok(())
+        })?
+    }
+}
+
+/// Handle an ABI output write (LED/SND/FF events) from userland.
 fn write_events_for(device: usize, data: &[u8]) -> KernelResult<usize> {
     if data.is_empty() {
         return Ok(0);
     }
-    if !data.len().is_multiple_of(INPUT_EVENT_BYTES) {
+    let codec = event_codec().ok_or(KernelError::NotSupported)?;
+    if codec.record_size == 0 || !data.len().is_multiple_of(codec.record_size) {
         return Err(KernelError::InvalidArgument);
     }
     let mut guard = INPUTS.lock();
     let input = guard.get_mut(device).ok_or(KernelError::DeviceNotFound)?;
     let mut offset = 0;
-    while offset + INPUT_EVENT_BYTES <= data.len() {
-        let record = &data[offset..offset + INPUT_EVENT_BYTES];
-        let type_ = u16::from_le_bytes([record[16], record[17]]);
-        let code = u16::from_le_bytes([record[18], record[19]]);
-        let value = i32::from_le_bytes([record[20], record[21], record[22], record[23]]);
-        let event = VirtioInputEvent { type_, code, value };
+    while offset + codec.record_size <= data.len() {
+        let record = &data[offset..offset + codec.record_size];
+        let event = (codec.decode)(record).ok_or(KernelError::InvalidArgument)?;
         if !evdev::handle_output_event(&event, &mut input.state) {
             return Err(KernelError::InvalidArgument);
         }
-        offset += INPUT_EVENT_BYTES;
+        offset += codec.record_size;
     }
     Ok(offset)
 }
 
 impl CharDevice for InputFile {
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        read_events_for(self.device, Some(self.id), self.clock_id(), buffer)
+        read_events_for(self.device, Some(self.id), self.clock(), buffer)
     }
 
     fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
         write_events_for(self.device, data)
     }
 
-    fn poll(&self, events: i16) -> i16 {
-        poll_ready_for(self.device, Some(self.id), events)
+    fn poll(&self, request: Readiness) -> Readiness {
+        poll_ready_for(self.device, Some(self.id), request)
     }
 
     fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {
-        let mut clock = self.clock_id();
-        let result = ioctl::dispatch(self.device, self.id, &mut clock, request, arg);
-        if result.is_ok() && clock != self.clock_id() {
-            self.clock_id.store(clock, Ordering::Relaxed);
-        }
-        result
+        let hook = ioctl_hook().ok_or(KernelError::NotATerminal)?;
+        hook(self, request, arg)
     }
 }
 
@@ -749,26 +922,22 @@ impl CharDevice for InputNode {
     }
 
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        read_events_for(self.device, None, DEFAULT_CLOCK, buffer)
+        read_events_for(self.device, None, TimestampClock::Monotonic, buffer)
     }
 
     fn write(&self, _offset: u64, data: &[u8]) -> KernelResult<usize> {
         write_events_for(self.device, data)
     }
 
-    fn poll(&self, events: i16) -> i16 {
-        poll_ready_for(self.device, None, events)
+    fn poll(&self, request: Readiness) -> Readiness {
+        poll_ready_for(self.device, None, request)
     }
 
-    fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {
-        let mut clock = DEFAULT_CLOCK;
-        ioctl::dispatch(self.device, 0, &mut clock, request, arg)
+    fn ioctl(&self, _request: u32, _arg: u64) -> KernelResult<i64> {
+        Err(KernelError::NotATerminal)
     }
 }
 
 #[cfg(test)]
 #[path = "input/tests.rs"]
 mod tests;
-#[cfg(test)]
-#[path = "input/tests_ioctl.rs"]
-mod tests_ioctl;

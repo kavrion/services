@@ -1,40 +1,35 @@
-//! POSIX credentials and Linux capability sets per process.
+//! Neutral process credentials and capability sets.
 //!
 //! Each process slot owns one [`Credentials`] value: the classic real,
-//! effective and saved IDs (plus the filesystem IDs Linux keeps separately),
-//! the supplementary groups and the five capability sets. The type is `Copy`
-//! and allocation-free so `fork` can clone it without touching the heap.
+//! effective and saved IDs (plus separate filesystem IDs), the supplementary
+//! groups and the five capability sets. The type is `Copy` and allocation-free
+//! so `fork` can clone it without touching the heap.
 //!
 //! The accessors mirror the locking and error style of `process::table` and
 //! `process::session`: the `*_in` helpers operate on a `ProcessTable` the
 //! caller already locked, while the public wrappers take `PROCESSES` and
 //! report `WouldBlock` before the table exists or `ESRCH` for an unknown PID.
 //!
-//! Divergences from Linux, on purpose:
+//! Documented model choices:
 //!
-//! - Supplementary groups are capped at [`MAX_GROUPS`] (32). Linux allows
-//!   `NGROUPS_MAX` (65536); the fixed array keeps `Credentials` `Copy` and
-//!   allocation-free.
-//! - Linux shares one credential struct between the threads of a thread group,
-//!   so a `setuid` in one thread is visible in all of them. This kernel keeps a
-//!   copy per slot: `fork` and `CLONE_THREAD` inherit a snapshot from the
-//!   caller and later updates only touch the selected slot. The identity
-//!   syscalls therefore update only the calling slot, a deliberate divergence
-//!   from POSIX thread semantics.
+//! - Supplementary groups are capped at [`MAX_GROUPS`] (32); the fixed array
+//!   keeps `Credentials` `Copy` and allocation-free. A `setgroups` request
+//!   above this limit fails with `EINVAL` instead of truncating.
+//! - Credentials are stored per slot rather than shared by a thread group:
+//!   `fork` and thread creation inherit a snapshot from the caller and later
+//!   updates only touch the selected slot.
 //! - Capability bits above [`LAST_CAP`] are not modelled. The bit helpers
 //!   ignore them instead of shifting out of range.
-//! - `execve` does not read file capabilities or set-user-ID bits yet. The
-//!   post-exec recomputation keeps ambient and inheritable, collapses
-//!   permitted/effective to ambient, and keeps a full bounding set for root.
+//! - Post-exec recomputation without file privilege metadata keeps ambient and
+//!   inheritable, collapses permitted/effective to ambient, and keeps a full
+//!   bounding set for an identity that retains the authority shortcut.
 //! - The capability fixup of a UID change treats any transition of `uid` or
-//!   `euid` away from zero as "leaving root" and drops ambient whenever `euid`
-//!   or `fsuid` leaves zero. Linux requires every real/effective/saved ID to
-//!   leave zero and only drops the filesystem-related effective bits on an
-//!   `fsuid` change; both differences are intentional simplifications.
+//!   `euid` away from zero as leaving the special identity and drops ambient
+//!   whenever `euid` or `fsuid` leaves zero.
 //!
-//! `SECBIT_*` follows the Linux securebits layout. The ambient bits are named
-//! `SECBIT_NO_CAP_AMBIENT_RAISE(_LOCKED)` because that is the actual kernel
-//! spelling: the bit forbids raising ambient capabilities.
+//! Privilege-transition switches live in [`PrivilegePolicy`], a neutral
+//! semantic flag set. ABI personalities map their own wire bit layouts onto
+//! these flags in their adapter.
 
 use core::sync::atomic::Ordering;
 
@@ -43,43 +38,28 @@ use kernel_core::{KernelError, KernelResult};
 
 use super::table::{INIT_OK, PROCESSES, ProcessTable, current_process, current_process_mut};
 
+mod policy;
+pub use policy::PrivilegePolicy;
+
 /// Maximum number of supplementary groups stored per process.
 ///
-/// Linux supports up to `NGROUPS_MAX` (65536) groups; this kernel deliberately
-/// caps the list to keep [`Credentials`] a fixed-size `Copy` value. A
+/// The fixed list keeps [`Credentials`] a fixed-size `Copy` value. A
 /// `setgroups` request above this limit must fail with `EINVAL` instead of
-/// truncating, matching the Linux error for unrepresentable lists.
+/// truncating.
 pub const MAX_GROUPS: usize = 32;
 
-/// `SECBIT_NOROOT`: `euid == 0` no longer grants all effective capabilities.
-pub const SECBIT_NOROOT: u32 = 1 << 0;
-/// `SECBIT_NOROOT_LOCKED`: [`SECBIT_NOROOT`] cannot be cleared.
-pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
-/// `SECBIT_NO_SETUID_FIXUP`: `setuid` does not recompute capability sets.
-pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
-/// `SECBIT_NO_SETUID_FIXUP_LOCKED`: [`SECBIT_NO_SETUID_FIXUP`] is locked.
-pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
-/// `SECBIT_KEEP_CAPS`: keep capabilities across a transition to nonzero UIDs.
-pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
-/// `SECBIT_KEEP_CAPS_LOCKED`: [`SECBIT_KEEP_CAPS`] cannot be cleared.
-pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
-/// `SECBIT_NO_CAP_AMBIENT_RAISE`: ambient capabilities cannot be raised.
-pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
-/// `SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED`: the ambient-raise bit is locked.
-pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
-
-/// The five Linux capability sets, one bit per capability.
+/// The five capability sets, one bit per capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilitySets {
     /// Capabilities checked when a privileged operation runs.
     pub effective: u64,
     /// Capabilities the process may raise into the effective set.
     pub permitted: u64,
-    /// Capabilities preserved across `execve` for file capabilities.
+    /// Capabilities preserved across execution for file privilege metadata.
     pub inheritable: u64,
     /// Capabilities kept when a non-privileged program executes.
     pub ambient: u64,
-    /// Capabilities the process may ever gain through `execve`.
+    /// Capabilities the process may ever gain through execution.
     pub bounding: u64,
 }
 
@@ -188,14 +168,14 @@ const fn cap_bit(cap: u32) -> Option<u64> {
     }
 }
 
-/// POSIX identity and capability state of one process slot.
+/// Identity and capability state of one process slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Credentials {
     /// Real user ID.
     pub uid: u32,
     /// Effective user ID, used for permission checks.
     pub euid: u32,
-    /// Saved set-user-ID, restored by `setuid`/`seteuid` transitions.
+    /// Saved set-user-ID, restored by identity transitions.
     pub suid: u32,
     /// Real group ID.
     pub gid: u32,
@@ -213,16 +193,14 @@ pub struct Credentials {
     pub ngroups: u8,
     /// Effective, permitted, inheritable, ambient and bounding sets.
     pub caps: CapabilitySets,
-    /// `PR_SET_KEEPCAPS`: keep capabilities when the effective UID leaves 0.
-    pub keepcaps: bool,
-    /// `SECBIT_*` flags.
-    pub securebits: u32,
+    /// Semantic privilege-transition policy flags.
+    pub policy: PrivilegePolicy,
 }
 
 impl Credentials {
     /// Credentials of a conventional root process: all IDs zero, all known
     /// capabilities in the bounding, permitted and effective sets, no
-    /// supplementary groups and no securebits.
+    /// supplementary groups and no policy flags.
     pub const fn root() -> Self {
         Self {
             uid: 0,
@@ -236,8 +214,7 @@ impl Credentials {
             groups: [0; MAX_GROUPS],
             ngroups: 0,
             caps: CapabilitySets::root(),
-            keepcaps: false,
-            securebits: 0,
+            policy: PrivilegePolicy::NONE,
         }
     }
 
@@ -262,8 +239,7 @@ impl Credentials {
                 ambient: 0,
                 bounding: CapabilitySets::ALL_KNOWN,
             },
-            keepcaps: false,
-            securebits: 0,
+            policy: PrivilegePolicy::NONE,
         }
     }
 
@@ -287,42 +263,43 @@ impl Credentials {
         Ok(())
     }
 
-    /// Whether `bit` is set in [`Self::securebits`].
-    pub const fn has_securebit(&self, bit: u32) -> bool {
-        self.securebits & bit != 0
+    /// Whether `flag` is set in [`Self::policy`].
+    pub const fn has_policy(&self, flag: u32) -> bool {
+        self.policy.contains(flag)
     }
 
     /// Capability check against the effective set.
     ///
-    /// `euid == 0` grants every capability unless [`SECBIT_NOROOT`] is set,
-    /// which is the Linux root shortcut. Unknown capability numbers are false.
+    /// An effective UID of zero grants every capability unless the
+    /// [`PrivilegePolicy::NO_ROOT_BYPASS`] flag is set. Unknown capability
+    /// numbers are false.
     pub const fn has_cap_effective(&self, cap: u32) -> bool {
         if cap > LAST_CAP {
             return false;
         }
-        if self.euid == 0 && !self.has_securebit(SECBIT_NOROOT) {
+        if self.euid == 0 && self.policy.identity_bypasses_caps() {
             return true;
         }
         self.caps.has_effective(cap)
     }
 
-    /// Capability check against the permitted set with the same root shortcut
-    /// as [`Self::has_cap_effective`].
+    /// Capability check against the permitted set with the same identity
+    /// shortcut as [`Self::has_cap_effective`].
     pub const fn has_cap_permitted(&self, cap: u32) -> bool {
         if cap > LAST_CAP {
             return false;
         }
-        if self.euid == 0 && !self.has_securebit(SECBIT_NOROOT) {
+        if self.euid == 0 && self.policy.identity_bypasses_caps() {
             return true;
         }
         self.caps.has_permitted(cap)
     }
 
-    /// Apply `setuid(2)`.
+    /// Apply an identity change that sets the real, effective and saved UID.
     ///
-    /// With `SETUID` (or the `euid == 0` shortcut) the real, effective and
-    /// saved IDs move together. Without it only the effective ID may change,
-    /// and only to one of the current real/effective/saved IDs.
+    /// With `SETUID` (or the identity shortcut) the real, effective and saved
+    /// IDs move together. Without it only the effective ID may change, and
+    /// only to one of the current real/effective/saved IDs.
     pub fn apply_setuid(&mut self, uid: u32) -> KernelResult<()> {
         if uid == u32::MAX {
             return Err(KernelError::InvalidArgument);
@@ -342,7 +319,7 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setgid(2)` with the `SETGID` rules.
+    /// Apply a group-ID change with the `SETGID` rules.
     pub fn apply_setgid(&mut self, gid: u32) -> KernelResult<()> {
         if gid == u32::MAX {
             return Err(KernelError::InvalidArgument);
@@ -362,7 +339,7 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setreuid(2)`; `None` is the Linux `-1` sentinel.
+    /// Apply a split real/effective UID change; `None` means "leave unchanged".
     pub fn apply_setreuid(&mut self, ruid: Option<u32>, euid: Option<u32>) -> KernelResult<()> {
         let old = *self;
         let privileged = old.has_cap_effective(SETUID);
@@ -395,7 +372,7 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setregid(2)`; `None` is the Linux `-1` sentinel.
+    /// Apply a split real/effective GID change; `None` means "leave unchanged".
     pub fn apply_setregid(&mut self, rgid: Option<u32>, egid: Option<u32>) -> KernelResult<()> {
         let old = *self;
         let privileged = old.has_cap_effective(SETGID);
@@ -428,7 +405,7 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setresuid(2)`; `None` is the Linux `-1` sentinel.
+    /// Apply a full real/effective/saved UID change; `None` means "leave unchanged".
     pub fn apply_setresuid(
         &mut self,
         ruid: Option<u32>,
@@ -460,7 +437,7 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setresgid(2)`; `None` is the Linux `-1` sentinel.
+    /// Apply a full real/effective/saved GID change; `None` means "leave unchanged".
     pub fn apply_setresgid(
         &mut self,
         rgid: Option<u32>,
@@ -492,10 +469,10 @@ impl Credentials {
         Ok(())
     }
 
-    /// Apply `setfsuid(2)` and return the previous filesystem UID.
+    /// Apply a filesystem UID change and return the previous filesystem UID.
     ///
-    /// Never fails: a value outside the allowed set (or the `-1` sentinel) is
-    /// ignored, matching Linux.
+    /// Never fails: a value outside the allowed set (or the `u32::MAX`
+    /// sentinel) is ignored.
     pub fn apply_setfsuid(&mut self, uid: u32) -> u32 {
         let old_fsuid = self.fsuid;
         if uid == u32::MAX {
@@ -513,7 +490,7 @@ impl Credentials {
         old_fsuid
     }
 
-    /// Apply `setfsgid(2)` and return the previous filesystem GID.
+    /// Apply a filesystem GID change and return the previous filesystem GID.
     ///
     /// Never fails, with the same rules as [`Self::apply_setfsuid`].
     pub fn apply_setfsgid(&mut self, gid: u32) -> u32 {
@@ -532,16 +509,16 @@ impl Credentials {
         old_fsgid
     }
 
-    /// Recompute capability sets after a successful `execve`.
+    /// Recompute capability sets after a successful execution without file
+    /// privilege metadata.
     ///
-    /// File capabilities and set-user-ID bits are not modelled yet, so this
-    /// mirrors the no-file-capability branch of Linux: ambient and inheritable
-    /// survive, permitted/effective collapse to ambient, and an effective UID
-    /// of zero keeps the whole bounding set (plus ambient) so root remains
-    /// functional. `SECBIT_KEEP_CAPS` is cleared as Linux does on exec.
+    /// Ambient and inheritable survive, permitted/effective collapse to
+    /// ambient, and an effective UID of zero keeps the whole bounding set
+    /// (plus ambient) so the special identity remains functional. One-shot
+    /// keep-caps flags are cleared on exec.
     pub fn after_exec(&mut self) {
         let ambient = self.caps.ambient;
-        if (self.uid == 0 || self.euid == 0) && !self.has_securebit(SECBIT_NOROOT) {
+        if (self.uid == 0 || self.euid == 0) && self.policy.identity_bypasses_caps() {
             self.caps.permitted =
                 (self.caps.bounding | self.caps.inheritable | ambient) & CapabilitySets::ALL_KNOWN;
             self.caps.effective = if self.euid == 0 {
@@ -553,16 +530,15 @@ impl Credentials {
             self.caps.permitted = ambient;
             self.caps.effective = ambient;
         }
-        self.securebits &= !SECBIT_KEEP_CAPS;
-        self.keepcaps = false;
+        self.policy.clear_exec_flags();
     }
 
-    /// Linux `cap_emulate_setxuid` with the documented simplifications.
+    /// Recompute capability sets after a UID/GID transition.
     fn fixup_caps_after_uid_change(&mut self, old: &Credentials) {
-        if self.has_securebit(SECBIT_NO_SETUID_FIXUP) {
+        if self.policy.freezes_id_fixup() {
             return;
         }
-        let keep = self.keepcaps || self.has_securebit(SECBIT_KEEP_CAPS);
+        let keep = self.policy.retains_caps_on_id_change();
         let left_root = (old.uid == 0 && self.uid != 0) || (old.euid == 0 && self.euid != 0);
         if left_root && !keep {
             self.caps.permitted = 0;
@@ -580,11 +556,10 @@ impl Credentials {
 
     /// Drop ambient when `fsuid` leaves zero.
     ///
-    /// Linux only drops the filesystem-related effective bits on this
-    /// transition; this kernel clears the ambient set instead, the conservative
-    /// behaviour for the pre-ambient programs the rule protects.
+    /// Only ambient state is cleared on this transition, the conservative
+    /// behaviour for the programs the rule protects.
     fn fixup_caps_after_fsuid_change(&mut self, old_fsuid: u32) {
-        if self.has_securebit(SECBIT_NO_SETUID_FIXUP) {
+        if self.policy.freezes_id_fixup() {
             return;
         }
         if old_fsuid == 0 && self.fsuid != 0 {

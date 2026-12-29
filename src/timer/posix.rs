@@ -1,19 +1,17 @@
-//! POSIX per-process timers (`timer_create`, `timer_settime`, `timer_gettime`,
-//! `timer_getoverrun` and `timer_delete`).
+//! POSIX per-process timers backed by neutral nanosecond state.
+//!
+//! The ABI personality owns the user timer structure layout and its
+//! marshalling; this module allocates, updates and expires timers and reports
+//! neutral nanosecond remaining values and intervals.
 
-use kavrion_abi::types::Itimerspec;
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::QueuedSiginfo;
-use crate::signals::{SIGNAL_CODE_TIMER, TimerCreateRequest, TimerNotification, valid_signal};
-use crate::user_mem::{user_slice_mut, write_user};
+use crate::signals::{SignalOrigin, TimerCreateRequest, TimerNotification, valid_signal};
 
-use super::{
-    absolute_deadline, calibrate_nanos_per_tick, clock_kind, clock_now_nanos, nanos_to_timespec,
-    timespec_to_nanos,
-};
+use super::{absolute_deadline, calibrate_nanos_per_tick, clock_kind, clock_now_nanos};
 
 /// Maximum number of live POSIX timers across the kernel.
 const MAX_POSIX_TIMERS: usize = 64;
@@ -67,15 +65,6 @@ struct FiredTimer {
 
 fn current_owner() -> u64 {
     crate::process::current_tgid()
-}
-
-fn decode_timer_id(value: u64) -> KernelResult<i32> {
-    let id = value as u32 as i32;
-    if id < 0 {
-        Err(KernelError::InvalidArgument)
-    } else {
-        Ok(id)
-    }
 }
 
 fn validate_signal(signal: u64) -> KernelResult<u64> {
@@ -135,20 +124,22 @@ fn timer_deadline(clockid: i32, now_ns: u64, value_ns: u64, absolute: bool) -> K
     Ok(absolute_deadline(now_ns, now_clock_ns, value_ns).unwrap_or(now_ns))
 }
 
-fn write_struct<T>(ptr: u64, value: T) -> KernelResult<()> {
-    write_user(ptr, value)
+/// Remaining values returned when a POSIX timer is re-armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerUpdate {
+    /// Remaining nanoseconds before the update.
+    pub old_value_ns: u64,
+    /// Interval nanoseconds before the update.
+    pub old_interval_ns: u64,
 }
 
 /// Create a POSIX timer from a neutral decoded request.
-pub fn sys_timer_create(request: TimerCreateRequest, timerid_ptr: u64) -> KernelResult<()> {
+pub fn create_timer(request: TimerCreateRequest) -> KernelResult<i32> {
     let clockid = request.clockid as i32;
     if clock_kind(clockid).is_none() {
         return Err(KernelError::InvalidArgument);
     }
     let _ = calibrate_nanos_per_tick();
-    if user_slice_mut(timerid_ptr, core::mem::size_of::<i32>()).is_none() {
-        return Err(KernelError::Fault);
-    }
     let owner = current_owner();
     match request.notification {
         TimerNotification::Signal { signal } => {
@@ -167,54 +158,32 @@ pub fn sys_timer_create(request: TimerCreateRequest, timerid_ptr: u64) -> Kernel
         }
     }
     prune_dead_timers();
-    let timer_id = {
-        let mut table = TIMERS.lock();
-        let Some((slot, id)) = allocate_timer(&mut table) else {
-            return Err(KernelError::WouldBlock);
-        };
-        table.entries[slot] = PosixTimer {
-            used: true,
-            id,
-            owner_tgid: owner,
-            clockid,
-            notification: request.notification,
-            value: request.value,
-            deadline_ns: 0,
-            interval_ns: 0,
-            armed: false,
-            overrun: 0,
-        };
-        id
+    let mut table = TIMERS.lock();
+    let Some((slot, id)) = allocate_timer(&mut table) else {
+        return Err(KernelError::WouldBlock);
     };
-    if let Err(error) = write_struct(timerid_ptr, timer_id) {
-        let mut table = TIMERS.lock();
-        for entry in &mut table.entries {
-            if entry.used && entry.id == timer_id && entry.owner_tgid == owner {
-                *entry = EMPTY_TIMER;
-            }
-        }
-        return Err(error);
-    }
-    Ok(())
+    table.entries[slot] = PosixTimer {
+        used: true,
+        id,
+        owner_tgid: owner,
+        clockid,
+        notification: request.notification,
+        value: request.value,
+        deadline_ns: 0,
+        interval_ns: 0,
+        armed: false,
+        overrun: 0,
+    };
+    Ok(id)
 }
 
-/// `timer_settime(timerid, absolute, new, old)`.
-pub fn sys_timer_settime(
-    timerid: u64,
+/// Arm, rearm or disarm a POSIX timer with nanosecond values.
+pub fn set_timer_time(
+    timer_id: i32,
     absolute: bool,
-    new_ptr: u64,
-    old_ptr: u64,
-) -> KernelResult<()> {
-    let id = decode_timer_id(timerid)?;
-    if new_ptr == 0 {
-        return Err(KernelError::Fault);
-    }
-    let new = crate::user_mem::read_user::<Itimerspec>(new_ptr)?;
-    let value_ns = timespec_to_nanos(new.it_value)?;
-    let interval_ns = timespec_to_nanos(new.it_interval)?;
-    if old_ptr != 0 && user_slice_mut(old_ptr, core::mem::size_of::<Itimerspec>()).is_none() {
-        return Err(KernelError::Fault);
-    }
+    value_ns: u64,
+    interval_ns: u64,
+) -> KernelResult<TimerUpdate> {
     let owner = current_owner();
     let now_ns = monotonic_nanos();
     let (old_value, old_interval, fire_now) = {
@@ -222,7 +191,7 @@ pub fn sys_timer_settime(
         let Some(timer) = table
             .entries
             .iter_mut()
-            .find(|entry| entry.used && entry.id == id && entry.owner_tgid == owner)
+            .find(|entry| entry.used && entry.id == timer_id && entry.owner_tgid == owner)
         else {
             return Err(KernelError::InvalidArgument);
         };
@@ -244,77 +213,59 @@ pub fn sys_timer_settime(
         let fire_now = timer.armed && deadline_ns <= now_ns;
         (old_value, old_interval, fire_now)
     };
-    if old_ptr != 0 {
-        write_struct(
-            old_ptr,
-            Itimerspec {
-                it_interval: nanos_to_timespec(old_interval),
-                it_value: nanos_to_timespec(old_value),
-            },
-        )?;
-    }
     if fire_now {
         expire_timers(now_ns);
     } else if value_ns != 0 {
         let _ = calibrate_nanos_per_tick();
     }
-    Ok(())
+    Ok(TimerUpdate {
+        old_value_ns: old_value,
+        old_interval_ns: old_interval,
+    })
 }
 
-/// `timer_gettime(timerid, curr)`.
-pub fn sys_timer_gettime(timerid: u64, curr_ptr: u64) -> KernelResult<()> {
-    let id = decode_timer_id(timerid)?;
+/// Remaining nanoseconds and interval of one POSIX timer.
+pub fn timer_time(timer_id: i32) -> KernelResult<(u64, u64)> {
     let owner = current_owner();
     let now_ns = monotonic_nanos();
-    let (value_ns, interval_ns) = {
-        let table = TIMERS.lock();
-        let Some(timer) = table
-            .entries
-            .iter()
-            .find(|entry| entry.used && entry.id == id && entry.owner_tgid == owner)
-        else {
-            return Err(KernelError::InvalidArgument);
-        };
-        let value_ns = if timer.armed {
-            timer.deadline_ns.saturating_sub(now_ns)
-        } else {
-            0
-        };
-        (value_ns, timer.interval_ns)
+    let table = TIMERS.lock();
+    let Some(timer) = table
+        .entries
+        .iter()
+        .find(|entry| entry.used && entry.id == timer_id && entry.owner_tgid == owner)
+    else {
+        return Err(KernelError::InvalidArgument);
     };
-    write_struct(
-        curr_ptr,
-        Itimerspec {
-            it_interval: nanos_to_timespec(interval_ns),
-            it_value: nanos_to_timespec(value_ns),
-        },
-    )
+    let value_ns = if timer.armed {
+        timer.deadline_ns.saturating_sub(now_ns)
+    } else {
+        0
+    };
+    Ok((value_ns, timer.interval_ns))
 }
 
-/// `timer_getoverrun(timerid)`.
-pub fn sys_timer_getoverrun(timerid: u64) -> KernelResult<i32> {
-    let id = decode_timer_id(timerid)?;
+/// Overrun count of one POSIX timer.
+pub fn timer_overrun(timer_id: i32) -> KernelResult<i32> {
     let owner = current_owner();
     let table = TIMERS.lock();
     let Some(timer) = table
         .entries
         .iter()
-        .find(|entry| entry.used && entry.id == id && entry.owner_tgid == owner)
+        .find(|entry| entry.used && entry.id == timer_id && entry.owner_tgid == owner)
     else {
         return Err(KernelError::InvalidArgument);
     };
     Ok(timer.overrun as i32)
 }
 
-/// `timer_delete(timerid)`.
-pub fn sys_timer_delete(timerid: u64) -> KernelResult<()> {
-    let id = decode_timer_id(timerid)?;
+/// Delete one POSIX timer.
+pub fn delete_timer(timer_id: i32) -> KernelResult<()> {
     let owner = current_owner();
     let mut table = TIMERS.lock();
     let Some(timer) = table
         .entries
         .iter_mut()
-        .find(|entry| entry.used && entry.id == id && entry.owner_tgid == owner)
+        .find(|entry| entry.used && entry.id == timer_id && entry.owner_tgid == owner)
     else {
         return Err(KernelError::InvalidArgument);
     };
@@ -347,7 +298,7 @@ fn deliver(event: FiredTimer, slot: usize) {
         slot,
         signal,
         QueuedSiginfo {
-            code: SIGNAL_CODE_TIMER,
+            origin: SignalOrigin::Timer,
             pid: event.id as u32,
             uid: event.overrun,
             value: event.value,

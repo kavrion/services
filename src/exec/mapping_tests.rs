@@ -2,19 +2,21 @@
 
 use core::ffi::c_void;
 
+use super::test_support;
 use super::test_support::{
-    RW_MARKER, RW_PAGE_OFFSET, RW_VADDR, RX_MARKER, RX_OFFSET, Segment, build_image, segment,
-    static_pie_image,
+    RW_MARKER, RW_PAGE_OFFSET, RW_VADDR, RX_MARKER, RX_OFFSET, Segment, build_image, parsed_image,
+    segment, static_pie_image,
 };
 use super::*;
 use alloc::string::String;
 use kernel_boot::{MemoryKind, MemoryRegion};
+use kernel_core::KernelError;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::frame::BitmapFrameAllocator;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags, VirtAddr};
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory};
 use kernel_core::user_space::fresh_user_space;
-use kernel_libs::elf::{ET_EXEC, Elf64Header, ElfError, PF_R, PF_W, PT_LOAD};
+use kernel_libs::elf::{ET_EXEC, ElfError, PF_R, PF_W, PT_LOAD};
 
 const MAP_POOL_ADDR: usize = 0x0800_0000;
 const MAP_POOL_LEN: usize = 16 * 1024 * 1024;
@@ -38,7 +40,7 @@ unsafe extern "C" {
 fn map_pool_at(address: usize, len: usize) -> u64 {
     // SAFETY: test-only anonymous mapping of a fixed low address below
     // 16 GiB so the identity-mapped frame backend can address it; the
-    // arguments match the Linux x86_64 mmap ABI.
+    // arguments match the host x86_64 mmap ABI.
     let pointer = unsafe {
         mmap(
             address as *mut c_void,
@@ -71,6 +73,8 @@ fn leaf(memory: &IdentityPageMemory, root: Frame, address: u64) -> PageTableEntr
 
 #[test]
 fn static_pie_load_maps_bias_wx_segments_entry_brk_and_stack() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let base = map_pool();
     let mut frames = BitmapFrameAllocator::new();
     let regions = [MemoryRegion {
@@ -82,15 +86,15 @@ fn static_pie_load_maps_bias_wx_segments_entry_brk_and_stack() {
     let mut builder = PageTableBuilder::new(IdentityPageMemory, &mut frames).expect("builder");
 
     let image = static_pie_image();
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
     let values = auxv_for(&plan, None);
     let argv = [String::from("ldconfig")];
     let envp = [String::from("PATH=/usr/bin")];
     let random = [0x11u8; 16];
     let stack =
         dynamic::build_stack(&argv, &envp, "/usr/bin/ldconfig", &values, &random).expect("stack");
-    let loaded = dynamic::load(&mut builder, &image, &plan, None, &stack).expect("load");
+    let loaded = dynamic::load(&mut builder, &image, &info, &plan, None, &stack).expect("load");
 
     assert_eq!(loaded.entry, plan.entry);
     assert_eq!(loaded.entry, USER_BASE + RX_OFFSET as u64);
@@ -141,6 +145,8 @@ fn static_pie_load_maps_bias_wx_segments_entry_brk_and_stack() {
 
 #[test]
 fn dynamic_load_reports_no_memory_when_frames_run_out() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let base = map_pool_at(0x0900_0000, 1024 * 1024);
     let mut frames = BitmapFrameAllocator::new();
     let regions = [MemoryRegion {
@@ -152,8 +158,8 @@ fn dynamic_load_reports_no_memory_when_frames_run_out() {
     let mut builder = PageTableBuilder::new(IdentityPageMemory, &mut frames).expect("builder");
 
     let image = static_pie_image();
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
     let values = auxv_for(&plan, None);
     let argv = [String::from("ldconfig")];
     let envp = [String::from("PATH=/usr/bin")];
@@ -163,13 +169,15 @@ fn dynamic_load_reports_no_memory_when_frames_run_out() {
     // The image fits, but the 8 MiB high stack needs 2048 frames and the
     // pool only has 256: the loader must report NoMemory instead of panicking.
     assert_eq!(
-        dynamic::load(&mut builder, &image, &plan, None, &stack).unwrap_err(),
+        dynamic::load(&mut builder, &image, &info, &plan, None, &stack).unwrap_err(),
         ElfError::NoMemory
     );
 }
 
 #[test]
 fn static_exec_bss_is_zeroed_without_heap_staging() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let base = map_pool_at(0x0a00_0000, 2 * 1024 * 1024);
     let mut frames = BitmapFrameAllocator::new();
     let regions = [MemoryRegion {
@@ -214,6 +222,8 @@ fn static_exec_bss_is_zeroed_without_heap_staging() {
 
 #[test]
 fn static_exec_reports_no_memory_when_frames_run_out() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     // Four frames: one for the PML4 and three for the page-table levels of
     // the first segment. The data page allocation then fails with NoMemory.
     let base = map_pool_at(0x0b00_0000, 16 * 1024);
@@ -235,12 +245,14 @@ fn static_exec_reports_no_memory_when_frames_run_out() {
     let argv = [String::from("oom")];
     assert_eq!(
         crate::user::load_elf(&mut builder, &image, &argv, &[]).unwrap_err(),
-        ElfError::NoMemory
+        KernelError::NoMemory
     );
 }
 
 #[test]
 fn fresh_user_space_load_preserves_the_old_address_space() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     const POOL_ADDR: usize = 0x0c00_0000;
     const POOL_LEN: usize = 16 * 1024 * 1024;
     let base = map_pool_at(POOL_ADDR, POOL_LEN);
@@ -285,8 +297,8 @@ fn fresh_user_space_load_preserves_the_old_address_space() {
     assert!(!leaf(&memory, fresh, USER_BASE).is_present());
 
     let image = static_pie_image();
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
     let values = auxv_for(&plan, None);
     let argv = [String::from("fresh")];
     let envp = [String::from("PATH=/usr/bin")];
@@ -295,7 +307,7 @@ fn fresh_user_space_load_preserves_the_old_address_space() {
     let loaded = {
         let mut builder =
             PageTableBuilder::with_root(IdentityPageMemory, &mut frames, fresh).expect("builder");
-        dynamic::load(&mut builder, &image, &plan, None, &stack).expect("load")
+        dynamic::load(&mut builder, &image, &info, &plan, None, &stack).expect("load")
     };
     assert_eq!(loaded.entry, plan.entry);
     assert_eq!(loaded.stack_top, stack.start);

@@ -10,7 +10,7 @@ use kernel_gfx::drm::DrmError;
 use super::DrmBackend;
 
 impl DrmBackend {
-    /// `DRM_IOCTL_GEM_FLINK`: return (or allocate) the global name of `handle`.
+    /// Return (or allocate) the global name of `handle`.
     pub fn gem_flink(&self, handle: u32) -> Result<u32, DrmError> {
         let mut state = self.state.lock();
         if !state.dumbs.contains_key(&handle) {
@@ -65,7 +65,7 @@ impl DrmBackend {
 mod tests {
     use super::super::DrmBackend;
     use alloc::sync::Arc;
-    use kernel_gfx::drm::{DRM_MAX_DUMB_BYTES, DrmError, DumbBuffer};
+    use kernel_gfx::drm::{DrmError, DumbBuffer, MAX_DUMB_BYTES};
 
     fn backend() -> Arc<DrmBackend> {
         Arc::new(DrmBackend::new())
@@ -106,6 +106,6 @@ mod tests {
         assert_eq!(device.state.lock().dumbs.len(), 1);
         device.release_pages(dumb.handle, 1);
         assert_eq!(device.state.lock().dumbs.len(), 0);
-        assert!(dumb.size <= DRM_MAX_DUMB_BYTES);
+        assert!(dumb.size <= MAX_DUMB_BYTES);
     }
 }

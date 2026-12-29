@@ -86,7 +86,7 @@ fn unshare_clone_new_isolation_and_rejects_other_namespaces() {
     // Slot 0 now has a clone with /mnt mounted; slot 1 still has the initial
     // namespace (where the mount above was made after slot 0 unshared).
     test_support::set_current(1);
-    vfs::umount_with_flags("/mnt", 2).unwrap();
+    vfs::umount_with_request("/mnt", vfs::UmountRequest::Detach).unwrap();
     test_support::set_current(0);
     test_support::install_child(2, 102, 100, TaskState::Runnable);
     vfs::namespace_inherit(0, 2);
@@ -134,7 +134,15 @@ fn namespace_mount_bind_remount_tmpfs_options_and_overlay() {
     .unwrap();
     vfs::write(fd, b"data").unwrap();
     vfs::close(fd).unwrap();
-    vfs::mount_with_data("/dst", "/src", None, crate::vfs::MS_BIND, "").unwrap();
+    vfs::mount_with_request(
+        "/dst",
+        "/src",
+        None,
+        vfs::MountRequest::Bind { recursive: false },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
     let fd = vfs::open("/dst/file", OpenFlags::RDONLY, Mode::new(0)).unwrap();
     let mut buffer = [0u8; 4];
     assert_eq!(vfs::read(fd, &mut buffer).unwrap(), 4);
@@ -166,7 +174,15 @@ fn namespace_mount_bind_remount_tmpfs_options_and_overlay() {
     vfs::close(fd).unwrap();
 
     // Remount read-only then back to read-write.
-    vfs::mount_with_data("/mnt", "", None, crate::vfs::MS_REMOUNT | 1, "").unwrap();
+    vfs::mount_with_request(
+        "/mnt",
+        "",
+        None,
+        vfs::MountRequest::Remount { merge: false },
+        MountFlags::RDONLY,
+        "",
+    )
+    .unwrap();
     assert_eq!(
         vfs::open(
             "/mnt/x",
@@ -176,7 +192,15 @@ fn namespace_mount_bind_remount_tmpfs_options_and_overlay() {
         .unwrap_err(),
         KernelError::ReadOnlyFilesystem
     );
-    vfs::mount_with_data("/mnt", "", None, crate::vfs::MS_REMOUNT, "").unwrap();
+    vfs::mount_with_request(
+        "/mnt",
+        "",
+        None,
+        vfs::MountRequest::Remount { merge: false },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
 
     // Overlay demo works in the namespace and its mount can be hidden only in
     // this namespace. Use a private file so the test is independent from the
@@ -555,11 +579,12 @@ fn borrowed_mount_queries_follow_the_current_namespace() {
     vfs::unshare_current().unwrap();
 
     let _ = vfs::umount("/mnt");
-    vfs::mount_with_data(
+    vfs::mount_with_request(
         "/mnt",
         "tmpfs",
         Some("tmpfs"),
-        crate::vfs::mount::MS_NOSYMFOLLOW,
+        vfs::MountRequest::Mount,
+        MountFlags::NOSYMFOLLOW,
         "",
     )
     .unwrap();

@@ -9,13 +9,13 @@
 //! The descriptor is readable whenever `pending & mask` is non-empty, which is
 //! what `poll`/`epoll` and `systemd`'s `sd-event` watch. Signal delivery still
 //! follows the regular action table; therefore userspace must block the
-//! signals it manages through the signalfd mask, exactly like Linux.
+//! signals it manages through the signalfd mask.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::signals::SIGNAL_CODE_USER;
+use crate::signals::SignalOrigin;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
@@ -25,7 +25,7 @@ use super::table::{FD_TABLES, FdObject, fd_insert, fd_object};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignalfdEvent {
     pub signal: u64,
-    pub code: i32,
+    pub origin: SignalOrigin,
     pub pid: u32,
     pub uid: u32,
     pub value: u64,
@@ -75,14 +75,14 @@ pub fn signalfd_event(signal: u64, queued: Option<QueuedSiginfo>) -> SignalfdEve
     match queued {
         Some(info) => SignalfdEvent {
             signal,
-            code: info.code,
+            origin: info.origin,
             pid: info.pid,
             uid: info.uid,
             value: info.value,
         },
         None => SignalfdEvent {
             signal,
-            code: SIGNAL_CODE_USER,
+            origin: SignalOrigin::User,
             pid: 0,
             uid: 0,
             value: 0,
@@ -98,10 +98,10 @@ pub fn encode_signalfd_event(event: &SignalfdEvent, buffer: &mut [u8]) -> bool {
     encode(event, buffer)
 }
 
-/// Queued `siginfo` payload delivered with `rt_sigqueueinfo`.
+/// Queued signal detail delivered with an explicit notification send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueuedSiginfo {
-    pub code: i32,
+    pub origin: SignalOrigin,
     pub pid: u32,
     pub uid: u32,
     pub value: u64,
@@ -315,8 +315,14 @@ fn test_signalfd_encode(event: &SignalfdEvent, buffer: &mut [u8]) -> bool {
         return false;
     }
     buffer[..TEST_SIGNALFD_RECORD_SIZE].fill(0);
+    let origin_tag = match event.origin {
+        SignalOrigin::User => 0,
+        SignalOrigin::Queued(code) => code,
+        SignalOrigin::Timer => 1,
+        SignalOrigin::ThreadDirected => 2,
+    };
     buffer[0..8].copy_from_slice(&event.signal.to_le_bytes());
-    buffer[8..12].copy_from_slice(&event.code.to_le_bytes());
+    buffer[8..12].copy_from_slice(&origin_tag.to_le_bytes());
     buffer[12..16].copy_from_slice(&event.pid.to_le_bytes());
     buffer[16..20].copy_from_slice(&event.uid.to_le_bytes());
     buffer[20..28].copy_from_slice(&event.value.to_le_bytes());
@@ -332,7 +338,7 @@ pub(crate) fn install_test_codec() {
 mod tests {
     use super::*;
     use crate::fd::{
-        EPOLL_CTL_ADD, POLLIN, POLLOUT, epoll_collect, fd_close, fd_close_all, fd_epoll_create,
+        EpollOp, Interest, Readiness, epoll_collect, fd_close, fd_close_all, fd_epoll_create,
         fd_epoll_ctl, fd_epoll_state, fd_init, fd_poll, fd_read, fd_status_flags,
     };
     use crate::signals::{TERMINATE, USER1, signal_bit};
@@ -369,15 +375,21 @@ mod tests {
         );
         assert!(crate::fd::fd_get_cloexec(SLOT, fd).unwrap());
 
-        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), 0);
+        assert_eq!(
+            fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+            Readiness::NONE
+        );
         crate::process::test_support::set_sig_pending(SLOT, mask);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), POLLIN);
+        assert_eq!(
+            fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+            Readiness::READABLE
+        );
 
         let epfd = fd_epoll_create(SLOT, false).unwrap();
         let state = fd_epoll_state(SLOT, epfd).unwrap();
-        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, fd, POLLIN as u32, 0x51).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EpollOp::Add, fd, Interest::READABLE, 0x51).unwrap();
         let ready = epoll_collect(SLOT, &state, 4);
-        assert_eq!(ready, [(POLLIN as u32, 0x51)]);
+        assert_eq!(ready, [(Readiness::READABLE, 0x51)]);
 
         assert_eq!(signalfd_record_size(), Some(TEST_SIGNALFD_RECORD_SIZE));
         let mut record = [0u8; TEST_SIGNALFD_RECORD_SIZE];
@@ -404,7 +416,7 @@ mod tests {
             fd_read(SLOT, fd, &mut second).unwrap_err(),
             KernelError::WouldBlock
         );
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
 
         fd_close(SLOT, fd).unwrap();
         cleanup();

@@ -12,11 +12,17 @@
 
 use kernel_core::task::TaskState;
 
-/// Weight of a nice-0 task, matching the Linux `prio_to_weight` scale.
+/// Weight of a nice-0 task in the scheduler's internal fixed-point scale.
+///
+/// This is a neutral scheduling-policy constant, not an ABI value.
 pub const NICE_0_LOAD: u32 = 1024;
 
-/// Linux `prio_to_weight` for nice -20..=19, in nice order.
-const PRIO_TO_WEIGHT: [u32; 40] = [
+/// Scheduler-internal weight table for nice -20..=19, in nice order.
+///
+/// These weights are the fair-scheduler policy chosen by this kernel; they are
+/// deliberately kept in the policy layer instead of the ABI contract and do
+/// not promise compatibility with any external scheduler table.
+const NICE_TO_WEIGHT: [u32; 40] = [
     88761, 71755, 56483, 46273, 36291, // -20 .. -16
     29154, 23254, 18705, 14949, 11916, // -15 .. -11
     9548, 7620, 6100, 4904, 3906, // -10 .. -6
@@ -33,7 +39,7 @@ const PRIO_TO_WEIGHT: [u32; 40] = [
 /// more slowly and receive a larger share of the CPU.
 pub fn weight_for_nice(nice: i8) -> u32 {
     let index = nice.clamp(-20, 19) + 20;
-    PRIO_TO_WEIGHT[index as usize]
+    NICE_TO_WEIGHT[index as usize]
 }
 
 /// Virtual runtime charged for `ticks` at `weight`.
@@ -90,7 +96,7 @@ mod tests {
     use kernel_core::task::TaskState::*;
 
     #[test]
-    fn weight_table_has_the_linux_key_values() {
+    fn weight_table_has_the_documented_fairness_values() {
         assert_eq!(weight_for_nice(-20), 88761);
         assert_eq!(weight_for_nice(-10), 9548);
         assert_eq!(weight_for_nice(-1), 1277);

@@ -4,9 +4,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    DRM_CLIENT_CAP_ASPECT_RATIO, DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-    DRM_CLIENT_NAME_MAX_LEN, DRM_MODE_OBJECT_PLANE, DrmClipRect, DrmError, DrmModeFbCmd,
-    DrmModeFbCmd2, DumbBuffer,
+    BlobData, CLIENT_NAME_MAX, ClientCapability, ClipRect, DirtyFlags, DisplayMode, DrmError,
+    DumbBuffer, FramebufferDesc, FramebufferDesc2, ObjectType,
 };
 
 use crate::drm::props::{CURSOR_PLANE_ID, PRIMARY_PLANE_ID, PROP_FB_ID};
@@ -18,17 +17,17 @@ use super::DrmFile;
 
 impl DrmFile {
     /// `SET_CLIENT_CAP`: universal planes, atomic and aspect ratio.
-    pub fn set_client_cap(&self, capability: u64, value: u64) -> Result<(), DrmError> {
+    pub fn set_client_cap(&self, capability: ClientCapability, value: u64) -> Result<(), DrmError> {
         if value > 1 {
             return Err(DrmError::InvalidArgument);
         }
         let mut client = self.client.lock();
         match capability {
-            DRM_CLIENT_CAP_UNIVERSAL_PLANES => {
+            ClientCapability::UniversalPlanes => {
                 client.universal_planes = value == 1;
                 Ok(())
             }
-            DRM_CLIENT_CAP_ATOMIC => {
+            ClientCapability::Atomic => {
                 client.atomic = value == 1;
                 if client.atomic {
                     client.universal_planes = true;
@@ -36,7 +35,7 @@ impl DrmFile {
                 }
                 Ok(())
             }
-            DRM_CLIENT_CAP_ASPECT_RATIO => {
+            ClientCapability::AspectRatio => {
                 client.aspect_ratio = value == 1;
                 Ok(())
             }
@@ -45,38 +44,38 @@ impl DrmFile {
     }
 
     /// `GET_CLIENT_CAP` (Kavrion extension): query a stored client capability.
-    pub fn get_client_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    pub fn get_client_cap(&self, capability: ClientCapability) -> Result<u64, DrmError> {
         let client = self.client.lock();
         match capability {
-            DRM_CLIENT_CAP_UNIVERSAL_PLANES => Ok(u64::from(client.universal_planes)),
-            DRM_CLIENT_CAP_ATOMIC => Ok(u64::from(client.atomic)),
-            DRM_CLIENT_CAP_ASPECT_RATIO => Ok(u64::from(client.aspect_ratio)),
+            ClientCapability::UniversalPlanes => Ok(u64::from(client.universal_planes)),
+            ClientCapability::Atomic => Ok(u64::from(client.atomic)),
+            ClientCapability::AspectRatio => Ok(u64::from(client.aspect_ratio)),
             _ => Err(DrmError::InvalidArgument),
         }
     }
 
     /// `SET_CLIENT_NAME`: attach a printable ASCII name (at most 64 bytes).
     pub fn set_client_name(&self, name: &[u8]) -> Result<(), DrmError> {
-        if name.len() > DRM_CLIENT_NAME_MAX_LEN {
+        if name.len() > CLIENT_NAME_MAX {
             return Err(DrmError::InvalidArgument);
         }
         if name.iter().any(|byte| !(0x21..=0x7e).contains(byte)) {
             return Err(DrmError::InvalidArgument);
         }
         let mut client = self.client.lock();
-        client.name = [0u8; DRM_CLIENT_NAME_MAX_LEN];
+        client.name = [0u8; CLIENT_NAME_MAX];
         client.name[..name.len()].copy_from_slice(name);
         client.name_len = name.len();
         Ok(())
     }
 
-    /// Whether this file enabled `DRM_CLIENT_CAP_ATOMIC`.
+    /// Whether this file enabled `ClientCapability::Atomic`.
     pub fn atomic_enabled(&self) -> bool {
         self.client.lock().atomic
     }
 
     /// Stored client name bytes (test helper).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn client_name(&self) -> Vec<u8> {
         let client = self.client.lock();
         client.name[..client.name_len].to_vec()
@@ -146,7 +145,7 @@ impl DrmFile {
     }
 
     /// `MODE_ADDFB2`.
-    pub fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+    pub fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError> {
         let mut owned = self.owned.lock();
         if request.fb_id != 0 || !owned.dumbs.contains(&request.handles[0]) {
             return Err(DrmError::InvalidArgument);
@@ -156,12 +155,12 @@ impl DrmFile {
         Ok(fb)
     }
 
-    pub fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    pub fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         self.backend.get_fb2(fb_id)
     }
 
     /// `MODE_ADDFB` legacy path.
-    pub fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    pub fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError> {
         let mut owned = self.owned.lock();
         if request.fb_id != 0 || !owned.dumbs.contains(&request.handle) {
             return Err(DrmError::InvalidArgument);
@@ -171,7 +170,7 @@ impl DrmFile {
         Ok(fb)
     }
 
-    pub fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    pub fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         self.backend.get_fb(fb_id)
     }
 
@@ -260,7 +259,7 @@ impl DrmFile {
     pub fn object_properties(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
     ) -> Result<Vec<(u32, u64)>, DrmError> {
         self.backend.object_properties(obj_id, obj_type)
     }
@@ -270,9 +269,16 @@ impl DrmFile {
         self.backend.plane_info(plane_id)
     }
 
-    /// Create a property blob owned by this file.
+    /// Create a raw property blob owned by this file.
     pub fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError> {
         let id = self.backend.create_blob(data)?;
+        self.owned.lock().blobs.insert(id);
+        Ok(id)
+    }
+
+    /// Create a neutral mode property blob owned by this file.
+    pub fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError> {
+        let id = self.backend.create_mode_blob(mode)?;
         self.owned.lock().blobs.insert(id);
         Ok(id)
     }
@@ -289,7 +295,7 @@ impl DrmFile {
     }
 
     /// Copy blob data (blob ids are device-global while alive).
-    pub fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+    pub fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError> {
         self.backend.get_blob(blob_id)
     }
 
@@ -305,11 +311,11 @@ impl DrmFile {
     pub fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError> {
-        if obj_type == DRM_MODE_OBJECT_PLANE
+        if obj_type == ObjectType::Plane
             && (obj_id == PRIMARY_PLANE_ID || obj_id == CURSOR_PLANE_ID)
             && prop_id == PROP_FB_ID
             && value != 0
@@ -324,7 +330,7 @@ impl DrmFile {
     /// Validate framebuffer ownership for every `FB_ID` atomic property.
     pub fn check_atomic_ownership(&self, props: &[AtomicProp]) -> Result<(), DrmError> {
         for prop in props {
-            if prop.obj_type == DRM_MODE_OBJECT_PLANE
+            if prop.obj_type == ObjectType::Plane
                 && (prop.obj_id == PRIMARY_PLANE_ID || prop.obj_id == CURSOR_PLANE_ID)
                 && prop.prop_id == PROP_FB_ID
                 && prop.value != 0
@@ -337,7 +343,12 @@ impl DrmFile {
     }
 
     /// `MODE_DIRTYFB`.
-    pub fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+    pub fn dirty_fb(
+        &self,
+        fb_id: u32,
+        flags: DirtyFlags,
+        clips: &[ClipRect],
+    ) -> Result<(), DrmError> {
         if !self.owned.lock().fbs.contains(&fb_id) {
             return Err(DrmError::NotFound);
         }

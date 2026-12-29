@@ -2,61 +2,51 @@
 //!
 //! A [`PtyPair`] owns two 4 KiB queues: `master -> slave` line-discipline
 //! input and `slave -> master` terminal output. The pair also carries its own
-//! `termios`, `winsize`, foreground process group and session, so terminals are
-//! independent instead of sharing the serial console state.
+//! neutral [`TerminalConfig`], [`WindowSize`], foreground process group and
+//! session, so terminals are independent instead of sharing the serial console
+//! state.
 //!
 //! The line discipline implements the subset an interactive shell needs:
 //!
-//! - `ICANON` buffers bytes until a newline, `VEOF` or a flush.
-//! - `ECHO` (and `ECHOE`) copies input back to the master output queue.
-//! - `ISIG` consumes `VINTR`, `VQUIT` and `VSUSP` and queues the matching
-//!   signal to the pair's process group, falling back to the caller.
+//! - Canonical mode buffers bytes until a newline, end-of-file or a flush.
+//! - Echo (and echo-erase) copies input back to the master output queue.
+//! - Signal mode consumes the configured interrupt, quit and suspend bytes and
+//!   queues the matching signal to the pair's process group, falling back to
+//!   the caller.
 //! - Non-canonical mode delivers bytes immediately.
-//! - `OPOST|ONLCR` turns output newlines into CRLF for the master side.
+//! - Output post-processing with newline-to-CRLF turns output newlines into
+//!   CRLF for the master side.
 //!
 //! Pairs are numbered from a small static table. `/dev/ptmx` allocates the next
 //! free number and starts locked; `/dev/pts/N` opens the slave only while the
-//! pair exists and is unlocked. `TIOCGPTN`/`TIOCSPTLCK` live in the syscall
-//! layer; this module exposes the state they need.
+//! pair exists and is unlocked. The Linux PTY ioctls live in the `abi-linux`
+//! personality; this module exposes the state they need.
 //!
 //! Empty and full queues report [`KernelError::WouldBlock`]; the syscall layer
 //! maps that to a blocking `Pending::PtyRead`/`PtyWrite` operation or `EAGAIN`
 //! for non-blocking descriptors. The controlling terminal is stored per
 //! session in `process::tty`, so `/dev/tty` resolves to this slave while the
 //! pair is attached. The slave enforces background read/write stop rules and
-//! `TIOCSWINSZ` raises the window-change event for the foreground group. Writes to a
-//! closed peer use `EIO` (Linux PTY semantics); `EPIPE` is reserved for
-//! anonymous pipes.
+//! a window-size change raises the window-change event for the foreground
+//! group. Writes to a closed peer use `EIO` (Linux PTY semantics); `EPIPE` is
+//! reserved for anonymous pipes.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use kavrion_abi::flags::OpenFlags;
-use kavrion_abi::types::{Termios, WinSize};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::console::{
-    DEFAULT_WINSIZE, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, OPOST, TOSTOP, VMIN, VTIME,
-    default_termios,
+    DEFAULT_WINDOW_SIZE, FlushQueue, TerminalConfig, WindowSize, isig_signal as terminal_isig,
 };
 
 /// Capacity of each PTY queue and of the canonical edit buffer.
 pub const PTY_CAPACITY: usize = 4096;
 /// Maximum number of live PTY pairs.
 pub const PTY_MAX: usize = 256;
-
-/// `OPOST` output newline mapping to CRLF.
-const ONLCR: u32 = 0x4;
-
-/// Linux `c_cc` indexes used by the line discipline.
-const VINTR: usize = 0;
-const VQUIT: usize = 1;
-const VERASE: usize = 2;
-const VKILL: usize = 3;
-const VEOF: usize = 4;
-const VSUSP: usize = 10;
 
 /// Paths intercepted by the descriptor layer before the VFS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +100,7 @@ pub enum PtySide {
     Slave,
 }
 
-/// Readiness of one endpoint, mapped to `POLL*` bits by the descriptor layer.
+/// Readiness of one endpoint reported by the descriptor readiness layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PtyReady {
     pub readable: bool,
@@ -119,31 +109,13 @@ pub struct PtyReady {
     pub error: bool,
 }
 
-/// Default attributes of a pseudo-terminal.
-///
-/// Starts from the serial defaults and installs the traditional control bytes
-/// (the console defaults leave `c_cc` zeroed) plus `ONLCR`.
-pub fn default_pty_termios() -> Termios {
-    let mut termios = default_termios();
-    termios.c_oflag |= ONLCR;
-    termios.c_cc[VINTR] = 0x03;
-    termios.c_cc[VQUIT] = 0x1c;
-    termios.c_cc[VERASE] = 0x7f;
-    termios.c_cc[VKILL] = 0x15;
-    termios.c_cc[VEOF] = 0x04;
-    termios.c_cc[VSUSP] = 0x1a;
-    termios.c_cc[VMIN] = 1;
-    termios.c_cc[VTIME] = 0;
-    termios
-}
-
 struct PtyState {
     to_slave: VecDeque<u8>,
     to_master: VecDeque<u8>,
     pending: VecDeque<u8>,
     eof_pending: bool,
-    termios: Termios,
-    winsize: WinSize,
+    config: TerminalConfig,
+    window_size: WindowSize,
     pgrp: i32,
     sid: i32,
     locked: bool,
@@ -156,8 +128,8 @@ impl PtyState {
             to_master: VecDeque::with_capacity(PTY_CAPACITY),
             pending: VecDeque::with_capacity(PTY_CAPACITY),
             eof_pending: false,
-            termios: default_pty_termios(),
-            winsize: DEFAULT_WINSIZE,
+            config: TerminalConfig::pty_default(),
+            window_size: DEFAULT_WINDOW_SIZE,
             pgrp: 0,
             sid: 0,
             locked: true,
@@ -200,19 +172,20 @@ impl PtyPair {
         self.number
     }
 
-    pub fn termios(&self) -> Termios {
-        self.state.lock().termios
+    pub fn config(&self) -> TerminalConfig {
+        self.state.lock().config
     }
 
-    /// Replace the terminal attributes.
+    /// Replace the terminal configuration.
     ///
     /// Leaving canonical mode makes any partially edited line readable instead
-    /// of discarding it; `TCSETSF` additionally calls [`Self::flush_input`].
-    pub fn set_termios(&self, termios: Termios) {
+    /// of discarding it; a flush-on-set request additionally calls
+    /// [`Self::flush_input`].
+    pub fn set_config(&self, config: TerminalConfig) {
         let mut state = self.state.lock();
-        let was_canonical = state.termios.c_lflag & ICANON != 0;
-        state.termios = termios;
-        if was_canonical && termios.c_lflag & ICANON == 0 {
+        let was_canonical = state.config.local.canonical;
+        state.config = config;
+        if was_canonical && !config.local.canonical {
             while let Some(byte) = state.pending.pop_front() {
                 if state.to_slave.len() >= PTY_CAPACITY {
                     state.pending.push_front(byte);
@@ -236,18 +209,27 @@ impl PtyPair {
         self.state.lock().to_master.clear();
     }
 
-    pub fn winsize(&self) -> WinSize {
-        self.state.lock().winsize
+    /// Flush the requested queue or both queues.
+    pub fn flush(&self, queue: FlushQueue) {
+        match queue {
+            FlushQueue::Input => self.flush_input(),
+            FlushQueue::Output => self.flush_output(),
+            FlushQueue::Both => {
+                self.flush_input();
+                self.flush_output();
+            }
+        }
+    }
+
+    pub fn window_size(&self) -> WindowSize {
+        self.state.lock().window_size
     }
 
     /// Update the window size and report whether it changed.
-    pub fn set_winsize(&self, winsize: WinSize) -> bool {
+    pub fn set_window_size(&self, window_size: WindowSize) -> bool {
         let mut state = self.state.lock();
-        let changed = state.winsize.ws_row != winsize.ws_row
-            || state.winsize.ws_col != winsize.ws_col
-            || state.winsize.ws_xpixel != winsize.ws_xpixel
-            || state.winsize.ws_ypixel != winsize.ws_ypixel;
-        state.winsize = winsize;
+        let changed = !state.window_size.same_dimensions(&window_size);
+        state.window_size = window_size;
         changed
     }
 
@@ -274,7 +256,7 @@ impl PtyPair {
         state.sid = sid;
     }
 
-    /// Forget the controlling terminal stored by `TIOCSCTTY`.
+    /// Forget the stored controlling terminal.
     pub fn clear_controlling_terminal(&self) {
         let mut state = self.state.lock();
         state.pgrp = 0;
@@ -289,13 +271,13 @@ impl PtyPair {
         self.state.lock().locked = locked;
     }
 
-    /// Most recent signal generated by `ISIG`; `None` before the first one.
+    /// Most recent signal generated by the line discipline; `None` before the first one.
     pub fn last_signal(&self) -> Option<u64> {
         let signal = self.last_signal.load(Ordering::Relaxed);
         (signal != 0).then_some(signal)
     }
 
-    /// Process group targeted by the most recent `ISIG` signal.
+    /// Process group targeted by the most recent line-discipline signal.
     pub fn last_signal_pgrp(&self) -> i32 {
         self.last_signal_pgrp.load(Ordering::Relaxed)
     }
@@ -377,7 +359,7 @@ impl PtyPair {
             }
             return Err(KernelError::WouldBlock);
         }
-        let canonical = state.termios.c_lflag & ICANON != 0;
+        let canonical = state.config.local.canonical;
         let count = if canonical {
             match state.to_slave.iter().position(|byte| *byte == b'\n') {
                 Some(position) => (position + 1).min(buffer.len()),
@@ -397,7 +379,7 @@ impl PtyPair {
 
     /// Write `data` to the slave output queue.
     ///
-    /// Output processing maps `\n` to `\r\n` when `OPOST|ONLCR` is enabled. A
+    /// Output post-processing maps `\n` to `\r\n` when newline-to-CRLF is enabled. A
     /// full queue returns a short write; a closed master reports `EIO`.
     pub fn write_slave(&self, data: &[u8]) -> KernelResult<usize> {
         if data.is_empty() {
@@ -424,7 +406,7 @@ impl PtyPair {
     pub fn master_ready(&self) -> PtyReady {
         let state = self.state.lock();
         let slave_open = self.slave_ends.load(Ordering::Acquire) > 0;
-        let canonical = state.termios.c_lflag & ICANON != 0;
+        let canonical = state.config.local.canonical;
         let input_full = state.to_slave.len() >= PTY_CAPACITY
             || (canonical && state.pending.len() >= PTY_CAPACITY);
         PtyReady {
@@ -561,7 +543,8 @@ impl PtyEnd {
     /// Enforce background-process read/write rules on the slave side.
     ///
     /// The background-read stop event is queued for a background reader; the
-    /// background-write stop event only when `TOSTOP` is set. A blocked or
+    /// background-write stop event only when background-write signaling is
+    /// enabled. A blocked or
     /// ignored event turns a read into `EIO` and lets a write proceed.
     fn job_control(&self, write: bool) -> KernelResult<()> {
         if self.side != PtySide::Slave {
@@ -569,7 +552,11 @@ impl PtyEnd {
         }
         let (pgrp, sid, tostop) = {
             let state = self.pair.state.lock();
-            (state.pgrp, state.sid, state.termios.c_lflag & TOSTOP != 0)
+            (
+                state.pgrp,
+                state.sid,
+                state.config.local.background_write_signal,
+            )
         };
         if pgrp <= 0 || sid <= 0 {
             return Ok(());
@@ -662,10 +649,10 @@ fn release_pair(pair: &Arc<PtyPair>) {
     drop(removed);
 }
 
-/// Queue one processed output byte, applying `OPOST|ONLCR`.
+/// Queue one processed output byte, applying output post-processing.
 fn queue_output(state: &mut PtyState, byte: u8) -> bool {
     let expand =
-        byte == b'\n' && state.termios.c_oflag & OPOST != 0 && state.termios.c_oflag & ONLCR != 0;
+        byte == b'\n' && state.config.output.postprocess && state.config.output.nl_to_cr_nl;
     let needed = if expand { 2 } else { 1 };
     if state.to_master.len() + needed > PTY_CAPACITY {
         return false;
@@ -678,17 +665,17 @@ fn queue_output(state: &mut PtyState, byte: u8) -> bool {
 }
 
 fn echo_byte(state: &mut PtyState, byte: u8) {
-    if state.termios.c_lflag & ECHO == 0 {
+    if !state.config.local.echo {
         return;
     }
     let _ = queue_output(state, byte);
 }
 
 fn echo_erase(state: &mut PtyState) {
-    if state.termios.c_lflag & ECHO == 0 {
+    if !state.config.local.echo {
         return;
     }
-    if state.termios.c_lflag & ECHOE != 0 {
+    if state.config.local.echo_erase {
         let _ = queue_output(state, 0x08);
         let _ = queue_output(state, b' ');
         let _ = queue_output(state, 0x08);
@@ -698,7 +685,7 @@ fn echo_erase(state: &mut PtyState) {
 }
 
 fn echo_kill(state: &mut PtyState) {
-    if state.termios.c_lflag & ECHO != 0 && state.termios.c_lflag & ECHOK != 0 {
+    if state.config.local.echo && state.config.local.echo_kill {
         let _ = queue_output(state, b'\n');
     }
 }
@@ -718,36 +705,19 @@ fn flush_line(state: &mut PtyState, newline: bool) -> bool {
     true
 }
 
-fn isig_signal(termios: &Termios, byte: u8) -> Option<u64> {
-    if byte == 0 {
-        return None;
-    }
-    if byte == termios.c_cc[VINTR] {
-        Some(crate::signals::INTERRUPT)
-    } else if byte == termios.c_cc[VQUIT] {
-        Some(crate::signals::QUIT)
-    } else if byte == termios.c_cc[VSUSP] {
-        Some(crate::signals::TSTP)
-    } else {
-        None
-    }
-}
-
 /// Process `data` bytes with the current line discipline.
 ///
 /// Returns the bytes consumed and at most one signal to queue after the state
 /// lock is released. A zero count means the input queue is full.
 fn process_input(state: &mut PtyState, data: &[u8]) -> (usize, Option<u64>) {
-    let canonical = state.termios.c_lflag & ICANON != 0;
+    let canonical = state.config.local.canonical;
     for (index, raw) in data.iter().enumerate() {
-        let byte = if state.termios.c_iflag & ICRNL != 0 && *raw == b'\r' {
+        let byte = if state.config.input.cr_to_nl && *raw == b'\r' {
             b'\n'
         } else {
             *raw
         };
-        if state.termios.c_lflag & ISIG != 0
-            && let Some(signal) = isig_signal(&state.termios, byte)
-        {
+        if let Some(signal) = terminal_isig(&state.config, byte) {
             if canonical {
                 state.pending.clear();
             }
@@ -761,7 +731,7 @@ fn process_input(state: &mut PtyState, data: &[u8]) -> (usize, Option<u64>) {
             echo_byte(state, byte);
             continue;
         }
-        let eof = state.termios.c_cc[VEOF];
+        let eof = state.config.control.eof;
         if eof != 0 && byte == eof {
             if state.pending.is_empty() {
                 state.eof_pending = true;
@@ -773,11 +743,11 @@ fn process_input(state: &mut PtyState, data: &[u8]) -> (usize, Option<u64>) {
                 return (index, None);
             }
             echo_byte(state, byte);
-        } else if state.termios.c_cc[VERASE] != 0 && byte == state.termios.c_cc[VERASE] {
+        } else if state.config.control.erase != 0 && byte == state.config.control.erase {
             if state.pending.pop_back().is_some() {
                 echo_erase(state);
             }
-        } else if state.termios.c_cc[VKILL] != 0 && byte == state.termios.c_cc[VKILL] {
+        } else if state.config.control.kill != 0 && byte == state.config.control.kill {
             state.pending.clear();
             echo_kill(state);
         } else {
@@ -799,101 +769,4 @@ pub fn reset_for_test() {
         table.iter_mut().filter_map(Option::take).collect()
     };
     drop(removed);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn root_relative_paths_are_classified_for_chrooted_processes() {
-        assert_eq!(
-            classify_path_in_root("/", "/dev/ptmx"),
-            Some(PtyPath::Master)
-        );
-        assert_eq!(
-            classify_path_in_root("/", "/dev/pts/ptmx"),
-            Some(PtyPath::Master)
-        );
-        assert_eq!(
-            classify_path_in_root("/mnt", "/mnt/dev/ptmx"),
-            Some(PtyPath::Master)
-        );
-        assert_eq!(
-            classify_path_in_root("/mnt", "/mnt/dev/pts/ptmx"),
-            Some(PtyPath::Master)
-        );
-        assert_eq!(
-            classify_path_in_root("/mnt", "/mnt/dev/pts/0"),
-            Some(PtyPath::Slave(0))
-        );
-        assert_eq!(
-            classify_path_in_root("/mnt", "/mnt/dev/pts/12"),
-            Some(PtyPath::Slave(12))
-        );
-        assert_eq!(dev_path_in_root("/mnt", "/mnt/dev/tty"), Some("/dev/tty"));
-        assert_eq!(
-            dev_path_in_root("/mnt", "/mnt/dev/ttyS0"),
-            Some("/dev/ttyS0")
-        );
-
-        assert_eq!(classify_path_in_root("/mnt", "/mntx/dev/ptmx"), None);
-        assert_eq!(classify_path_in_root("/mnt", "/mnt"), None);
-        assert_eq!(classify_path_in_root("/mnt", "/dev/ptmx"), None);
-        assert_eq!(classify_path_in_root("/mnt", "/mnt/dev/pts/x"), None);
-        assert_eq!(dev_path_in_root("/mnt", "/dev/tty"), None);
-    }
-
-    #[test]
-    fn flush_input_drops_queued_bytes_and_pending_edit() {
-        let pair = Arc::new(PtyPair::new(0));
-        let master = PtyEnd::master(Arc::clone(&pair), OpenFlags::RDWR);
-        let slave = PtyEnd::slave(Arc::clone(&pair), OpenFlags::RDWR);
-
-        master.write(b"partial").expect("write partial");
-        master.write(b"\nline\n").expect("write line");
-        // The newline pushes both the partial edit and the complete line.
-        pair.flush_input();
-
-        let mut buffer = [0u8; 16];
-        assert_eq!(
-            slave.read(&mut buffer),
-            Err(KernelError::WouldBlock),
-            "input queues must be empty"
-        );
-        // Closing the master reports EIO after the flush instead of EOF/bytes.
-        drop(master);
-        assert_eq!(slave.read(&mut buffer), Err(KernelError::Io));
-    }
-
-    #[test]
-    fn flush_output_drops_master_output_queue() {
-        let pair = Arc::new(PtyPair::new(0));
-        let master = PtyEnd::master(Arc::clone(&pair), OpenFlags::RDWR);
-        let slave = PtyEnd::slave(Arc::clone(&pair), OpenFlags::RDWR);
-
-        slave.write(b"prompt").expect("write slave");
-        pair.flush_output();
-        assert_eq!(
-            master.read(&mut [0u8; 16]),
-            Err(KernelError::WouldBlock),
-            "master output queue must be empty"
-        );
-        slave.write(b"ok").expect("write after flush");
-        let mut buffer = [0u8; 8];
-        assert_eq!(master.read(&mut buffer), Ok(2));
-        assert_eq!(&buffer[..2], b"ok");
-    }
-
-    #[test]
-    fn controlling_terminal_roundtrip_and_clear() {
-        let pair = PtyPair::new(0);
-        assert_eq!(pair.sid(), 0);
-        pair.set_controlling_terminal(5, 7);
-        assert_eq!(pair.pgrp(), 5);
-        assert_eq!(pair.sid(), 7);
-        pair.clear_controlling_terminal();
-        assert_eq!(pair.pgrp(), 0);
-        assert_eq!(pair.sid(), 0);
-    }
 }

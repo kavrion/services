@@ -5,6 +5,7 @@ use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::Mode;
 use kernel_core::KernelError;
 use kernel_core::task::TaskState;
+use kernel_fs::mount::MountFlags;
 use kernel_fs::vfs::{S_IFCHR, S_IFMT};
 
 use crate::process::test_support;
@@ -393,7 +394,15 @@ fn read_only_mount_erofs_wins_over_permission_checks() {
     let _ = vfs::mkdir("/perm-ro", Mode::new(0o755));
     vfs::mount_with_data("/perm-ro", "tmpfs", Some("tmpfs"), 0, "mode=0777").unwrap();
     make_file("/perm-ro/file", 0o644);
-    vfs::mount_with_data("/perm-ro", "", None, crate::vfs::MS_REMOUNT | 1, "").unwrap();
+    vfs::mount_with_request(
+        "/perm-ro",
+        "",
+        None,
+        vfs::MountRequest::Remount { merge: false },
+        MountFlags::RDONLY,
+        "",
+    )
+    .unwrap();
 
     set_creds(credentials(1000, 1000, &[], &[]));
     assert_eq!(
@@ -432,7 +441,15 @@ fn read_only_mount_erofs_wins_over_permission_checks() {
 
     // Mount and unmount require SYS_ADMIN.
     assert_eq!(
-        vfs::mount_with_data("/perm-ro", "", None, crate::vfs::MS_REMOUNT, "").unwrap_err(),
+        vfs::mount_with_request(
+            "/perm-ro",
+            "",
+            None,
+            vfs::MountRequest::Remount { merge: false },
+            MountFlags::empty(),
+            "",
+        )
+        .unwrap_err(),
         KernelError::NotPermitted
     );
     assert_eq!(

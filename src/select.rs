@@ -1,72 +1,73 @@
-//! `select`/`pselect` state and readiness serialization.
+//! Neutral `select`/`pselect` state and readiness serialization.
 //!
-//! Legacy fd_set bitmaps are translated to the shared `fd_poll` readiness
-//! queries. The pending state keeps the validated input sets and output
-//! pointers for completion under the target address space.
+//! Descriptor interest is kept in neutral bitmaps sized to the descriptor
+//! table. Readiness is resolved through [`crate::poll_support::poll_request`];
+//! userspace descriptor-set and timeout layouts plus user bitmap copies live
+//! in the active ABI personality, which installs the completion writer hook.
 
-use core::mem::size_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use kavrion_abi::types::{Timespec, Timeval};
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::Frame;
 use kernel_core::{KernelError, KernelResult};
 
-use crate::fd::{FD_MAX, fd_poll};
+use crate::fd::FD_MAX;
+use crate::poll_support::{PollRequest, Readiness, poll_request};
 use crate::timer::tick_deadline_for;
 
-/// Bytes in a 1024-descriptor fd_set bitmap.
-pub const FD_SET_BYTES: usize = 128;
-const POLLIN: i16 = 0x0001;
-const POLLOUT: i16 = 0x0004;
-const POLLNVAL: i16 = 0x0020;
+/// Number of descriptor bits in a neutral select set.
+pub const SELECT_FD_CAPACITY: usize = FD_MAX;
+/// Bytes in a neutral select bitmap.
+pub const SELECT_SET_BYTES: usize = SELECT_FD_CAPACITY.div_ceil(8);
 
-/// Copy one user fd_set; a null pointer means an empty set.
-pub fn read_set(ptr: u64) -> KernelResult<[u8; FD_SET_BYTES]> {
-    let mut set = [0u8; FD_SET_BYTES];
-    if ptr != 0 {
-        let bytes = crate::user_mem::user_slice(ptr, FD_SET_BYTES).ok_or(KernelError::Fault)?;
-        set.copy_from_slice(bytes);
+/// Neutral descriptor interest/output bitmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdSet {
+    bits: [u8; SELECT_SET_BYTES],
+}
+
+impl FdSet {
+    /// Empty set.
+    pub const fn empty() -> Self {
+        Self {
+            bits: [0u8; SELECT_SET_BYTES],
+        }
     }
-    Ok(set)
-}
 
-/// Write one fd_set through the running address space.
-pub fn write_set(ptr: u64, set: &[u8; FD_SET_BYTES]) -> KernelResult<()> {
-    if ptr == 0 {
-        return Ok(());
+    /// Whether `fd` is in the set; out-of-range descriptors are absent.
+    pub fn contains(&self, fd: usize) -> bool {
+        if fd >= SELECT_FD_CAPACITY {
+            return false;
+        }
+        self.bits[fd / 8] & (1 << (fd % 8)) != 0
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut(ptr, FD_SET_BYTES) else {
-        return Err(KernelError::Fault);
-    };
-    buffer.copy_from_slice(set);
-    Ok(())
-}
 
-/// Write one fd_set through an explicit address-space root.
-pub fn write_set_for(root: Frame, ptr: u64, set: &[u8; FD_SET_BYTES]) -> KernelResult<()> {
-    if ptr == 0 {
-        return Ok(());
+    /// Add `fd` to the set. Returns `false` for out-of-range descriptors.
+    pub fn insert(&mut self, fd: usize) -> bool {
+        if fd >= SELECT_FD_CAPACITY {
+            return false;
+        }
+        self.bits[fd / 8] |= 1 << (fd % 8);
+        true
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, FD_SET_BYTES) else {
-        return Err(KernelError::Fault);
-    };
-    buffer.copy_from_slice(set);
-    Ok(())
+
+    /// Raw neutral bitmap bytes.
+    pub fn bytes(&self) -> &[u8; SELECT_SET_BYTES] {
+        &self.bits
+    }
 }
 
-fn bit(set: &[u8; FD_SET_BYTES], fd: usize) -> bool {
-    set[fd / 8] & (1 << (fd % 8)) != 0
-}
-
-fn set_bit(set: &mut [u8; FD_SET_BYTES], fd: usize) {
-    set[fd / 8] |= 1 << (fd % 8);
+impl Default for FdSet {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 /// Validate the descriptor limit before scanning or blocking.
 pub fn validate_nfds(nfds: u64) -> KernelResult<usize> {
     match usize::try_from(nfds) {
-        Ok(nfds) if nfds <= FD_MAX * 8 => Ok(nfds),
+        Ok(nfds) if nfds <= SELECT_FD_CAPACITY => Ok(nfds),
         _ => Err(KernelError::InvalidArgument),
     }
 }
@@ -75,72 +76,70 @@ pub fn validate_nfds(nfds: u64) -> KernelResult<usize> {
 fn scan_saved(
     slot: usize,
     nfds: u64,
-    read_in: &[u8; FD_SET_BYTES],
-    write_in: &[u8; FD_SET_BYTES],
-    except_in: &[u8; FD_SET_BYTES],
-    read_out: &mut [u8; FD_SET_BYTES],
-    write_out: &mut [u8; FD_SET_BYTES],
-    except_out: &mut [u8; FD_SET_BYTES],
-) -> KernelResult<i64> {
+    read_in: &FdSet,
+    write_in: &FdSet,
+    except_in: &FdSet,
+) -> KernelResult<SelectSets> {
     let nfds = validate_nfds(nfds)?;
+    let mut read_out = FdSet::empty();
+    let mut write_out = FdSet::empty();
+    let except_out = FdSet::empty();
     let mut ready = 0i64;
     for fd in 0..nfds {
-        let wants_read = bit(read_in, fd);
-        let wants_write = bit(write_in, fd);
-        let wants_except = bit(except_in, fd);
+        let wants_read = read_in.contains(fd);
+        let wants_write = write_in.contains(fd);
+        let wants_except = except_in.contains(fd);
         if !wants_read && !wants_write && !wants_except {
             continue;
         }
-        if fd >= FD_MAX {
-            return Err(KernelError::BadHandle);
-        }
-        let revents = if wants_read {
-            fd_poll(slot, fd as u64, POLLIN)
-        } else {
-            0
-        } | if wants_write {
-            fd_poll(slot, fd as u64, POLLOUT)
-        } else {
-            0
-        };
-        if revents & POLLNVAL != 0 {
+        let readiness = poll_request(
+            slot,
+            PollRequest {
+                fd: fd as i32,
+                readable: wants_read,
+                writable: wants_write,
+            },
+        );
+        if readiness.contains(Readiness::INVALID) {
             return Err(KernelError::BadHandle);
         }
         let mut hit = false;
-        if wants_read && revents & POLLIN != 0 {
-            set_bit(read_out, fd);
+        if wants_read && readiness.contains(Readiness::READABLE) {
+            read_out.insert(fd);
             hit = true;
         }
-        if wants_write && revents & POLLOUT != 0 {
-            set_bit(write_out, fd);
+        if wants_write && readiness.contains(Readiness::WRITABLE) {
+            write_out.insert(fd);
             hit = true;
         }
-        if wants_except {
-            // The kernel has no exceptional conditions; keep the bit clear.
-        }
+        // The kernel has no exceptional conditions; keep the bit clear.
         if hit {
             ready += 1;
         }
     }
-    let _ = except_out;
-    Ok(ready)
+    Ok((ready, read_out, write_out, except_out))
 }
 
 /// Output bitmaps returned by a readiness scan.
-pub type SelectSets = (
-    i64,
-    [u8; FD_SET_BYTES],
-    [u8; FD_SET_BYTES],
-    [u8; FD_SET_BYTES],
-);
+pub type SelectSets = (i64, FdSet, FdSet, FdSet);
+
+/// Completion hook that copies output bitmaps into user descriptor sets.
+pub type SelectWriteHook = fn(Frame, &SelectState, &FdSet, &FdSet, &FdSet) -> KernelResult<()>;
+
+static SELECT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the userspace descriptor-set writer used by pending completion.
+pub fn set_select_write_hook(hook: SelectWriteHook) {
+    SELECT_WRITE_HOOK.store(hook as usize, Ordering::Release);
+}
 
 /// Saved `select` request kept while the caller is blocked.
 #[derive(Clone, Debug)]
 pub struct SelectState {
     pub nfds: u64,
-    pub read_in: [u8; FD_SET_BYTES],
-    pub write_in: [u8; FD_SET_BYTES],
-    pub except_in: [u8; FD_SET_BYTES],
+    pub read_in: FdSet,
+    pub write_in: FdSet,
+    pub except_in: FdSet,
     pub read_ptr: u64,
     pub write_ptr: u64,
     pub except_ptr: u64,
@@ -152,9 +151,9 @@ impl SelectState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         nfds: u64,
-        read_in: [u8; FD_SET_BYTES],
-        write_in: [u8; FD_SET_BYTES],
-        except_in: [u8; FD_SET_BYTES],
+        read_in: FdSet,
+        write_in: FdSet,
+        except_in: FdSet,
         read_ptr: u64,
         write_ptr: u64,
         except_ptr: u64,
@@ -174,47 +173,31 @@ impl SelectState {
 
     /// Scan readiness for `slot` and return the output bitmaps.
     pub fn scan(&self, slot: usize) -> KernelResult<SelectSets> {
-        let mut read_out = [0u8; FD_SET_BYTES];
-        let mut write_out = [0u8; FD_SET_BYTES];
-        let mut except_out = [0u8; FD_SET_BYTES];
-        let ready = scan_saved(
+        scan_saved(
             slot,
             self.nfds,
             &self.read_in,
             &self.write_in,
             &self.except_in,
-            &mut read_out,
-            &mut write_out,
-            &mut except_out,
-        )?;
-        Ok((ready, read_out, write_out, except_out))
-    }
-
-    /// Write the output sets through the running address space.
-    pub fn write_sets(
-        &self,
-        read_out: &[u8; FD_SET_BYTES],
-        write_out: &[u8; FD_SET_BYTES],
-        except_out: &[u8; FD_SET_BYTES],
-    ) -> KernelResult<()> {
-        write_set(self.read_ptr, read_out)?;
-        write_set(self.write_ptr, write_out)?;
-        write_set(self.except_ptr, except_out)?;
-        Ok(())
+        )
     }
 
     /// Write the output sets through an explicit address-space root.
     pub fn write_sets_for(
         &self,
         root: Frame,
-        read_out: &[u8; FD_SET_BYTES],
-        write_out: &[u8; FD_SET_BYTES],
-        except_out: &[u8; FD_SET_BYTES],
+        read_out: &FdSet,
+        write_out: &FdSet,
+        except_out: &FdSet,
     ) -> KernelResult<()> {
-        write_set_for(root, self.read_ptr, read_out)?;
-        write_set_for(root, self.write_ptr, write_out)?;
-        write_set_for(root, self.except_ptr, except_out)?;
-        Ok(())
+        let raw = SELECT_WRITE_HOOK.load(Ordering::Acquire);
+        if raw == 0 {
+            return Err(KernelError::NotSupported);
+        }
+        // SAFETY: only `set_select_write_hook` writes this atomic and it always
+        // stores a function pointer with the `SelectWriteHook` signature.
+        let hook: SelectWriteHook = unsafe { core::mem::transmute(raw) };
+        hook(root, self, read_out, write_out, except_out)
     }
 }
 
@@ -232,34 +215,6 @@ pub fn deadline_from_nanos(nanos: u128) -> (bool, Option<u64>) {
     )
 }
 
-/// Decode a `struct timeval` select timeout.
-pub fn select_deadline(ptr: u64) -> KernelResult<(bool, Option<u64>)> {
-    if ptr == 0 {
-        return Ok((false, None));
-    }
-    let tv = crate::user_mem::read_user::<Timeval>(ptr)?;
-    if tv.tv_sec < 0 || !(0..1_000_000).contains(&tv.tv_usec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let nanos = (tv.tv_sec as u128) * 1_000_000_000 + (tv.tv_usec as u128) * 1_000;
-    Ok(deadline_from_nanos(nanos))
-}
-
-/// Decode a `struct timespec` `pselect6` timeout.
-pub fn pselect_deadline(ptr: u64) -> KernelResult<(bool, Option<u64>)> {
-    if ptr == 0 {
-        return Ok((false, None));
-    }
-    let size = size_of::<Timespec>();
-    let _ = size;
-    let ts = crate::user_mem::read_user::<Timespec>(ptr)?;
-    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let nanos = (ts.tv_sec as u128) * 1_000_000_000 + ts.tv_nsec as u128;
-    Ok(deadline_from_nanos(nanos))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,11 +230,29 @@ mod tests {
     #[test]
     fn validate_nfds_rejects_overflow_without_panicking() {
         assert_eq!(validate_nfds(0), Ok(0));
-        assert_eq!(validate_nfds(FD_MAX as u64 * 8), Ok(FD_MAX * 8));
         assert_eq!(
-            validate_nfds(FD_MAX as u64 * 8 + 1),
+            validate_nfds(SELECT_FD_CAPACITY as u64),
+            Ok(SELECT_FD_CAPACITY)
+        );
+        assert_eq!(
+            validate_nfds(SELECT_FD_CAPACITY as u64 + 1),
             Err(KernelError::InvalidArgument)
         );
         assert_eq!(validate_nfds(u64::MAX), Err(KernelError::InvalidArgument));
+    }
+
+    #[test]
+    fn fd_set_bitset_ignores_out_of_range_descriptors() {
+        let mut set = FdSet::empty();
+        assert!(!set.contains(0));
+        assert!(set.insert(0));
+        assert!(set.insert(17));
+        assert!(set.contains(0));
+        assert!(set.contains(17));
+        assert!(!set.contains(1));
+        assert!(!set.contains(SELECT_FD_CAPACITY));
+        assert!(!set.insert(SELECT_FD_CAPACITY));
+        assert_eq!(set.bytes()[0] & 1, 1);
+        assert_eq!(set.bytes()[17 / 8] & (1 << (17 % 8)), 1 << 1);
     }
 }

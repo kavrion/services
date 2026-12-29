@@ -40,7 +40,7 @@ use crate::fd::{EpollState, Eventfd, Inotify, Pipe, PipeReadEnd, PipeWriteEnd, S
 use crate::net::NetSocket;
 use crate::pty::{PtyPair, PtySide};
 use crate::select::SelectState;
-use crate::sysvipc::Sembuf;
+use crate::sysvipc::{MessageReceiveFlags, SemaphoreOp};
 use kernel_fs::vfs::CacheId;
 
 use super::MAX_PROCESSES;
@@ -211,14 +211,14 @@ pub enum Pending {
     },
     /// `msgrcv` blocked until a matching message is enqueued.
     MsgRecv {
-        msqid: i32,
+        queue: i32,
         msgp: u64,
         msgsz: u64,
-        msgtyp: i64,
-        msgflg: i32,
+        selector: i64,
+        flags: MessageReceiveFlags,
     },
     /// `semop` blocked until its operation array can proceed.
-    SemOp { semid: i32, ops: Vec<Sembuf> },
+    SemOp { set: i32, ops: Vec<SemaphoreOp> },
 }
 
 impl PartialEq for Pending {
@@ -518,36 +518,36 @@ impl PartialEq for Pending {
             }
             (
                 Self::MsgRecv {
-                    msqid: left_id,
+                    queue: left_queue,
                     msgp: left_ptr,
                     msgsz: left_size,
-                    msgtyp: left_type,
-                    msgflg: left_flags,
+                    selector: left_selector,
+                    flags: left_flags,
                 },
                 Self::MsgRecv {
-                    msqid: right_id,
+                    queue: right_queue,
                     msgp: right_ptr,
                     msgsz: right_size,
-                    msgtyp: right_type,
-                    msgflg: right_flags,
+                    selector: right_selector,
+                    flags: right_flags,
                 },
             ) => {
-                left_id == right_id
+                left_queue == right_queue
                     && left_ptr == right_ptr
                     && left_size == right_size
-                    && left_type == right_type
+                    && left_selector == right_selector
                     && left_flags == right_flags
             }
             (
                 Self::SemOp {
-                    semid: left_id,
+                    set: left_set,
                     ops: left_ops,
                 },
                 Self::SemOp {
-                    semid: right_id,
+                    set: right_set,
                     ops: right_ops,
                 },
-            ) => left_id == right_id && left_ops == right_ops,
+            ) => left_set == right_set && left_ops == right_ops,
             _ => false,
         }
     }
@@ -1149,23 +1149,23 @@ pub fn wake_vfork_waiters_locked(table: &mut ProcessTable, child: u64) {
 }
 
 pub fn block_on_msg_recv(
-    msqid: i32,
+    queue: i32,
     msgp: u64,
     msgsz: u64,
-    msgtyp: i64,
-    msgflg: i32,
+    selector: i64,
+    flags: MessageReceiveFlags,
 ) -> KernelResult<()> {
     block_on_io(Pending::MsgRecv {
-        msqid,
+        queue,
         msgp,
         msgsz,
-        msgtyp,
-        msgflg,
+        selector,
+        flags,
     })
 }
 
-pub fn block_on_semop(semid: i32, ops: Vec<Sembuf>) -> KernelResult<()> {
-    block_on_io(Pending::SemOp { semid, ops })
+pub fn block_on_semop(set: i32, ops: Vec<SemaphoreOp>) -> KernelResult<()> {
+    block_on_io(Pending::SemOp { set, ops })
 }
 
 pub fn wake_msg_waiters(msqid: i32) {
@@ -1174,7 +1174,7 @@ pub fn wake_msg_waiters(msqid: i32) {
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(
             entry,
-            Some(Pending::MsgRecv { msqid: entry_id, .. }) if *entry_id == msqid
+            Some(Pending::MsgRecv { queue: entry_id, .. }) if *entry_id == msqid
         ) {
             continue;
         }
@@ -1196,7 +1196,7 @@ pub fn wake_sem_waiters_locked(table: &mut ProcessTable, semid: i32) {
     for (slot, entry) in pending.iter().enumerate() {
         if !matches!(
             entry,
-            Some(Pending::SemOp { semid: entry_id, .. }) if *entry_id == semid
+            Some(Pending::SemOp { set: entry_id, .. }) if *entry_id == semid
         ) {
             continue;
         }

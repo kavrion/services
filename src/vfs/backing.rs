@@ -9,7 +9,7 @@ use kavrion_abi::types::{Ino, Mode};
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::vfs::{DirEntry, Inode, InodeRef};
 
-/// Normalizes overlay control-flow errnos on a 9P backing.
+/// Normalizes overlay control-flow errors on a 9P backing.
 pub struct OverlayBackingInode {
     inner: InodeRef,
 }

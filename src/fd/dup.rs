@@ -20,7 +20,7 @@ pub fn fd_dup_min(slot: usize, old: u64, min: u64, cloexec: bool) -> KernelResul
     if min >= FD_MAX {
         return Err(KernelError::InvalidArgument);
     }
-    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let nofile = crate::process::resource_limit_for_slot(slot, crate::process::Resource::NoFile);
     let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
     if min >= cap {
         return Err(KernelError::InvalidArgument);
@@ -67,7 +67,8 @@ pub fn fd_dup_from(
     cloexec: bool,
 ) -> KernelResult<u64> {
     let source_index = fd_index(source_fd)?;
-    let nofile = crate::process::rlimit_cur_for_slot(destination_slot, 7);
+    let nofile =
+        crate::process::resource_limit_for_slot(destination_slot, crate::process::Resource::NoFile);
     let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
     let mut tables = FD_TABLES.lock();
     let object = {

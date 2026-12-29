@@ -109,7 +109,7 @@ pub fn wake_for_sigchld(process: &mut Process, action: SigAction) -> bool {
 /// Whether the parent `ppid` asked the kernel not to leave child zombies.
 ///
 /// Children are auto-reaped when the parent explicitly sets the child event to
-/// ignore or includes `action::NO_CLD_WAIT` in its action. The default child
+/// ignore or includes `action::NO_CHILD_WAIT` in its action. The default child
 /// disposition also ignores delivery, but unlike an explicit ignore it keeps
 /// zombies for `wait4`.
 pub fn parent_auto_reaps(table: &ProcessTable, ppid: u64) -> bool {
@@ -123,7 +123,7 @@ pub fn parent_auto_reaps(table: &ProcessTable, ppid: u64) -> bool {
         return false;
     };
     let action = action_for_slot(index, CHILD);
-    action.handler == IGNORE_ACTION || action.flags & crate::signals::action::NO_CLD_WAIT != 0
+    action.handler == IGNORE_ACTION || action.flags & crate::signals::action::NO_CHILD_WAIT != 0
 }
 
 /// Mark the child event pending on the parent thread group and wake its waiters.
@@ -223,8 +223,8 @@ fn pending_wait_matches(slot: usize, parent_pgid: u64, child_pid: u64, child_pgi
 /// Whether a `wait4` PID filter accepts a child.
 ///
 /// `pid > 0` matches that PID, `-1` any child, `0` the caller's process group
-/// and `pid < -1` the group `-pid`. The pgrp cases follow Linux; an unknown
-/// group simply matches nothing and ends as `ECHILD`.
+/// and `pid < -1` the group `-pid`. An unknown group simply matches nothing
+/// and ends as `ECHILD`.
 pub fn wait_pid_matches(pid: i64, parent_pgid: u64, child_pid: u64, child_pgid: u64) -> bool {
     match pid {
         -1 => true,

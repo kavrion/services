@@ -6,16 +6,23 @@
 personalidad ABI. Todos los errores públicos usan `KernelError`/`KernelResult`
 (re-export de `KvError`/`KvResult` desde `kavrion-abi`). El crate no referencia
 `abi_linux`, `abi_native` ni `kernel`; los adaptadores ABI lo consumen. La
-deuda restante de superficies de servicio/protocolo se detalla al final de
-este documento: la limpieza de hooks no convierte todo el kernel en neutral.
+deuda residual honesta (wrapper `plan_main`, comentarios, fallbacks de
+`kernel-fs`, tablas rtnetlink privadas en `kernel-net`, servicios KNA nativos
+completos) se detalla al final de este documento; la mayor parte de la
+semántica Linux ya se extrajo a `abi-linux` en la oleada del 2026-12-29.
 
 Los tipos compartidos neutrales están en `kavrion-abi`: `Mode`, `Ino`, `Off`,
-`Pid`, `Uid`, `Gid`, `Dev`, `Size`, `ClockId`, `Timespec`, `Timeval`,
-`Rlimit`, `Termios`, `WinSize`, `Itimerval`, `Itimerspec`, `PeerCredentials`,
-flags `OpenFlags`/`AccessMode`/xattr, bits de caps sin prefijo `CAP_` y bits de
-mount (`RDONLY/NOSUID/NODEV/NOEXEC/...`). Los structs Linux/ABI (`UtsName`,
-`SockaddrIn`, `SigEvent`, `SignalfdSiginfo`) viven en
-`repos/abi-linux/src/structs.rs`, no en el contrato neutral.
+`Pid`, `Uid`, `Gid`, `Dev`, `Size`, `ClockId`, `Timespec`, `PeerCredentials`,
+`FileKind`/`FileMetadata`/`FsDirEntry`, flags `OpenFlags`/`AccessMode`/xattr,
+bits de caps sin prefijo `CAP_` y bits de mount (`RDONLY/NOSUID/NODEV/NOEXEC/
+NOSYMFOLLOW/...`). Todos los structs Linux/ABI (`Timeval`, `Rlimit`, `Itimerval`,
+`Itimerspec`, `Termios`, `WinSize`, `UtsName`, `SockaddrIn`, `SigEvent`,
+`SignalfdSiginfo`) viven en `repos/abi-linux/src/structs.rs`, no en el contrato
+neutral. El terminal usa el modelo neutral
+`console::terminal::{TerminalConfig, InputFlags, OutputFlags, LocalFlags,
+ControlChar, ControlChars, WindowSize, FlushQueue}`; `poll`/`select` usan
+`Readiness`/`Interest`/`EpollOp`, y `sysvipc` solo conserva tipos/hooks
+neutrales.
 Las constantes de reloj neutrales viven en `kavrion_abi::types` y
 `kavrion_abi::time`: `CLOCK_REALTIME=0`, `CLOCK_MONOTONIC=1`,
 `CLOCK_PROCESS_CPUTIME_ID=2`, `CLOCK_THREAD_CPUTIME_ID=3`,
@@ -75,12 +82,60 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `TimerfdSetFlags {abstime,cancel_on_set}`, `fd_timerfd_create(slot,clockid,flags)`
   y `Timerfd::settime(flags,...)`; `abi-linux/src/dispatch/time.rs` traduce
   `abi_linux::time::tfd::*`.
-- **Red y `ostype`.** `NetSocket::take_error()` devuelve
+- **Red, identidad y vistas.** `NetSocket::take_error()` devuelve
   `Option<KernelError>` y el dispatch convierte a errno positivo en `SO_ERROR`.
-  `kernel-fs::procfs::ProcFs::set_proc_ostype`/`proc_ostype` y
-  `kernel_services::proc_backend::{set_proc_ostype,proc_ostype}` configuran
-  `/proc/sys/kernel/ostype` con default `kavrion_abi::identity::PRODUCT`
-  (`Kavrion`); el perfil compat fija `abi_linux::identity::SYSNAME` (`Linux`).
+  `net` usa APIs neutrales (`SocketOption`/`SocketOptionValue`/
+  `SocketOptionKind`/`TimestampingFlags`/`DeviceName`, `AuxData`/`ReceivedAux`/
+  `SocketRights` sin `cmsghdr`/`SCM_*`, `ShutdownHow`, `UnixAddr`/`Ipv4Addr`,
+  `MAX_UNIX_PATH=108`, `MessageSocket`/`MessageProtocol`/`NetlinkOption`);
+  `kernel_net::network` expone el modelo neutral de enlaces/rutas/vecinos.
+  `kernel-fs::{procfs,sysfs,cgroup2,devfs,devpts}` son contenedores VFS
+  neutrales con hooks de raíz/catálogo (`set_root_hook`, `ProcIdentity`/
+  `set_proc_identity`, `DevPtsConventions`, `StaticLink`, `DevCatalog`,
+  snapshots sysfs/input/net/DRM/VT, hooks cgroup2) y fallbacks mínimos;
+  `abi-linux/src/linux_views/` implementa y registra las vistas Linux completas
+  (`/proc` + `/proc/sys`, `/sys` y uevent, cgroup2, catálogo fijo de
+  `/dev`/TPM/enlaces, `devpts`, `kmsg`) desde `linux_views::install()` en el
+  arranque temprano del perfil compat. El perfil nativo no carga semántica
+  Linux; los fallbacks mínimos de test se documentan en
+  `repos/fs/docs/estructura.md`.
+- **Consola, poll/select, SysV, klog y timer.** `console/terminal.rs` define
+  `TerminalConfig`/`InputFlags`/`OutputFlags`/`LocalFlags`/`ControlChar(s)`/
+  `WindowSize`/`FlushQueue`; `console.rs`/`pty.rs`/`console_io.rs` son
+  neutrales y `termios`/`termios2`/`winsize`/`c_cc`/ioctls `TC*`/`TIOC*`/`VT_*`/`KD*`
+  se traducen en `abi-linux/src/dispatch/io/console.rs`. `fd`/`poll_support`/
+  `select` usan `Readiness`/`Interest`/`EpollOp` y límite epoll configurable;
+  los layouts Linux (`pollfd`, `epoll_event`, `fd_set`, límite 1024, rutas
+  especiales) viven en `abi-linux/src/dispatch/{poll,select}.rs`. `sysvipc`
+  solo conserva `Caller`/`MessageReceiveFlags`/`MessageReceiveOutcome`/
+  `SemaphoreOp`/`SemaphoreOpOutcome` y hooks; estado y uAPI en
+  `abi-linux/src/dispatch/sysvipc/`. `console/klog.rs` es un ring buffer
+  neutral (`LogRecord`, snapshot/push/capture) y `/dev/kmsg`/`/proc/kmsg` en
+  `abi-linux/src/linux_views/kmsg.rs`. `timer` expone ns/`Timespec`
+  (`TimerUpdate`, create/set/get/delete), con `Timeval`/`Itimerval`/
+  `Itimerspec` y marshalling Linux en `abi-linux/src/dispatch/time/`; los
+  timeouts de sockopt usan `Duration` neutral y
+  `timeout_from_timeval`/`timeout_to_timeval` en `sockopt_uapi.rs`.
+- **Input/DRM.** `services/input` expone `InputDeviceOps`/`InputEventCodec`/
+  `InputIoctlHook` y emite `kernel_gfx::input::InputEvent` neutral;
+  `services/drm` expone `DrmIoctlHook`/`DrmEventCodec` sobre el modelo neutral
+  de `kernel-gfx`; la uAPI Linux (`input_event`, `EVIOC*`, `EV_*`, `drm_*`,
+  `DRM_IOCTL_*`, codecs y conversiones) vive en
+  `abi-linux/src/dispatch/io/{input,drm}/`.
+- **Exec e imágenes (`exec/image.rs`, `exec/stack.rs`, `exec/file.rs`, `dynamic/`).**
+  `ImageFormat` (`parse` + `required_prefix`), `ImageInfo`/`ImageSegment`,
+  `set_image_format_hook`, `parse_image_required`, `clear_image_format_hook`;
+  `AuxvProfile`, `AuxvProfileHook = fn(StackKind) -> Option<AuxvProfile>`,
+  `AuxvInput`, `AuxvPair`, `StackLayout`/`StackFrame`, `set_auxv_profile_hook`,
+  `build_with_profile`/`build_registered` y `size_registered`. El flujo
+  `execve` resuelve VFS/initramfs, lee el intérprete por root/cwd, planifica
+  ventanas, materializa páginas W^X y registra VMAs; sin hooks devuelve
+  `NotSupported`. El parseo/validación ELF64 Linux, `PT_INTERP`, prefijo de
+  ficheros grandes, `AT_*`/HWCAP/CLKTCK y la política de stack viven en
+  `abi-linux/src/dispatch/process/exec/`. Los límites genéricos de heap/probe
+  quedan en servicios; `PATH_MAX` se referencia desde
+  `kernel-fs::path::MAX_PATH_LEN` (4096) en `abi-linux`, y `BINPRM_BUF_SIZE`
+  (256) sigue en `exec_format.rs`.
 - **Cache de personalidad (`process/table.rs`).** `CURRENT_ABI: AtomicU16`
   (`AbiId::NATIVE` inicial) y `publish_current_abi(&ProcessTable)` se
   actualizan en `init`, `exec`, scheduler y tests; `set_current_abi_id`
@@ -124,7 +179,7 @@ pub fn user_slice_mut_for(root: Frame, ptr: u64, len: usize) -> Option<&'static 
 
 ### console_io
 
-Disciplina de línea y lectura no bloqueante del puerto serie/teclado:
+Disciplina de línea neutral y lectura no bloqueante del puerto serie/teclado:
 
 ```rust
 pub enum ConsoleReadOutcome { Read(usize), WouldBlock, Signal(u64) }
@@ -133,9 +188,10 @@ pub fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome;
 pub fn console_has_input() -> bool;
 ```
 
-Incluye `CONSOLE_LINE` y los helpers internos de eco/lectura. Lo usan
-`fd/ops/io`, `vfs/state`, `process/pending/complete`, `fd/poll` y
-`process/sched`.
+Usa `console::console_config()` (`TerminalConfig`) y `console::isig_signal`;
+los índices `c_cc`, flags `termios` y ioctls Linux de consola/PTY se traducen en
+`abi-linux/src/dispatch/io/console.rs`. Lo usan `fd/ops/io`, `vfs/state`,
+`process/pending/complete`, `fd/poll` y `process/sched`.
 
 ### timer
 
@@ -152,57 +208,63 @@ pub fn get_real_timer(pid: u64, now_ns: u64) -> Option<(u64, u64)>;
 pub fn set_real_timer(pid: u64, now_ns: u64, value_ns: u64, interval_ns: u64);
 pub fn take_expired_timers(out: &mut [u64]) -> usize;
 pub fn next_alarm_deadline() -> Option<u64>;
-pub fn sys_getitimer(which: u64, ptr: u64) -> KernelResult<()>;
-pub fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> KernelResult<()>;
-pub fn sys_alarm(seconds: u64) -> KernelResult<i64>;
 ```
 
-También ofrece `sys_timer_create/settime/gettime/getoverrun/delete` con
-`KernelResult` y helpers de reloj (`timespec_to_nanos`, `nanos_to_timespec`,
-`timeval_to_nanos`, `nanos_to_timeval`, `clock_kind`, `nominal_timespec`,
-`clock_resolution_ns`, `clock_now_nanos`, `absolute_deadline`,
-`monotonic_seconds`). Los temporizadores POSIX están en `timer/posix.rs`.
+También ofrece API neutral en ns/`Timespec` (`TimerUpdate`, create/set/get/
+delete) y helpers de reloj (`timespec_to_nanos`, `nanos_to_timespec`,
+`clock_kind`, `nominal_timespec`, `clock_resolution_ns`, `clock_now_nanos`,
+`absolute_deadline`, `monotonic_seconds`). Los temporizadores POSIX están en
+`timer/posix.rs`; `Timeval`/`Itimerval`/`Itimerspec` y el marshalling de
+usuario (`sys_getitimer`/`sys_setitimer`/`sys_alarm`/`sys_timer_*`) viven en
+`abi-linux/src/dispatch/time/{itimer.rs,posix.rs}`, y los timeouts de sockopt
+usan `Duration` con `timeout_from_timeval`/`timeout_to_timeval` en
+`sockopt_uapi.rs`. El scheduler usa `NICE_TO_WEIGHT` como política neutral.
 
 ### poll_support
 
-Escaneo y serialización de `pollfd`/`epoll_event`:
+Readiness neutral y hooks de completion (los layouts Linux viven en
+`abi-linux/src/dispatch/poll.rs`):
 
 ```rust
-pub fn poll_scan(slot: usize, fds_ptr: u64, nfds: usize) -> KernelResult<i64>;
+pub struct PollRequest { pub fd: i32, pub readable: bool, pub writable: bool }
+pub struct Readiness { pub readable: bool, pub writable: bool, pub error: bool,
+                       pub hangup: bool, pub invalid: bool }
+pub fn poll_request(slot: usize, request: PollRequest) -> Readiness;
+pub fn poll_limit() -> usize;
+pub fn set_poll_limit(limit: usize);
+pub fn validate_poll_count(nfds: usize) -> KernelResult<()>;
+pub fn set_poll_scan_hook(hook: PollScanHook);
+pub fn set_poll_deadline_hook(hook: PollDeadlineHook);
+pub fn set_epoll_write_hook(hook: EpollWriteHook);
 pub fn poll_scan_for(root: Frame, slot: usize, fds_ptr: u64, nfds: usize) -> KernelResult<i64>;
 pub fn poll_timerfd_deadline_for(root: Frame, slot: usize, fds_ptr: u64, nfds: u64) -> Option<u64>;
-pub fn write_epoll_events(events_ptr: u64, maxevents: usize, events: &[(u32, u64)]) -> KernelResult<usize>;
 pub fn write_epoll_events_for(root: Frame, events_ptr: u64, maxevents: usize, events: &[(u32, u64)]) -> KernelResult<usize>;
-pub fn write_epoll_events_buffer(buffer: &mut [u8], events: &[(u32, u64)]) -> usize;
 ```
+
+`abi-linux` instala los hooks de escaneo `pollfd`, deadline de timerfd y
+serialización `epoll_event`; el servicio solo conserva readiness semántica y el
+límite configurable.
 
 ### select
 
-`select.rs` contiene `SelectState` con campos públicos, constructor `new`,
-`scan`, `write_sets` y `write_sets_for` (todos con `KernelResult`), más los
-helpers `read_set`, `write_set`, `write_set_for`, `validate_nfds`,
-`deadline_from_nanos`, `select_deadline` y `pselect_deadline`. El dispatcher
-ABI construirá `SelectState` y usará `process::block_on_select`.
+`select.rs` contiene `FdSet` (bitmap neutral del tamaño de `FD_MAX`),
+`SelectState` con campos públicos, constructor `new`, `scan` y `write_sets_for`
+(hook de escritura para completion), más `validate_nfds` y
+`deadline_from_nanos`. La lectura/escritura de `fd_set` y la decodificación de
+`timeval`/`timespec` Linux viven en `abi-linux/src/dispatch/select.rs`; el
+dispatcher ABI construye `SelectState` y usa `process::block_on_select`.
 
 ### sysvipc
 
-`sysvipc.rs` contiene la implementación completa de colas de mensajes y
-semáforos SysV. API pública:
+`sysvipc.rs` solo conserva los tipos neutrales de petición (`Caller`,
+`MessageReceiveFlags`, `MessageReceiveOutcome`, `SemaphoreOp`,
+`SemaphoreOpOutcome`) y los hooks `MessageReceiveHook`/`SemaphoreOpHook` que
+completion invoca para `Pending::MsgRecv`/`Pending::SemOp`. Las colas de
+mensajes, los semáforos, los layouts Linux `msqid_ds`/`semid_ds`/`sembuf` y las
+constantes `IPC_*`/`MSG_*`/`SEM_*` viven en
+`abi-linux/src/dispatch/sysvipc/`; `install_kernel_hooks()` registra ambos
+hooks. `wake_msg_waiters`/`wake_sem_waiters` siguen en `process/pending.rs`.
 
-```rust
-pub struct Sembuf { pub sem_num: u16, pub sem_op: i16, pub sem_flg: i16 }
-pub struct Caller { pub uid: u32, pub gid: u32, pub pid: i32 }
-pub fn try_msg_recv(..., root: Frame, caller: Caller) -> KernelResult<Option<usize>>;
-pub fn try_semop(semid: i32, ops: &[Sembuf], pid: i32) -> KernelResult<()>;
-pub fn sys_msgget(key: u64, flags: u64) -> KernelResult<i64>;
-pub fn sys_msgsnd(msqid: u64, msgp: u64, msgsz: u64, msgflg: u64) -> KernelResult<i64>;
-pub fn sys_msgrcv(msqid: u64, msgp: u64, msgsz: u64, msgtyp: u64, msgflg: u64) -> KernelResult<i64>;
-pub fn sys_msgctl(msqid: u64, cmd: u64, buf: u64) -> KernelResult<i64>;
-pub fn sys_semget(key: u64, nsems: u64, flags: u64) -> KernelResult<i64>;
-pub fn sys_semop(semid: u64, sops: u64, nsops: u64) -> KernelResult<i64>;
-pub fn sys_semtimedop(semid: u64, sops: u64, nsops: u64, timeout: u64) -> KernelResult<i64>;
-pub fn sys_semctl(semid: u64, semnum: u64, cmd: u64, arg: u64) -> KernelResult<i64>;
-```
 
 ### Procesos
 
@@ -220,26 +282,43 @@ pub fn sys_semctl(semid: u64, semnum: u64, cmd: u64, arg: u64) -> KernelResult<i
 
 ## Deuda restante
 
-- Eliminado de servicios: la codificación numérica de errores de frame,
-  constantes/structs/BPF seccomp, constantes y flags Linux de señales, el
-  módulo antiguo de máscaras de inotify (sustituido por `fd/notify_mask.rs`),
-  constantes Linux de waitid, flags Linux de timerfd y el `ostype` fijo. Los
-  frames/eventos usan estados neutrales y hooks.
-- Siguen siendo superficies de servicio/protocolo, no capas de personalidad:
-  - `/proc`, `/sys`, cgroup2 y sus backends en `kernel-fs`/servicios;
-  - netlink y `net/netlink_socket`;
-  - DRM/input/console termios e ioctls UAPI;
-  - structs POSIX/Linux compartidos `Termios`, `WinSize`, `Timeval`,
-    `Itimerval`, `Itimerspec` y `Rlimit` en `kavrion-abi`;
-  - tablas wire 9P2002.L/netlink (`wire_error`, `linux_errno`), que son codecs
-    de protocolo, no ABI de userspace;
-  - loader ELF/auxv/platform Linux en servicios.
+- Extraído de servicios en esta oleada: red netlink/uevent Linux y uAPI de
+  sockets (`sockopt_uapi.rs`, `cmsg.rs`, `unix_addr.rs`, `netlink_uapi.rs`,
+  `netlink/**`, `linux_errno`); DRM/input uAPI (`ioctl*` e `input/ioctl.rs`
+  eliminados); RLIMIT/`prlimit64`, seccomp, señales/frame, file caps/securebits/
+  exec privilege, formato de ejecución Linux, montajes/`fsconfig`/`at` flags,
+  vistas `/proc`/`/sys`/cgroup2/`/dev`/`/dev/pts`/`kmsg`, consola/termios/
+  ioctls, poll/select Linux, SysV IPC estado/uAPI, klog y marshalling Linux de
+  timers. Todo ello vive en `abi-linux`.
+- Superficies residuales documentadas:
+  - `kernel-services::proc_backend` es neutral (metadatos y hooks); las vistas
+    Linux completas viven en `abi-linux/src/linux_views/` y se instalan con
+    `linux_views::install()`. En `kernel-fs` quedan la mecánica VFS, los
+    contratos de hooks y los fallbacks mínimos (`sysfs/fallback.rs`,
+    `devfs/catalog.rs`) para tests embebidos/nativos; ~62 menciones residuales
+    (comentarios/fallback/hooks/tipo `Uevent`) están documentadas.
+  - `services/src/fd/mount.rs` conserva comentarios/adaptadores residuales;
+    `kernel-net` conserva tablas numéricas rtnetlink privadas en
+    `netlink/route.rs` (API pública neutral `kernel_net::network` separada y
+    `network/convert.rs` traduce); `net/netlink_socket` expone
+    `MessageSocket`/`MessageProtocol`/`NetlinkOption` neutrales.
+  - `services/src/process/exec` conserva el wrapper neutral
+    `dynamic::plan_main(&Elf64Header, &[u8])` y `ElfError` de `kernel-libs`
+    consumido por `abi-linux/src/dispatch/mm.rs`, y los fixtures sintéticos ELF
+    de `exec::test_support` (solo feature `test-support`/tests).
+  - La semántica de `kernel-core` (política W^X y layout de entrada) es
+    configurable: `WriteExecutePolicy::{Strict,AllowUser}` (default de librería
+    `AllowUser` por compatibilidad de tests; el kernel nativo instala `Strict`)
+    y `SyscallEntryLayout` (`NEUTRAL_FMASK`, `set_entry_layout`).
+  - Los servidores/servicios KNA-1 nativos completos (`TASK_SPAWN`, handles IPC
+    transfer, VM shared/reserve/guard/parcial, timers con wait-queue,
+    `EVENT_WAIT` con polling/yield), el userland ring3 nativo, ARM/aarch64 y
+    microkernel son el siguiente gran bloque.
 - `init.rs` mantiene el asignador de frames, la imagen initramfs/kernel y los
   helpers de espacio de direcciones usados por los servicios; `repos/kernel/src/init.rs`
   integra su inicialización con `kernel_services::init::with_frames` sin
-  statics duplicados.
-- Los servidores KNA-1 nativos completos (VM/IPC/FS por handles), el userland
-  ring3 nativo, ARM/aarch64 y microkernel son el siguiente gran bloque.
+  statics duplicados y llama `abi_linux::dispatch::install_kernel_hooks()` y
+  `abi_linux::linux_views::install()` en compat.
 
 ## Validación
 
@@ -251,4 +330,6 @@ cargo test -p kernel-services --all-targets --offline -- --test-threads=1
 cargo fmt -p kernel-services -p kavrion-abi
 ```
 
-Referencia local: 779 tests de librería en verde y 22 tests en `kavrion-abi`.
+Referencia local: **705 tests de librería** en verde y 33 tests en
+`kavrion-abi`; el total del workspace es 3006 passed / 0 failed / 1 ignored
+(validación 2026-12-29).

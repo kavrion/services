@@ -1,68 +1,42 @@
-//! Red IPv4 global del kernel y sockets UDP/TCP.
+//! Neutral IPv4 network service and typed socket wrappers.
 //!
 //! [`init`] selects the first available NIC in a fixed order (legacy
 //! virtio-net, then e1000e), runs a bounded synchronous DHCP probe before
 //! exposing the network to userland, and publishes a single [`NetStack`]
-//! guarded by [`SpinLock`]. The stack is generic over [`NetDevice`]; [`Nic`] is
-//! the enum wrapper that dispatches to [`VirtioNet`] or
-//! [`crate::e1000e::E1000eNet`] without duplicating ARP/IPv4/UDP/TCP. When
-//! a lease arrives the interface uses the IP, mask, gateway and DNS from the
-//! ACK; when the probe fails the static QEMU user-mode configuration
-//! (`10.0.2.15/24`, gateway `10.0.2.2` and DNS `10.0.2.3`) is kept as the
-//! fallback. The stack has no scheduler dependency: the caller drains it with
-//! [`poll`]; blocking socket reads register [`crate::process::Pending::NetRead`]
-//! and draining with activity wakes the waiters with
+//! guarded by [`SpinLock`]. The stack is generic over [`NetDevice`]; the NIC
+//! wrapper dispatches to virtio-net or e1000e without duplicating
+//! ARP/IPv4/UDP/TCP. When a lease arrives the interface uses the IP, mask,
+//! gateway and DNS from the ACK; when the probe fails the static QEMU
+//! user-mode configuration (`10.0.2.15/24`, gateway `10.0.2.2` and DNS
+//! `10.0.2.3`) is kept as the fallback. The stack has no scheduler dependency:
+//! the caller drains it with [`poll`]; blocking socket reads register
+//! [`crate::process::Pending::NetRead`] and activity wakes the waiters with
 //! [`crate::process::wake_net_waiters`].
 //!
-//! [`UdpSocket`], [`TcpSocket`] y [`UnixSocket`] añaden el contrato de
-//! descriptor Linux que la pila no modela: puerto local efímero, peer
-//! conectado, filtrado de origen, liberación del puerto en `Drop` y, en TCP,
-//! el bucle acotado de `connect` hasta el handshake. [`NetSocket`] unifica los
-//! tres tipos detrás de [`crate::fd::FdObject::Socket`]; `AF_UNIX` cubre
-//! `socketpair(2)`, pathname/abstract, `listen`/`accept`, datagramas,
-//! credenciales y `SCM_RIGHTS` (las referencias compartidas viven en el módulo
-//! [`rights`]). Los
-//! bloqueos de lectura/aceptación usan `Pending::NetRead`/`NetAccept` y los
-//! `write`/`connect`/`shutdown` locales despiertan a los waiters. Los errores de una pila ausente se traducen
-//! a `ENETDOWN`; un puerto no enlazado en `send` es `EADDRNOTAVAIL`/`ENOTCONN`.
-//! `AF_NETLINK` acepta `NETLINK_ROUTE` y `NETLINK_KOBJECT_UEVENT` para que
-//! systemd/udev abran sus sockets: `bind` guarda pid/grupos y los envíos al
-//! kernel se descartan; `SOL_NETLINK` permite unir/dejar grupos y listar la
-//! máscara. Un socket uevent unido al grupo kernel recibe una cola acotada de
-//! eventos: [`uevent::push_snapshot`] reproduce el inventario de dispositivos
-//! al enlazar, `broadcast_uevent` de `kernel-net` entrega a todos los
-//! suscriptores y el hook de sysfs instalado en [`uevent::init`] reenvía los
-//! cambios sintéticos de `/sys/.../uevent`. Con la cola vacía la recepción
-//! devuelve `EAGAIN`; el descriptor es legible en `poll` mientras queden
-//! datagramas.
+//! [`UdpSocket`], [`TcpSocket`], [`IcmpSocket`] and [`UnixSocket`] add the
+//! descriptor-facing contract over the stack and local-socket registry: local
+//! ephemeral ports, connected peers, source filtering, port release on drop,
+//! bounded TCP handshake/accept loops, non-blocking state, readiness,
+//! timestamps and credentials. [`NetSocket`] unifies the families behind
+//! [`crate::fd::FdObject::Socket`]; descriptor rights are shared through
+//! [`rights`] and the neutral [`cmsg`] model. `Pending::NetRead`/`NetAccept`
+//! drive blocking receives and accepts, while local write/connect/shutdown
+//! wake waiters. A missing stack reports `NetworkDown`; unconnected sends
+//! report `DestinationAddressRequired`/`NotConnected`.
 //!
-//! Current limits: `recv`/`recvfrom`/`recvmsg` sleep through
-//! `Pending::NetRead` until data/EOF (or a signal cancels with `EINTR`);
-//! `MSG_DONTWAIT`/`SOCK_NONBLOCK` return `EAGAIN`, `MSG_PEEK` is honored on
-//! TCP and non-zero `SO_RCVTIMEO` bounds a local poll loop. `send`/`write`
-//! accept TCP bytes into the stack send queue (128 KiB default or `SO_SNDBUF`)
-//! and report partial writes/backpressure; `SO_SNDTIMEO` bounds connect and
-//! full-buffer waits. `recvmsg`/`sendmsg` exist for every socket family and
-//! attach `SCM_CREDENTIALS`, `SCM_RIGHTS` (`AF_UNIX`) and receive timestamp
-//! cmsgs (`SO_TIMESTAMP*`, `SO_TIMESTAMPNS*`, `SO_TIMESTAMPING*` OLD/NEW) when
-//! enabled. Cross-slot `SCM_RIGHTS` delivery installs the same shared
-//! `FdObject` reference in the receiver table through `fd::fd_dup_from`, so
-//! sockets, pipes and files keep the shared open-file description semantics.
-//! TCP implements reliable active/passive connections (retransmission/RTO,
-//! out-of-order reassembly, dynamic receive window, peer window, keepalive,
-//! `TIME_WAIT`, `SO_ERROR`/ICMP error delivery) and `listen`/`accept` with
-//! `accept4` flags. The stack understands one interface configured from the
-//! boot DHCP lease, the static fallback or netlink mutations; DHCP
-//! renewal/rebinding updates IP/mask/gateway/DNS in memory (the
-//! `resolv.conf` file is still written at boot by `init`). [`SockOptions`]
-//! stores and applies `SO_KEEPALIVE`/`TCP_KEEP*`, `SO_RCVBUF`/`SO_SNDBUF`
-//! (doubled and clamped like Linux), `*BUFFORCE` with `NET_ADMIN`,
-//! `SO_BINDTODEVICE` (validated against `lo`/the active NIC with `NET_RAW`),
-//! `SO_PRIORITY`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `IP_TOS`, `IP_RECVTTL`/
-//! `IP_RETOPTS`/`IP_PKTINFO`, timestamps, `SO_PASSRIGHTS`, `SO_PASSPIDFD`,
-//! `SO_PEERCRED` and `TCP_NODELAY`; `SO_ATTACH_FILTER` is accepted
-//! structurally as a no-op. `SO_RCVTIMEO` on a sleeping receive uses a bounded
-//! polling loop in this phase (no scheduler deadline in `Pending::NetRead`).
+//! [`NetlinkSocket`] is the documented neutral message-socket service for
+//! inventory, control and device-event protocol roles: `bind` stores the
+//! neutral port/group address, group membership is tracked through typed
+//! options and the bounded queue exposes readiness. Linux protocol numbers,
+//! option identifiers, `sockaddr_nl` layouts, request handlers and device-event
+//! snapshots live in the ABI adapter (`abi-linux`), which installs them through
+//! the neutral transport hooks.
+//!
+//! Socket options are stored as neutral [`SocketOption`]/[`SocketOptionValue`]
+//! pairs and applied by the wrappers where the stack can honour them:
+//! keepalive, TCP buffers, IPv4 TOS, device binding and timeouts. Receive
+//! timestamps, credential delivery and descriptor rights are serialized by
+//! the ABI adapter; the service only exposes neutral metadata.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -72,14 +46,26 @@ use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
-// Re-exporta la API de `kernel-net` bajo `kernel::net` para conservar el
-// acceso histórico a sus tipos (el módulo `net` local ocupa el nombre que
-// antes tenía el alias del crate).
-pub use kernel_net::*;
+// Neutral re-exports of the kernel-net API. Linux user ABI constants and wire
+// layouts live in `abi-linux`; the service surface only exposes neutral types.
+pub use kernel_net::{
+    AddressFamily, ArpCache, ArpOperation, ArpPacket, DeviceType, DhcpClient, DhcpClientState,
+    DhcpEvent, DhcpHeader, DhcpLease, DhcpMessage, DhcpMessageType, DhcpOptions, DhcpTimers,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
+    ICMP_HEADER_LEN, IcmpHeader, IcmpKind, IpFamily, Ipv4Addr, Ipv4Header, LinkFlags,
+    LoopbackDevice, MacAddr, NeighborState, NetConfig, NetDevice, NetStack, NetStats, NetdevFlags,
+    NetlinkOption, NetlinkProtocol, NetlinkSocketType, OperState, RouteAddr, RouteEntry,
+    RouteFlags, RouteIp, RouteKind, RouteLink, RouteNeighbor, RouteProtocol, RouteProvider,
+    RouteScope, RouteSnapshot, RouteTable, ShutdownHow, Socket, SocketAddr, SocketTable,
+    SocketType, TcpAccepted, TcpConnection, TcpConnectionInfo, TcpEvent, TcpHeader, TcpState,
+    UdpHeader, UnixAddr, UnixSocketType, broadcast_route_addr, broadcast_route_entry,
+    broadcast_route_link, broadcast_route_neighbor, clear_route_provider, route_snapshot,
+    set_route_provider,
+};
 // `TCP_MAX_BACKLOG` lives in `kernel_net::stack`, not at the crate root.
 pub use kernel_net::stack::TCP_MAX_BACKLOG;
 
-/// Remove a pathname from the `AF_UNIX` registry after a VFS `unlink`.
+/// Remove a pathname from the local-socket registry after a VFS `unlink`.
 ///
 /// Callers pass either the raw userspace path or the canonical global VFS
 /// path; remove every spelling that can match the canonical logical registry
@@ -144,8 +130,8 @@ mod route;
 mod sockopt;
 mod tcp_socket;
 mod udp_socket;
-mod uevent;
 mod unix_socket;
+pub use cmsg::{AuxData, ReceivedAux, SocketRights};
 pub use icmp_socket::IcmpSocket;
 #[cfg(any(test, feature = "test-support"))]
 pub use icmp_socket::RANGE_TEST_LOCK;
@@ -155,15 +141,8 @@ pub use icmp_socket::{
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
 pub use sockopt::{
-    DEFAULT_SOCKET_BUF, IFNAMSIZ, IP_PKTINFO, IP_RECVERR, IP_RECVTTL, IP_RETOPTS, IP_TOS,
-    IPPROTO_IP, IPPROTO_TCP, SO_ACCEPTCONN, SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER,
-    SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_PASSCRED, SO_PASSPIDFD, SO_PASSRIGHTS, SO_PEERCRED,
-    SO_PEERGROUPS, SO_PRIORITY, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO, SO_REUSEADDR,
-    SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDTIMEO, SO_TIMESTAMP, SO_TIMESTAMP_NEW, SO_TIMESTAMP_OLD,
-    SO_TIMESTAMPING, SO_TIMESTAMPING_NEW, SO_TIMESTAMPING_OLD, SO_TIMESTAMPNS, SO_TIMESTAMPNS_NEW,
-    SO_TIMESTAMPNS_OLD, SO_TYPE, SOCKOPT_INT_LEN, SOCKOPT_TIMESTAMPING_LEN, SOCKOPT_TIMEVAL_LEN,
-    SOF_TIMESTAMPING_RX_SOFTWARE, SOF_TIMESTAMPING_SOFTWARE, SOL_SOCKET, SockOptValue, SockOptions,
-    TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY, TimestampState,
+    DEFAULT_SOCKET_BUF, DeviceName, MAX_DEVICE_NAME, SockOptions, SocketOption, SocketOptionKind,
+    SocketOptionValue, TimestampPrecision, TimestampState, TimestampingFlags,
 };
 pub use tcp_socket::TcpSocket;
 pub use udp_socket::UdpSocket;
@@ -260,7 +239,7 @@ static DEVICE_KIND: SpinLock<Option<&'static str>> = SpinLock::new(None);
 /// Effective boot configuration: DHCP lease or static fallback.
 static BOOT: SpinLock<Option<boot_dhcp::BootNetwork>> = SpinLock::new(None);
 
-/// Credentials of the running process for `SCM_CREDENTIALS` on local sockets.
+/// Credentials of the running process for credential ancillary data on local sockets.
 ///
 /// Host tests and early boot without a process table fall back to the same
 /// root `pid_t` convention used by the getuid/getgid syscalls.
@@ -291,7 +270,6 @@ pub fn current_groups() -> alloc::vec::Vec<u32> {
 /// propagates the error from [`crate::virtio_net::init`] or
 /// [`crate::e1000e::init`] and leaves the stack unpublished.
 pub fn init() -> KernelResult<()> {
-    uevent::init();
     route::install_provider();
     let mut slot = STACK.lock();
     if slot.is_some() {
@@ -344,7 +322,7 @@ pub fn device_kind() -> Option<&'static str> {
 /// Nombre de la interfaz activa (`eth0`), si [`init`] publicó una pila.
 ///
 /// Copia el nombre del [`NetDevice`] para no exponer el `Arc` interno; el
-/// snapshot de uevents lo usa como `INTERFACE`.
+/// snapshot de eventos de dispositivo lo usa como `INTERFACE`.
 pub fn interface_name() -> Option<String> {
     STACK
         .lock()
@@ -401,7 +379,7 @@ pub fn active_config() -> NetConfig {
 
 /// Apply a configuration change to both the stack and the boot snapshot.
 ///
-/// Used by DHCP renewal and netlink address/route mutations; a changed
+/// Used by DHCP renewal and message-socket address/route mutations; a changed
 /// subnet or gateway invalidates the stack ARP cache.
 pub fn set_active_config(config: NetConfig) {
     if let Some(stack) = STACK.lock().as_mut() {
@@ -532,7 +510,7 @@ fn with_stack<R>(f: impl FnOnce(&mut NetStack<Nic>) -> KernelResult<R>) -> Kerne
     f(stack)
 }
 
-/// Toma y limpia el error asíncrono de la conexión TCP (`SO_ERROR`/I/O).
+/// Toma y limpia el error asíncrono de la conexión TCP (socket error/I/O).
 fn tcp_take_error(port: u16) -> Option<KernelError> {
     STACK
         .lock()
@@ -590,7 +568,7 @@ fn udp_set_tos(port: u16, tos: u8) {
     }
 }
 
-/// Toma y limpia el error asíncrono del socket UDP (`SO_ERROR`/recv).
+/// Toma y limpia el error asíncrono del socket UDP (socket error/recv).
 fn udp_take_error(port: u16) -> Option<KernelError> {
     STACK
         .lock()
@@ -766,7 +744,7 @@ fn bind_device_allows(options: &SockOptions, dst: Ipv4Addr) -> bool {
     interface_name().as_deref() == Some(name) && !dst.is_loopback()
 }
 
-/// Convert a `SO_RCVTIMEO` millisecond value into an absolute deadline.
+/// Convert a the receive timeout millisecond value into an absolute deadline.
 fn recv_deadline(timeout_ms: u64) -> Option<u64> {
     if timeout_ms == 0 {
         return None;

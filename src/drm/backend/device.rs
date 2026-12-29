@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use kernel_gfx::drm::{DrmClipRect, DrmModeSetPlane};
+use kernel_gfx::drm::{BlobData, ClipRect, DirtyFlags, DisplayMode, ObjectType, PlaneRequest};
 
 use super::atomic::{AtomicProp, AtomicResult};
 use super::props::PlaneInfo;
@@ -19,7 +19,7 @@ impl DrmDevice for DrmBackend {
         DrmBackend::version(self)
     }
 
-    fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         DrmBackend::get_cap(self, capability)
     }
 
@@ -65,7 +65,7 @@ impl DrmDevice for DrmBackend {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         DrmBackend::get_connector(self, connector_id, encoders, modes)
     }
@@ -82,19 +82,19 @@ impl DrmDevice for DrmBackend {
         DrmBackend::destroy_dumb(self, handle)
     }
 
-    fn add_fb2(&mut self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+    fn add_fb2(&mut self, request: FramebufferDesc2) -> Result<u32, DrmError> {
         DrmBackend::add_fb2(self, request)
     }
 
-    fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         DrmBackend::get_fb2(self, fb_id)
     }
 
-    fn add_fb(&mut self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    fn add_fb(&mut self, request: FramebufferDesc) -> Result<u32, DrmError> {
         DrmBackend::add_fb(self, request)
     }
 
-    fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         DrmBackend::get_fb(self, fb_id)
     }
 
@@ -110,10 +110,7 @@ impl DrmDevice for DrmBackend {
         DrmBackend::page_flip(self, flip)
     }
 
-    fn wait_vblank(
-        &mut self,
-        request: DrmWaitVblankRequest,
-    ) -> Result<DrmWaitVblankReply, DrmError> {
+    fn wait_vblank(&mut self, request: VblankRequest) -> Result<VblankReply, DrmError> {
         DrmBackend::wait_vblank(self, request)
     }
 }
@@ -129,7 +126,7 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::version(self)
     }
 
-    fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         DrmBackend::get_cap(self, capability)
     }
 
@@ -153,7 +150,7 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::revoke_master(self);
     }
 
-    fn connector_dpms(&self) -> u32 {
+    fn connector_dpms(&self) -> Dpms {
         DrmBackend::connector_dpms(self)
     }
 
@@ -203,7 +200,7 @@ impl DrmBackendOps for DrmBackend {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         DrmBackend::get_connector(self, connector_id, encoders, modes)
     }
@@ -220,19 +217,19 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::destroy_dumb(self, handle)
     }
 
-    fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+    fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError> {
         DrmBackend::add_fb2(self, request)
     }
 
-    fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         DrmBackend::get_fb2(self, fb_id)
     }
 
-    fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError> {
         DrmBackend::add_fb(self, request)
     }
 
-    fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         DrmBackend::get_fb(self, fb_id)
     }
 
@@ -248,7 +245,7 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::page_flip(self, flip)
     }
 
-    fn wait_vblank(&self, request: DrmWaitVblankRequest) -> Result<DrmWaitVblankReply, DrmError> {
+    fn wait_vblank(&self, request: VblankRequest) -> Result<VblankReply, DrmError> {
         DrmBackend::wait_vblank(self, request)
     }
 
@@ -284,7 +281,11 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::gem_release(self, handle)
     }
 
-    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError> {
+    fn object_properties(
+        &self,
+        obj_id: u32,
+        obj_type: ObjectType,
+    ) -> Result<Vec<(u32, u64)>, DrmError> {
         DrmBackend::object_properties(self, obj_id, obj_type)
     }
 
@@ -296,29 +297,33 @@ impl DrmBackendOps for DrmBackend {
         DrmBackend::create_blob(self, data)
     }
 
+    fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError> {
+        DrmBackend::create_mode_blob(self, mode)
+    }
+
     fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
         DrmBackend::destroy_blob(self, blob_id)
     }
 
-    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+    fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError> {
         DrmBackend::get_blob(self, blob_id)
     }
 
     fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError> {
         DrmBackend::set_object_property(self, obj_id, obj_type, prop_id, value)
     }
 
-    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+    fn dirty_fb(&self, fb_id: u32, flags: DirtyFlags, clips: &[ClipRect]) -> Result<(), DrmError> {
         DrmBackend::dirty_fb(self, fb_id, flags, clips)
     }
 
-    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+    fn set_plane(&self, request: &PlaneRequest) -> Result<(), DrmError> {
         DrmBackend::set_plane(self, request)
     }
 

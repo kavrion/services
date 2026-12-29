@@ -189,7 +189,7 @@ struct GroupExit {
 /// the child event is queued. When the last thread of a group exits, the leader is
 /// marked zombie and its parent is notified, so `wait4` can reap the process.
 /// A group leader that exits while other threads are still alive stays as a
-/// zombie (the Linux slot-leader model) and finalisation happens when the last
+/// zombie (the slot-leader model) and finalisation happens when the last
 /// thread exits.
 ///
 /// The stored status is the neutral process exit status; the ABI layer

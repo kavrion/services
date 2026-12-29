@@ -15,8 +15,8 @@ use kernel_core::task::TaskState;
 use kernel_fs::vfs::S_IFREG;
 
 use crate::fd::{
-    INOTIFY_EVENT_HEADER, POLLIN, POLLOUT, fd_close, fd_close_all, fd_close_cloexec, fd_copy,
-    fd_dup, fd_dup2, fd_dup3, fd_get_cloexec, fd_init, fd_inotify_add_watch, fd_inotify_init,
+    INOTIFY_EVENT_HEADER, Readiness, fd_close, fd_close_all, fd_close_cloexec, fd_copy, fd_dup,
+    fd_dup2, fd_dup3, fd_get_cloexec, fd_init, fd_inotify_add_watch, fd_inotify_init,
     fd_inotify_object, fd_inotify_rm_watch, fd_lseek, fd_poll, fd_read, fd_stat, fd_status_flags,
     fd_write,
 };
@@ -138,7 +138,10 @@ fn init_flags_and_descriptor_behavior() {
         fd_write(SLOT, nonblock, b"x").unwrap_err(),
         KernelError::InvalidArgument
     );
-    assert_eq!(fd_poll(SLOT, nonblock, POLLIN | POLLOUT), 0);
+    assert_eq!(
+        fd_poll(SLOT, nonblock, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::NONE
+    );
 
     fd_close(SLOT, blocking).unwrap();
     fd_close(SLOT, nonblock).unwrap();
@@ -227,7 +230,10 @@ fn reads_serialize_padded_events_and_honor_nonblock() {
     )
     .unwrap();
     crate::vfs::close(file).unwrap();
-    assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), POLLIN);
+    assert_eq!(
+        fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::READABLE
+    );
 
     let mut buffer = [0xffu8; 32];
     let read = fd_read(SLOT, fd, &mut buffer).unwrap();
@@ -240,12 +246,12 @@ fn reads_serialize_padded_events_and_honor_nonblock() {
 
     // Closing the writable description queued a close-write event after the
     // create, so the queue still has one record.
-    assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
+    assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::READABLE);
     let closing = drain(fd);
     assert_eq!(closing.len(), 1);
     assert_eq!(closing[0].1, CLOSE_WRITE);
     assert_eq!(closing[0].3.as_deref(), Some("g"));
-    assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+    assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
 
     crate::vfs::mkdir("/ino-read/sub", Mode::new(0o755)).unwrap();
     let events = drain(fd);

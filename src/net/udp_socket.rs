@@ -4,9 +4,9 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use super::{
-    Ipv4Addr, SockOptValue, SockOptions, TimestampState, bind_device_allows, is_up, local_ip, poll,
-    recv_deadline, send_with_arp_retry, udp_alloc, udp_bind, udp_readable, udp_recv, udp_set_tos,
-    udp_take_error, udp_unbind,
+    Ipv4Addr, SockOptions, SocketOption, SocketOptionValue, TimestampState, bind_device_allows,
+    is_up, local_ip, poll, recv_deadline, send_with_arp_retry, udp_alloc, udp_bind, udp_readable,
+    udp_recv, udp_set_tos, udp_take_error, udp_unbind,
 };
 
 /// Estado mutable de un [`UdpSocket`].
@@ -84,12 +84,12 @@ impl UdpSocket {
         Ok(())
     }
 
-    /// Stored `O_NONBLOCK`/`SOCK_NONBLOCK` state shared by descriptor aliases.
+    /// Stored non-blocking flag/non-blocking state shared by descriptor aliases.
     pub fn nonblock(&self) -> bool {
         self.state.lock().nonblock
     }
 
-    /// Update the `O_NONBLOCK` status flag of this open socket description.
+    /// Update the non-blocking flag status flag of this open socket description.
     pub fn set_nonblock(&self, nonblock: bool) {
         self.state.lock().nonblock = nonblock;
     }
@@ -139,7 +139,7 @@ impl UdpSocket {
         self.recv_inner(buf, false)
     }
 
-    /// Receive honoring `MSG_DONTWAIT` (never waits for `SO_RCVTIMEO`).
+    /// Receive honoring non-blocking receive (never waits for the receive timeout).
     pub fn recv_nonblock(&self, buf: &mut [u8]) -> KernelResult<Option<(Ipv4Addr, u16, usize)>> {
         self.recv_inner(buf, true)
     }
@@ -201,7 +201,7 @@ impl UdpSocket {
         self.recv_from_inner(buf, false)
     }
 
-    /// Receive without peer filtering honoring `MSG_DONTWAIT`.
+    /// Receive without peer filtering honoring non-blocking receive.
     pub fn recv_from_nonblock(
         &self,
         buf: &mut [u8],
@@ -264,7 +264,7 @@ impl UdpSocket {
         self.state.lock().peer
     }
 
-    /// Readiness de lectura (`POLLIN`).
+    /// Readiness de lectura.
     ///
     /// Drena la pila antes de consultar la cola para que un `poll` del usuario
     /// vea los datagramas ya recibidos por el dispositivo. Durante el
@@ -283,7 +283,7 @@ impl UdpSocket {
         udp_readable(port)
     }
 
-    /// Readiness de escritura (`POLLOUT`).
+    /// Readiness de escritura.
     ///
     /// Un socket UDP siempre puede escribir mientras la pila exista; el
     /// enlace efímero se hace en el primer envío.
@@ -291,14 +291,13 @@ impl UdpSocket {
         is_up()
     }
 
-    /// Store one `setsockopt` value on this UDP socket.
+    /// Store one typed option on this UDP socket.
     ///
     /// The value is only recorded; queue sizes and timeouts are hints in this
-    /// phase. Unsupported level/option pairs keep the `ENOPROTOOPT` of
-    /// [`SockOptions::set`], and `TCP_NODELAY` is rejected because the socket
-    /// is not a stream.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> KernelResult<()> {
-        self.options.lock().set(level, optname, value, false)?;
+    /// phase. Unsupported options keep the `NoProtocolOption` of
+    /// [`SockOptions::set`], and stream-only TCP options are rejected.
+    pub fn set_option(&self, option: SocketOption, value: SocketOptionValue) -> KernelResult<()> {
+        self.options.lock().set(option, value, false)?;
         let port = self.state.lock().port;
         if let Some(port) = port {
             let tos = self.options.lock().tos();
@@ -307,9 +306,9 @@ impl UdpSocket {
         Ok(())
     }
 
-    /// Answer one stored `getsockopt` value on this UDP socket.
-    pub fn get_option(&self, level: u64, optname: u64) -> KernelResult<SockOptValue> {
-        self.options.lock().get(level, optname, false)
+    /// Answer one stored typed option on this UDP socket.
+    pub fn get_option(&self, option: SocketOption) -> KernelResult<SocketOptionValue> {
+        self.options.lock().get(option, false)
     }
 
     /// Receive timestamp configuration for `recvmsg(2)`.
@@ -317,7 +316,7 @@ impl UdpSocket {
         self.options.lock().timestamp_state()
     }
 
-    /// Take and clear the asynchronous socket error (`SO_ERROR`).
+    /// Take and clear the asynchronous socket error (socket error).
     pub fn take_error(&self) -> Option<KernelError> {
         let port = self.state.lock().port?;
         udp_take_error(port)

@@ -25,19 +25,26 @@ fn mount_rejects_unknown_filesystems_and_bad_targets() {
 }
 
 #[test]
-fn mount_tmpfs_and_map_ms_flags() {
-    let flags = mount_flags_from_ms(MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | 0x8000);
+fn mount_tmpfs_and_apply_neutral_flags() {
+    let flags = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
     assert!(flags.contains(MountFlags::RDONLY));
     assert!(flags.contains(MountFlags::NOSUID));
     assert!(flags.contains(MountFlags::NODEV));
     assert!(flags.contains(MountFlags::NOEXEC));
-    assert_eq!(flags.bits(), 1 | 2 | 4 | 8);
 
     let _guard = TEST_LOCK.lock();
     setup();
     let _ = umount("/tmp");
 
-    mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
+    mount_with_request(
+        "/tmp",
+        "tmpfs",
+        Some("tmpfs"),
+        MountRequest::Mount,
+        flags,
+        "",
+    )
+    .unwrap();
     assert_eq!(stat_path("/tmp").unwrap().mode, S_IFDIR | 0o1777);
     assert_eq!(
         VFS.lock()
@@ -45,9 +52,14 @@ fn mount_tmpfs_and_map_ms_flags() {
             .iter()
             .find(|point| point.target() == "/tmp")
             .map(|point| point.flags()),
-        Some(MountFlags::NOEXEC)
+        Some(flags)
     );
     umount("/tmp").unwrap();
+
+    // Neutral mount attributes map no-symlink-follow into the per-mount flag.
+    let attr = mount_flags_from_attr(kavrion_abi::mount::NOSYMFOLLOW).unwrap();
+    assert!(attr.contains(MountFlags::NOSYMFOLLOW));
+    assert!(attr.contains(MountFlags::RELATIME));
 }
 
 #[test]
@@ -74,10 +86,26 @@ fn mount_bind_directory_and_file_with_null_fstype() {
     .unwrap();
     close(fd).unwrap();
 
-    mount_with_data("/bind-dst", "/bind-src", None, MS_BIND | MS_REC, "").unwrap();
+    mount_with_request(
+        "/bind-dst",
+        "/bind-src",
+        None,
+        MountRequest::Bind { recursive: true },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
     assert_eq!(stat_path("/bind-dst/file").unwrap().mode, S_IFREG | 0o644);
 
-    mount_with_data("/bind-file", "/hello.txt", None, MS_BIND, "").unwrap();
+    mount_with_request(
+        "/bind-file",
+        "/hello.txt",
+        None,
+        MountRequest::Bind { recursive: false },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
     let fd = open("/bind-file", OpenFlags::RDONLY, Mode::new(0o644)).unwrap();
     let mut buffer = [0u8; 32];
     let read = read(fd, &mut buffer).unwrap();
@@ -130,7 +158,7 @@ fn mount_remount_changes_flags_only_for_the_request() {
     setup();
     let _ = umount("/tmp");
 
-    mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
+    mount("/tmp", "tmpfs", "tmpfs", MountFlags::NOEXEC.bits()).unwrap();
     let fd = open(
         "/tmp/data",
         OpenFlags::CREAT | OpenFlags::RDWR,
@@ -139,8 +167,16 @@ fn mount_remount_changes_flags_only_for_the_request() {
     .unwrap();
     close(fd).unwrap();
 
-    // A classic remount replaces the mutable flag set.
-    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_RDONLY, "").unwrap();
+    // A full remount replaces the mutable flag set.
+    mount_with_request(
+        "/tmp",
+        "",
+        None,
+        MountRequest::Remount { merge: false },
+        MountFlags::RDONLY,
+        "",
+    )
+    .unwrap();
     let flags = VFS
         .lock()
         .mounts()
@@ -156,14 +192,38 @@ fn mount_remount_changes_flags_only_for_the_request() {
     );
 
     // An empty remount clears the mutable set again.
-    mount_with_data("/tmp", "", None, MS_REMOUNT, "").unwrap();
+    mount_with_request(
+        "/tmp",
+        "",
+        None,
+        MountRequest::Remount { merge: false },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
     let fd = open("/tmp/data", OpenFlags::RDWR, Mode::new(0o644)).unwrap();
     close(fd).unwrap();
 
     // Bind-style remount merges only the requested flags.
-    mount("/tmp", "tmpfs", "tmpfs", MS_NOEXEC).unwrap();
-    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_BIND | MS_RDONLY, "").unwrap();
-    mount_with_data("/tmp", "", None, MS_REMOUNT | MS_BIND, "").unwrap();
+    mount("/tmp", "tmpfs", "tmpfs", MountFlags::NOEXEC.bits()).unwrap();
+    mount_with_request(
+        "/tmp",
+        "",
+        None,
+        MountRequest::Remount { merge: true },
+        MountFlags::RDONLY,
+        "",
+    )
+    .unwrap();
+    mount_with_request(
+        "/tmp",
+        "",
+        None,
+        MountRequest::Remount { merge: true },
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
     let flags = VFS
         .lock()
         .mounts()
@@ -200,7 +260,15 @@ fn mount_move_relocates_the_mount_and_keeps_its_id() {
         .map(|point| point.id())
         .unwrap();
 
-    mount_with_data("/mnt", "/tmp", None, MS_MOVE, "").unwrap();
+    mount_with_request(
+        "/mnt",
+        "/tmp",
+        None,
+        MountRequest::Move,
+        MountFlags::empty(),
+        "",
+    )
+    .unwrap();
 
     assert_eq!(stat_path("/mnt/file").unwrap().mode, S_IFREG | 0o644);
     assert_eq!(stat_path("/tmp/file").unwrap_err(), KernelError::NotFound);
@@ -227,7 +295,7 @@ fn umount_detach_removes_nested_mounts() {
     mount("/tmp/sub", "tmpfs", "tmpfs", 0).unwrap();
     assert_eq!(umount("/tmp").unwrap_err(), KernelError::Busy);
 
-    umount_with_flags("/tmp", MNT_DETACH).unwrap();
+    umount_with_request("/tmp", UmountRequest::Detach).unwrap();
     let mounts = VFS.lock().mounts().to_vec();
     assert!(
         !mounts
@@ -242,36 +310,58 @@ fn null_fstype_propagation_is_a_checked_noop() {
     let _guard = TEST_LOCK.lock();
     setup();
 
-    mount_with_data("/", "", None, MS_REC | MS_PRIVATE, "").unwrap();
-    mount_with_data("/", "", None, MS_SHARED, "").unwrap();
-    mount_with_data("/", "", None, MS_SLAVE, "").unwrap();
-    mount_with_data("/", "", None, MS_UNBINDABLE, "").unwrap();
+    use kernel_fs::mount::MountPropagation;
+    for propagation in [
+        MountPropagation::Private,
+        MountPropagation::Shared,
+        MountPropagation::Slave,
+        MountPropagation::Unbindable,
+    ] {
+        mount_with_request(
+            "/",
+            "",
+            None,
+            MountRequest::Propagation(propagation),
+            MountFlags::empty(),
+            "",
+        )
+        .unwrap();
+    }
 
     assert_eq!(
-        mount_with_data("/", "", None, 0, "").unwrap_err(),
+        mount_with_request("/", "", None, MountRequest::Mount, MountFlags::empty(), "")
+            .unwrap_err(),
         KernelError::InvalidArgument
     );
     assert_eq!(
-        mount_with_data("/", "", None, MS_REC, "").unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    assert_eq!(
-        mount_with_data("/", "", None, MS_SHARED | MS_PRIVATE, "").unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    assert_eq!(
-        mount_with_data("/missing-prop", "", None, MS_REC | MS_PRIVATE, "").unwrap_err(),
+        mount_with_request(
+            "/missing-prop",
+            "",
+            None,
+            MountRequest::Propagation(MountPropagation::Private),
+            MountFlags::empty(),
+            ""
+        )
+        .unwrap_err(),
         KernelError::NotFound
     );
 }
 
 #[test]
-fn mount_ignores_unknown_flag_bits_for_known_drivers() {
+fn mount_driver_selection_uses_neutral_flags_and_requests() {
     let _guard = TEST_LOCK.lock();
     setup();
     let _ = umount("/tmp");
 
-    mount_with_data("/tmp", "tmpfs", Some("tmpfs"), MS_RDONLY | 0x8000_0000, "").unwrap();
+    mount_with_request(
+        "/tmp",
+        "tmpfs",
+        Some("tmpfs"),
+        MountRequest::Mount,
+        MountFlags::RDONLY,
+        "",
+    )
+    .unwrap();
     let flags = VFS
         .lock()
         .mounts()
@@ -286,16 +376,8 @@ fn mount_ignores_unknown_flag_bits_for_known_drivers() {
         mount_with_data("/tmp", "", None, 0x8000_0000, "").unwrap_err(),
         KernelError::InvalidArgument
     );
-    assert_eq!(
-        umount_with_flags("/tmp", 4).unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    assert_eq!(
-        umount_with_flags("/tmp", 0x8000_0000).unwrap_err(),
-        KernelError::InvalidArgument
-    );
     mount("/tmp", "tmpfs", "tmpfs", 0).unwrap();
-    umount_with_flags("/tmp", MNT_FORCE).unwrap();
+    umount_with_request("/tmp", UmountRequest::Normal).unwrap();
 }
 
 #[test]
@@ -304,15 +386,39 @@ fn mount_bind_move_and_remount_reject_missing_targets() {
     setup();
 
     assert_eq!(
-        mount_with_data("/missing-bind", "/hello.txt", None, MS_BIND, "").unwrap_err(),
+        mount_with_request(
+            "/missing-bind",
+            "/hello.txt",
+            None,
+            MountRequest::Bind { recursive: false },
+            MountFlags::empty(),
+            ""
+        )
+        .unwrap_err(),
         KernelError::NotFound
     );
     assert_eq!(
-        mount_with_data("/missing-move", "/tmp", None, MS_MOVE, "").unwrap_err(),
+        mount_with_request(
+            "/missing-move",
+            "/tmp",
+            None,
+            MountRequest::Move,
+            MountFlags::empty(),
+            ""
+        )
+        .unwrap_err(),
         KernelError::NotFound
     );
     assert_eq!(
-        mount_with_data("/missing-remount", "", None, MS_REMOUNT, "").unwrap_err(),
+        mount_with_request(
+            "/missing-remount",
+            "",
+            None,
+            MountRequest::Remount { merge: false },
+            MountFlags::empty(),
+            ""
+        )
+        .unwrap_err(),
         KernelError::NotFound
     );
 }
@@ -559,7 +665,7 @@ fn borrowed_mount_queries_match_mount_changes() {
     let _ = umount("/tmp");
 
     assert!(!crate::vfs::has_nosymfollow_mount());
-    mount("/tmp", "tmpfs", "tmpfs", MS_NOSUID).unwrap();
+    mount("/tmp", "tmpfs", "tmpfs", MountFlags::NOSUID.bits()).unwrap();
     assert!(!crate::vfs::has_nosymfollow_mount());
     assert!(crate::vfs::mount_nosuid_for_path("/tmp/file"));
     assert!(crate::vfs::mount_flags_for_path("/tmp/file").contains(MountFlags::NOSUID));
@@ -573,17 +679,26 @@ fn borrowed_mount_queries_match_mount_changes() {
         .map(|point| point.id());
     assert_eq!(crate::vfs::covering_mount_id_current("/tmp/file"), tmp_id);
 
-    mount("/tmp", "tmpfs", "tmpfs", crate::vfs::mount::MS_NOSYMFOLLOW).unwrap();
+    mount_with_request(
+        "/tmp",
+        "tmpfs",
+        Some("tmpfs"),
+        MountRequest::Mount,
+        MountFlags::NOSYMFOLLOW,
+        "",
+    )
+    .unwrap();
     assert!(crate::vfs::has_nosymfollow_mount());
     assert!(crate::vfs::mount_nosymfollow_for_path("/tmp/file"));
     assert!(!crate::vfs::mount_nosymfollow_for_path("/hello.txt"));
     assert!(!crate::vfs::mount_flags_for_path("/tmp/file").contains(MountFlags::NOSUID));
 
-    mount_with_data(
+    mount_with_request(
         "/tmp",
         "",
         None,
-        MS_REMOUNT | crate::vfs::mount::MS_NOSYMFOLLOW | MS_NOEXEC,
+        MountRequest::Remount { merge: false },
+        MountFlags::NOSYMFOLLOW | MountFlags::NOEXEC,
         "",
     )
     .unwrap();

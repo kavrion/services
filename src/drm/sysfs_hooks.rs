@@ -12,10 +12,7 @@ use alloc::vec::Vec;
 
 use kernel_core::sync::SpinLock;
 use kernel_fs::sysfs::DrmConnectorInfo;
-use kernel_gfx::drm::{
-    DRM_MODE_DPMS_OFF, DRM_MODE_DPMS_ON, DRM_MODE_DPMS_STANDBY, DRM_MODE_DPMS_SUSPEND,
-    DrmModeModeInfo, MOCK_CRTC_ID,
-};
+use kernel_gfx::drm::{ConnectionState, ConnectorType, DisplayMode, Dpms, MOCK_CRTC_ID};
 
 use super::backend::DrmBackendOps;
 
@@ -40,23 +37,22 @@ fn vt_active_hook() -> String {
     format!("tty{}", crate::console::console_vt_active())
 }
 
-fn connector_type_name(kind: u32) -> &'static str {
+fn connector_type_name(kind: ConnectorType) -> &'static str {
     match kind {
-        kernel_gfx::drm::DRM_MODE_CONNECTOR_VIRTUAL => "Virtual",
-        kernel_gfx::drm::DRM_MODE_CONNECTOR_DISPLAYPORT => "DisplayPort",
-        kernel_gfx::drm::DRM_MODE_CONNECTOR_HDMIA => "HDMI-A",
-        kernel_gfx::drm::DRM_MODE_CONNECTOR_EDP => "eDP",
+        ConnectorType::Virtual => "Virtual",
+        ConnectorType::DisplayPort => "DisplayPort",
+        ConnectorType::HdmiA => "HDMI-A",
+        ConnectorType::Edp => "eDP",
         _ => "Unknown",
     }
 }
 
-fn dpms_name(value: u32) -> String {
+fn dpms_name(value: Dpms) -> String {
     String::from(match value {
-        DRM_MODE_DPMS_ON => "On",
-        DRM_MODE_DPMS_STANDBY => "Standby",
-        DRM_MODE_DPMS_SUSPEND => "Suspend",
-        DRM_MODE_DPMS_OFF => "Off",
-        _ => "On",
+        Dpms::On => "On",
+        Dpms::Standby => "Standby",
+        Dpms::Suspend => "Suspend",
+        Dpms::Off => "Off",
     })
 }
 
@@ -76,7 +72,7 @@ fn drm_connectors_hook() -> Vec<DrmConnectorInfo> {
         .min(connectors.len());
     for &connector_id in connectors.iter().take(connector_count) {
         let mut encoder_ids = [0u32; 8];
-        let mut modes = [DrmModeModeInfo::default(); 32];
+        let mut modes = [DisplayMode::default(); 32];
         let Ok(info) = backend.get_connector(connector_id, &mut encoder_ids, &mut modes) else {
             continue;
         };
@@ -96,9 +92,9 @@ fn drm_connectors_hook() -> Vec<DrmConnectorInfo> {
                 connector_type_name(info.connector_type),
                 info.connector_type_id
             ),
-            status: String::from(if info.connection == kernel_gfx::drm::DRM_MODE_CONNECTED {
+            status: String::from(if info.connection == ConnectionState::Connected {
                 "connected"
-            } else if info.connection == kernel_gfx::drm::DRM_MODE_DISCONNECTED {
+            } else if info.connection == ConnectionState::Disconnected {
                 "disconnected"
             } else {
                 "unknown"

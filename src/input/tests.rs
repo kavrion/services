@@ -1,4 +1,4 @@
-//! Host tests for evdev conversion, metadata, ioctl wrappers and routing.
+//! Host tests for neutral input device state, queues, routing and files.
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::Mode;
 use kernel_core::KernelError;
-use kernel_drivers::virtio_input;
 use kernel_drivers::virtio_input::VirtioInputDevIds;
-use kernel_gfx::input::{InputEvent, PushOutcome};
+use kernel_fs::char::Readiness;
+use kernel_gfx::input::{EventType, InputEvent, PushOutcome};
 
 use super::evdev::observe_event;
 use super::*;
@@ -18,10 +18,41 @@ use crate::fd::{
     fd_close, fd_close_all, fd_init, fd_open, fd_read, fd_set_status_flags, fd_status_flags,
 };
 
+const TEST_RECORD: usize = 8;
+
+fn test_encode(event: &InputEvent, _clock: TimestampClock, out: &mut [u8]) -> bool {
+    if out.len() < TEST_RECORD {
+        return false;
+    }
+    let kind = event.kind.as_u16();
+    out[0..2].copy_from_slice(&kind.to_le_bytes());
+    out[2..4].copy_from_slice(&event.code.to_le_bytes());
+    out[4..8].copy_from_slice(&event.value.to_le_bytes());
+    true
+}
+
+fn test_decode(data: &[u8]) -> Option<InputEvent> {
+    if data.len() < TEST_RECORD {
+        return None;
+    }
+    let type_ = u16::from_le_bytes([data[0], data[1]]);
+    let code = u16::from_le_bytes([data[2], data[3]]);
+    let value = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    Some(InputEvent::raw(type_, code, value))
+}
+
+fn install_codec() {
+    set_event_codec(InputEventCodec {
+        record_size: TEST_RECORD,
+        encode: test_encode,
+        decode: test_decode,
+    });
+}
+
 fn info() -> InputInfo {
     let mut info = InputInfo::new();
     info.set_name(b"Kbd");
-    info.key_bits[3] = 0x40; // bit 30 (KEY_A)
+    info.key_bits[3] = 0x40; // bit 30 (KEY_A in the internal code space)
     info.key_bits_len = KEY_BITS_BYTES;
     info.abs_bits[0] = 0x03;
     info.abs_bits_len = 8;
@@ -77,80 +108,93 @@ fn broadcast_to_clients(input: &mut Input, event: InputEvent, sec: i64, usec: i6
 }
 
 #[test]
-fn input_event_conversion_fills_timestamp_type_code_value() {
+fn neutral_events_keep_timestamps_and_fields() {
     let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    install_codec();
     install();
     push(InputEvent::raw(1, 30, 1), 7, 123);
     push(InputEvent::raw(1, 30, 0), 7, 124);
 
-    let mut buffer = [0u8; 2 * INPUT_EVENT_BYTES];
-    assert_eq!(read_events(&mut buffer).unwrap(), buffer.len());
-
-    assert_eq!(i64::from_le_bytes(buffer[0..8].try_into().unwrap()), 7);
-    assert_eq!(i64::from_le_bytes(buffer[8..16].try_into().unwrap()), 123);
-    assert_eq!(u16::from_le_bytes([buffer[16], buffer[17]]), 1);
-    assert_eq!(u16::from_le_bytes([buffer[18], buffer[19]]), 30);
-    assert_eq!(i32::from_le_bytes(buffer[20..24].try_into().unwrap()), 1);
-
-    let second = INPUT_EVENT_BYTES;
-    assert_eq!(
-        i64::from_le_bytes(buffer[second + 8..second + 16].try_into().unwrap()),
-        124
-    );
-    assert_eq!(
-        i32::from_le_bytes(buffer[second + 20..second + 24].try_into().unwrap()),
-        0
-    );
+    let mut guard = INPUTS.lock();
+    let input = guard.first_mut().unwrap();
+    assert_eq!(input.queue.len(), 2);
+    let first = input.queue.pop().unwrap();
+    assert_eq!(first.event.kind, EventType::Key);
+    assert_eq!(first.event.code, 30);
+    assert_eq!(first.event.value, 1);
+    assert_eq!((first.event.sec, first.event.usec), (7, 123));
+    let second = input.queue.pop().unwrap();
+    assert_eq!(second.event.kind, EventType::Key);
+    assert_eq!(second.event.value, 0);
+    assert_eq!((second.event.sec, second.event.usec), (7, 124));
+    drop(guard);
     clear();
+    clear_event_codec();
 }
 
 #[test]
 fn empty_queue_is_would_block_and_short_buffers_are_einval() {
     let _guard = crate::vfs::TEST_LOCK.lock();
+    install_codec();
     install();
-    let mut buffer = [0u8; INPUT_EVENT_BYTES];
-    assert_eq!(read_events(&mut buffer), Err(KernelError::WouldBlock));
+    let mut buffer = [0u8; TEST_RECORD];
     assert_eq!(
-        read_events(&mut [0u8; INPUT_EVENT_BYTES - 1]),
+        read_events_for(0, None, TimestampClock::Monotonic, &mut buffer),
+        Err(KernelError::WouldBlock)
+    );
+    assert_eq!(
+        read_events_for(
+            0,
+            None,
+            TimestampClock::Monotonic,
+            &mut [0u8; TEST_RECORD - 1]
+        ),
         Err(KernelError::InvalidArgument)
     );
-    assert_eq!(poll_ready(POLLIN), 0);
+    assert_eq!(
+        poll_ready_for(0, None, Readiness::READABLE),
+        Readiness::NONE
+    );
+    clear();
+    clear_event_codec();
+}
+
+#[test]
+fn read_requires_an_installed_codec() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install();
+    push(InputEvent::raw(1, 30, 1), 0, 0);
+    clear_event_codec();
+    assert_eq!(
+        read_events_for(0, None, TimestampClock::Monotonic, &mut [0u8; TEST_RECORD]),
+        Err(KernelError::NotSupported)
+    );
     clear();
 }
 
 #[test]
 fn poll_ready_reports_queued_events_and_respects_the_mask() {
     let _guard = crate::vfs::TEST_LOCK.lock();
+    install_codec();
     install();
     push(InputEvent::raw(0, 0, 0), 0, 0);
-    assert_eq!(poll_ready(POLLIN), POLLIN);
-    assert_eq!(poll_ready(0), 0);
-    let mut buffer = [0u8; INPUT_EVENT_BYTES];
-    assert_eq!(read_events(&mut buffer).unwrap(), INPUT_EVENT_BYTES);
-    assert_eq!(poll_ready(POLLIN), 0);
-    clear();
-}
-
-#[test]
-fn encode_event_matches_the_linux_layout_and_realtime_clock() {
-    let event = InputEvent::raw(1, 30, -2).stamped(9, 500);
-    let mut bytes = [0u8; INPUT_EVENT_BYTES];
-    encode_event(&event, &mut bytes);
-    assert_eq!(core::mem::size_of::<InputEvent>(), INPUT_EVENT_BYTES);
-    assert_eq!(i64::from_le_bytes(bytes[0..8].try_into().unwrap()), 9);
-    assert_eq!(i64::from_le_bytes(bytes[8..16].try_into().unwrap()), 500);
-    assert_eq!(bytes[16..18], 1i16.to_le_bytes());
-    assert_eq!(bytes[18..20], 30i16.to_le_bytes());
-    assert_eq!(bytes[20..24], (-2i32).to_le_bytes());
-
-    let mut realtime = [0u8; INPUT_EVENT_BYTES];
-    encode_event_clock(&event, ioctl::CLOCK_REALTIME, &mut realtime);
-    let expected = 9i64.saturating_add(kernel_core::time::realtime_epoch());
     assert_eq!(
-        i64::from_le_bytes(realtime[0..8].try_into().unwrap()),
-        expected
+        poll_ready_for(0, None, Readiness::READABLE),
+        Readiness::READABLE
     );
-    assert_eq!(i64::from_le_bytes(realtime[8..16].try_into().unwrap()), 500);
+    assert_eq!(poll_ready_for(0, None, Readiness::NONE), Readiness::NONE);
+    let mut buffer = [0u8; TEST_RECORD];
+    assert_eq!(
+        read_events_for(0, None, TimestampClock::Monotonic, &mut buffer).unwrap(),
+        TEST_RECORD
+    );
+    assert_eq!(
+        poll_ready_for(0, None, Readiness::READABLE),
+        Readiness::NONE
+    );
+    clear();
+    clear_event_codec();
 }
 
 #[test]
@@ -173,11 +217,13 @@ fn metadata_rebuilds_type_bitmap_and_abs_capabilities() {
     info.led_bits[0] = 0x01;
     info.rebuild_ev_bits();
     assert_eq!(info.ev_bits[0] & 0x0f, 0x0f); // SYN|KEY|REL|ABS
-    assert_ne!(info.ev_bits[2] & 0x02, 0); // EV_LED bit 17
+    assert_ne!(info.ev_bits[2] & 0x02, 0); // LED type bit
     assert!(info.supports_abs(0));
     assert!(info.supports_abs(1));
     assert!(!info.supports_abs(2));
     assert!(!info.supports_abs(64));
+    assert!(info.supports_kind(EventType::Key));
+    assert!(info.supports_kind(EventType::Rel));
     let state = EvdevState::new();
     assert_eq!(state.key[0], 0);
 }
@@ -185,68 +231,31 @@ fn metadata_rebuilds_type_bitmap_and_abs_capabilities() {
 #[test]
 fn observe_event_updates_key_led_switch_and_abs_state() {
     let mut state = EvdevState::new();
-    let mut abs = [evdev::InputAbsInfo::ZERO; evdev::ABS_CNT];
-    let press = virtio_input::VirtioInputEvent {
-        type_: evdev::EV_KEY,
-        code: 30,
-        value: 1,
-    };
+    let mut abs = [AbsInfo::ZERO; ABS_CNT];
+    let press = InputEvent::new(EventType::Key, 30, 1);
     observe_event(&press, &mut state, &mut abs);
     assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 1 << (30 % 8));
-    let release = virtio_input::VirtioInputEvent {
-        type_: evdev::EV_KEY,
-        code: 30,
-        value: 0,
-    };
+    let release = InputEvent::new(EventType::Key, 30, 0);
     observe_event(&release, &mut state, &mut abs);
     assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 0);
     observe_event(
-        &virtio_input::VirtioInputEvent {
-            type_: evdev::EV_ABS,
-            code: 0,
-            value: 1234,
-        },
+        &InputEvent::new(EventType::Abs, 0, 1234),
         &mut state,
         &mut abs,
     );
     assert_eq!(abs[0].value, 1234);
-    observe_event(
-        &virtio_input::VirtioInputEvent {
-            type_: evdev::EV_SW,
-            code: 0,
-            value: 1,
-        },
-        &mut state,
-        &mut abs,
-    );
+    observe_event(&InputEvent::new(EventType::Sw, 0, 1), &mut state, &mut abs);
     assert_eq!(state.sw[0] & 1, 1);
-    let event = InputEvent::raw(evdev::EV_LED, 0, 1);
+    let event = InputEvent::new(EventType::Led, 0, 1);
     evdev::observe_input_event(&event, &mut state, &mut abs);
     assert_eq!(state.led[0] & 1, 1);
-}
-
-#[test]
-fn evdev_ioctls_report_version_id_and_reject_bad_pointers() {
-    let _guard = crate::vfs::TEST_LOCK.lock();
-    install();
-
-    assert_eq!(ioctl(ioctl::EVIOCGVERSION, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGID, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGNAME_256, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGPHYS_256, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGUNIQ_256, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGBIT_EV, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGBIT_KEY, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGKEY_96, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCGABS_X, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCSABS_X, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(ioctl::EVIOCSCLOCKID, 0), Err(KernelError::Fault));
-    assert_eq!(ioctl(0xdead_beef, 0), Err(KernelError::NotATerminal));
-
-    clear();
+    // A button event maps to the Button kind but updates the shared key bitmap.
+    let button = InputEvent::new(EventType::Button, kernel_gfx::input::button::LEFT, 1);
+    observe_event(&button, &mut state, &mut abs);
+    let bit = kernel_gfx::input::button::LEFT;
     assert_eq!(
-        ioctl(ioctl::EVIOCGNAME_256, 0),
-        Err(KernelError::DeviceNotFound)
+        state.key[bit as usize / 8] & (1 << (bit % 8)),
+        1 << (bit % 8)
     );
 }
 
@@ -254,11 +263,16 @@ fn evdev_ioctls_report_version_id_and_reject_bad_pointers() {
 fn read_without_a_device_is_enodev() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     clear();
+    install_codec();
     assert_eq!(
-        read_events(&mut [0u8; INPUT_EVENT_BYTES]),
+        read_events_for(0, None, TimestampClock::Monotonic, &mut [0u8; TEST_RECORD]),
         Err(KernelError::DeviceNotFound)
     );
-    assert_eq!(poll_ready(POLLIN), 0);
+    assert_eq!(
+        poll_ready_for(0, None, Readiness::READABLE),
+        Readiness::NONE
+    );
+    clear_event_codec();
 }
 
 #[test]
@@ -311,15 +325,15 @@ impl kernel_fs::char::CharDevice for WouldBlockChar {
         Err(KernelError::WouldBlock)
     }
 
-    fn poll(&self, _events: i16) -> i16 {
-        0
+    fn poll(&self, _request: Readiness) -> Readiness {
+        Readiness::NONE
     }
 }
 
 fn keyboard_info() -> InputInfo {
     let mut info = InputInfo::new();
     info.set_name(b"Keyboard");
-    info.key_bits[3] = 0x40; // KEY_A (30)
+    info.key_bits[3] = 0x40;
     info.rebuild_ev_bits();
     info
 }
@@ -327,9 +341,8 @@ fn keyboard_info() -> InputInfo {
 fn pointer_info() -> InputInfo {
     let mut info = InputInfo::new();
     info.set_name(b"Pointer");
-    // BTN_LEFT (0x110) lives in key word 4, bit 16.
     info.key_bits[0x110 / 8] = 1 << (0x110 % 8);
-    info.rel_bits[0] = 0x03; // REL_X | REL_Y
+    info.rel_bits[0] = 0x03;
     info.rebuild_ev_bits();
     info
 }
@@ -341,8 +354,6 @@ fn capabilities_classify_keyboard_pointer_and_other() {
     let mut plain = InputInfo::new();
     plain.rebuild_ev_bits();
     assert_eq!(plain.classify(), InputClass::Other);
-    // A combined keyboard with pointer axes still counts as a keyboard so the
-    // pointer slot is reserved for a dedicated pointer.
     let mut combined = keyboard_info();
     combined.rel_bits[0] = 0x01;
     combined.rebuild_ev_bits();
@@ -393,58 +404,101 @@ fn independent_devices_keep_separate_queues_and_grabs() {
             state: EvdevState::new(),
             grab: None,
         });
-        assert_eq!(
-            guard[0].queue.push_at(1, 1, InputEvent::raw(1, 30, 1)),
-            PushOutcome::Queued
-        );
-        assert_eq!(
-            guard[1].queue.push_at(1, 2, InputEvent::raw(2, 0, 5)),
-            PushOutcome::Queued
-        );
     }
-    let mut clock = DEFAULT_CLOCK;
+    let keyboard_file = test_support::open_file(0).unwrap();
+    let pointer_file = test_support::open_file(1).unwrap();
+    assert_eq!(keyboard_file.grab(), Ok(()));
+    assert_eq!(pointer_file.grab(), Ok(()));
     assert_eq!(
-        ioctl::dispatch(0, 1, &mut clock, ioctl::EVIOCGRAB, 1),
-        Ok(0)
+        test_support::push_to_file(0, keyboard_file.id(), InputEvent::raw(1, 30, 1), 1, 1),
+        Ok(PushOutcome::Queued)
     );
     assert_eq!(
-        ioctl::dispatch(1, 2, &mut clock, ioctl::EVIOCGRAB, 1),
-        Ok(0)
+        test_support::push_to_file(1, pointer_file.id(), InputEvent::raw(2, 0, 5), 1, 2),
+        Ok(PushOutcome::Queued)
     );
-    let mut keyboard = [0u8; INPUT_EVENT_BYTES];
-    let mut pointer = [0u8; INPUT_EVENT_BYTES];
+    let blocking = test_support::open_file(0).unwrap();
+    let mut neutral = [InputEvent::EMPTY; 4];
     assert_eq!(
-        read_events_for(0, Some(1), DEFAULT_CLOCK, &mut keyboard).unwrap(),
-        INPUT_EVENT_BYTES
-    );
-    assert_eq!(
-        read_events_for(1, Some(2), DEFAULT_CLOCK, &mut pointer).unwrap(),
-        INPUT_EVENT_BYTES
-    );
-    assert_eq!(u16::from_le_bytes([keyboard[16], keyboard[17]]), 1);
-    assert_eq!(u16::from_le_bytes([keyboard[18], keyboard[19]]), 30);
-    assert_eq!(u16::from_le_bytes([pointer[16], pointer[17]]), 2);
-    assert_eq!(i32::from_le_bytes(pointer[20..24].try_into().unwrap()), 5);
-    // Grabs are per device: file 2 is blocked on device 0 but owns device 1.
-    assert_eq!(
-        read_events_for(0, Some(2), DEFAULT_CLOCK, &mut keyboard),
+        test_support::read_neutral(0, Some(blocking.id()), &mut neutral),
         Err(KernelError::WouldBlock)
     );
-    assert_eq!(poll_ready_for(1, Some(2), POLLIN), 0);
     assert_eq!(
-        ioctl::dispatch(0, 1, &mut clock, ioctl::EVIOCGRAB, 0),
-        Ok(0)
+        test_support::poll_ready(0, Some(blocking.id()), Readiness::READABLE),
+        Readiness::NONE
+    );
+    let mut keyboard = [InputEvent::EMPTY; 1];
+    let mut pointer = [InputEvent::EMPTY; 1];
+    assert_eq!(
+        test_support::read_neutral(0, Some(keyboard_file.id()), &mut keyboard),
+        Ok(1)
     );
     assert_eq!(
-        ioctl::dispatch(1, 2, &mut clock, ioctl::EVIOCGRAB, 0),
-        Ok(0)
+        test_support::read_neutral(1, Some(pointer_file.id()), &mut pointer),
+        Ok(1)
     );
+    assert_eq!(keyboard[0].kind, EventType::Key);
+    assert_eq!(keyboard[0].code, 30);
+    assert_eq!(pointer[0].kind, EventType::Rel);
+    assert_eq!(pointer[0].value, 5);
+    assert_eq!(keyboard_file.ungrab(), Ok(()));
+    assert_eq!(pointer_file.ungrab(), Ok(()));
+    drop(blocking);
+    drop(keyboard_file);
+    drop(pointer_file);
     clear();
 }
+
+#[test]
+fn repeat_settings_and_multitouch_state_are_exposed_by_ops() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install_codec();
+    let info = info();
+    {
+        let mut guard = INPUTS.lock();
+        guard.clear();
+        let mut state = EvdevState::new();
+        // Populate two multitouch slots through the event path.
+        let mut abs = [AbsInfo::ZERO; ABS_CNT];
+        let events = [
+            (EventType::Abs, 0x2f, 0),
+            (EventType::Abs, 0x35, 120),
+            (EventType::Abs, 0x36, 340),
+            (EventType::Abs, 0x2f, 1),
+            (EventType::Abs, 0x35, 500),
+        ];
+        for (kind, code, value) in events {
+            observe_event(&InputEvent::new(kind, code, value), &mut state, &mut abs);
+        }
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info,
+            state,
+            grab: None,
+        });
+    }
+    let file = test_support::open_file(0).unwrap();
+    assert_eq!(file.repeat(), Ok((250, 33)));
+    assert_eq!(file.set_repeat(400, 50), Ok(()));
+    assert_eq!(file.repeat(), Ok((400, 50)));
+    assert_eq!(file.set_repeat(400, 0), Err(KernelError::InvalidArgument));
+    assert_eq!(file.multitouch_value(0x35, 0), Ok(120));
+    assert_eq!(file.multitouch_value(0x35, 1), Ok(500));
+    assert_eq!(
+        file.multitouch_value(0x00, 0),
+        Err(KernelError::InvalidArgument)
+    );
+    clear();
+    clear_event_codec();
+}
+
 #[test]
 fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     clear();
+    install_codec();
     {
         let mut guard = INPUTS.lock();
         for info in [keyboard_info(), pointer_info()] {
@@ -475,23 +529,21 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
     .unwrap();
     let node0 = kernel_fs::devfs::char_device("input/event0").unwrap();
     let node1 = kernel_fs::devfs::char_device("input/event1").unwrap();
-    let file0 = node0.open().unwrap().unwrap();
-    let file1 = node1.open().unwrap().unwrap();
+    assert!(node0.open().unwrap().is_some());
+    assert!(node1.open().unwrap().is_some());
     {
         let mut guard = INPUTS.lock();
         broadcast_to_clients(&mut guard[0], InputEvent::raw(1, 30, 1), 1, 1);
         broadcast_to_clients(&mut guard[1], InputEvent::raw(2, 0, 7), 1, 2);
     }
-    let mut keyboard = [0u8; INPUT_EVENT_BYTES];
-    let mut pointer = [0u8; INPUT_EVENT_BYTES];
-    assert_eq!(file0.read(0, &mut keyboard).unwrap(), INPUT_EVENT_BYTES);
-    assert_eq!(file1.read(0, &mut pointer).unwrap(), INPUT_EVENT_BYTES);
-    assert_eq!(u16::from_le_bytes([keyboard[16], keyboard[17]]), 1);
-    assert_eq!(u16::from_le_bytes([pointer[16], pointer[17]]), 2);
-    assert_eq!(file0.poll(POLLIN), 0);
-    assert_eq!(file1.poll(POLLIN), 0);
-    drop(file0);
-    drop(file1);
+    let mut neutral = [InputEvent::EMPTY; 2];
+    assert_eq!(test_support::read_neutral(0, None, &mut neutral), Ok(1));
+    assert_eq!(neutral[0].kind, EventType::Key);
+    assert_eq!(neutral[0].code, 30);
+    let mut neutral = [InputEvent::EMPTY; 2];
+    assert_eq!(test_support::read_neutral(1, None, &mut neutral), Ok(1));
+    assert_eq!(neutral[0].kind, EventType::Rel);
+    assert_eq!(neutral[0].value, 7);
     kernel_fs::devfs::unregister_char_device("input/event0").unwrap();
     kernel_fs::devfs::unregister_char_device("input/event1").unwrap();
     assert_eq!(
@@ -500,12 +552,14 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
     );
     kernel_fs::devfs::reset_char_devices();
     clear();
+    clear_event_codec();
 }
 
 #[test]
 fn multiple_open_files_receive_independent_event_copies() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     clear();
+    install_codec();
     {
         let mut guard = INPUTS.lock();
         guard.push(Input {
@@ -526,30 +580,56 @@ fn multiple_open_files_receive_independent_event_copies() {
     )
     .unwrap();
     let node = kernel_fs::devfs::char_device("input/event0").unwrap();
-    let first = node.open().unwrap().unwrap();
-    let second = node.open().unwrap().unwrap();
-
+    let _ = node.open().unwrap().unwrap();
+    // Register two clients explicitly through the public file path.
+    let a = test_support::open_file(0).unwrap();
+    let b = test_support::open_file(0).unwrap();
     broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 30, 1), 4, 5);
 
-    let mut one = [0u8; INPUT_EVENT_BYTES];
-    let mut two = [0u8; INPUT_EVENT_BYTES];
-    assert_eq!(first.read(0, &mut one).unwrap(), INPUT_EVENT_BYTES);
-    // Reading one open file must not remove the event from another client.
-    assert_eq!(second.poll(POLLIN), POLLIN);
-    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
-    assert_eq!(one, two);
-    assert_eq!(u16::from_le_bytes([one[16], one[17]]), 1);
-    assert_eq!(u16::from_le_bytes([one[18], one[19]]), 30);
-    assert_eq!(i32::from_le_bytes(one[20..24].try_into().unwrap()), 1);
+    let mut one = [InputEvent::EMPTY; 1];
+    let mut two = [InputEvent::EMPTY; 1];
+    assert_eq!(test_support::read_neutral(0, Some(a.id()), &mut one), Ok(1));
+    assert_eq!(a.id(), a.id());
+    assert_eq!(
+        test_support::poll_ready(0, Some(b.id()), Readiness::READABLE),
+        Readiness::READABLE
+    );
+    assert_eq!(test_support::read_neutral(0, Some(b.id()), &mut two), Ok(1));
+    assert_eq!(one[0], two[0]);
+    assert_eq!(one[0].kind, EventType::Key);
+    assert_eq!(one[0].code, 30);
+    assert_eq!(one[0].value, 1);
 
     // Closing one client keeps the other registered and receiving events.
-    drop(first);
+    drop(a);
     broadcast_to_clients(&mut INPUTS.lock()[0], InputEvent::raw(1, 31, 0), 4, 6);
-    assert_eq!(second.read(0, &mut two).unwrap(), INPUT_EVENT_BYTES);
-    assert_eq!(u16::from_le_bytes([two[18], two[19]]), 31);
+    assert_eq!(test_support::read_neutral(0, Some(b.id()), &mut two), Ok(1));
+    assert_eq!(two[0].code, 31);
 
-    drop(second);
+    drop(b);
     kernel_fs::devfs::unregister_char_device("input/event0").unwrap();
     kernel_fs::devfs::reset_char_devices();
     clear();
+    clear_event_codec();
+}
+
+#[test]
+fn grab_releases_on_file_drop_and_rejects_second_owner() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    install_codec();
+    install();
+    let owner = test_support::open_file(0).unwrap();
+    let other = test_support::open_file(0).unwrap();
+    assert_eq!(owner.grab(), Ok(()));
+    assert_eq!(other.grab(), Err(KernelError::Busy));
+    assert_eq!(test_support::grab_owner(0), Some(owner.id()));
+    assert_eq!(other.ungrab(), Err(KernelError::InvalidArgument));
+    let owner_id = owner.id();
+    drop(owner);
+    assert_eq!(test_support::grab_owner(0), None);
+    let _ = owner_id;
+    assert_eq!(other.grab(), Ok(()));
+    drop(other);
+    clear();
+    clear_event_codec();
 }

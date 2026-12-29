@@ -56,22 +56,26 @@ mod waitid;
 
 pub use crate::signals::MaskOperation;
 pub use cred::{
-    CapabilitySets, Credentials, MAX_GROUPS, SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED,
-    SECBIT_NO_CAP_AMBIENT_RAISE, SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED, SECBIT_NO_SETUID_FIXUP,
-    SECBIT_NO_SETUID_FIXUP_LOCKED, SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, credentials_of,
-    current_credentials, current_credentials_or_root, current_egid, current_euid, current_fsgid,
-    current_fsuid, current_gid, current_uid, set_credentials_of, set_current_credentials,
+    CapabilitySets, Credentials, MAX_GROUPS, PrivilegePolicy, credentials_of, current_credentials,
+    current_credentials_or_root, current_egid, current_euid, current_fsgid, current_fsuid,
+    current_gid, current_uid, set_credentials_of, set_current_credentials,
 };
 pub use exec_prep::prepare_exec_threads;
 pub use exit::{exit, exit_group};
 pub use file_caps::{
-    ExecImage, FileCapability, apply_exec_credentials, apply_exec_credentials_current,
+    ExecImage, ExecPolicy, ExecPolicyHook, FilePrivilege, FilePrivilegeReader,
+    apply_exec_credentials, apply_exec_credentials_current, apply_exec_policy,
+    exec_policy_hook_registered, file_privilege_reader_registered, read_file_privilege,
+    set_exec_policy_hook, set_file_privilege_reader,
 };
 pub use fork::{clone_thread, fork, fork_with_stack, fork_with_stack_namespace};
 pub use fpu::reset_fpu_for_exec;
 pub use futex::FutexKey;
 pub use futex::{block_on_futex, wake_futex};
-pub use limits::{limit_of_pid, store_limit_of_pid};
+pub use limits::{
+    DEFAULT_LIMITS, Resource, ResourceLimit, UNLIMITED, default_limit, limit_of_pid,
+    store_limit_of_pid,
+};
 pub use mm::MEM_LOCK;
 #[cfg(not(any(test, feature = "test-support")))]
 pub use mm::fault_in_user_range;
@@ -116,19 +120,15 @@ pub use signal::{
     signal_status_for_pid, take_pending_signal_for_slot, tgkill, try_pending_signal_for_slot,
 };
 pub use signal::{current_altstack, set_current_altstack};
-pub use table::rlimit_cur_for_slot;
 pub use table::{
-    ALTSTACK_SS_DISABLE, AltStack, Cwd, DEFAULT_RLIMITS, ProcessExitStatus, ProcessInfo,
-    RLIM_INFINITY, RLIMIT_AS, RLIMIT_CORE, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE,
-    RLIMIT_LOCKS, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC,
-    RLIMIT_RSS, RLIMIT_RTPRIO, RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_STACK,
-    account_system_nanos, cpu_time_ns, current_abi_id, current_brk, current_cwd, current_fs_base,
-    current_fs_root, current_index, current_mmap_base, current_pid, current_ppid,
-    current_resource_slot, current_rlimit, current_root, current_tgid, current_umask, cwd_of,
-    fs_root_of, init, process_info, process_snapshot, process_table_ready, set_current_abi_id,
-    set_current_brk, set_current_clear_child_tid, set_current_cwd, set_current_fs_base,
-    set_current_fs_root, set_current_mmap_base, set_current_rlimit, set_current_root,
-    set_current_umask,
+    AltStack, Cwd, ProcessExitStatus, ProcessInfo, account_system_nanos, cpu_time_ns,
+    current_abi_id, current_brk, current_cwd, current_fs_base, current_fs_root, current_index,
+    current_mmap_base, current_pid, current_ppid, current_resource_limit, current_resource_slot,
+    current_root, current_tgid, current_umask, cwd_of, external_limits_for_pid, fs_root_of, init,
+    merge_limits, process_info, process_snapshot, process_table_ready, resource_limit_for_slot,
+    resource_limit_for_table, set_current_abi_id, set_current_brk, set_current_clear_child_tid,
+    set_current_cwd, set_current_fs_base, set_current_fs_root, set_current_mmap_base,
+    set_current_resource_limit, set_current_root, set_current_umask,
 };
 pub use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
@@ -227,7 +227,7 @@ const _: () = assert!(KERNEL_STACK_SIZE >= 128 * 1024);
 const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
 
 /// Maximum length of a per-process working directory or logical root
-/// (`PATH_MAX` on Linux x86_64).
+/// in bytes.
 pub const CWD_MAX: usize = 4096;
 /// Default file-creation mask, matching a conventional root umask.
 pub const DEFAULT_UMASK: u32 = 0o022;
@@ -251,14 +251,13 @@ pub mod test_support {
     use super::DEFAULT_UMASK;
     use super::MAX_PROCESSES;
     use super::cred::Credentials;
+    use super::limits::Resource;
     use super::pending::{PendingOutcome, complete_pending};
     use super::robust::RobustList;
     use super::signal::{
         DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
     };
-    use super::table::{
-        AltStack, Cwd, DEFAULT_RLIMITS, PROCESSES, Process, ProcessExitStatus, ProcessTable,
-    };
+    use super::table::{AltStack, Cwd, PROCESSES, Process, ProcessExitStatus, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
     pub static TABLE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
@@ -299,7 +298,7 @@ pub mod test_support {
             altstack: AltStack::disabled(),
             umask: DEFAULT_UMASK,
             cred: Credentials::root(),
-            limits: DEFAULT_RLIMITS,
+            limits: super::DEFAULT_LIMITS,
             robust_list: RobustList::EMPTY,
             exit_status: ProcessExitStatus::default(),
         }
@@ -410,10 +409,10 @@ pub mod test_support {
         }
     }
 
-    /// Lower the soft `RLIMIT_NOFILE` of a fake process slot.
+    /// Lower the soft file-descriptor limit of a fake process slot.
     pub fn set_nofile_soft_limit(slot: usize, limit: u64) {
         if let Some(process) = PROCESSES.lock().slots[slot].as_mut() {
-            process.limits[super::table::RLIMIT_NOFILE as usize].rlim_cur = limit;
+            process.limits[Resource::NoFile.index()].current = limit;
         }
     }
 

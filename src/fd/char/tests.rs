@@ -8,8 +8,8 @@ use kernel_core::KernelError;
 use kernel_fs::vfs::S_IFCHR;
 
 use crate::fd::{
-    POLLIN, fd_access, fd_close, fd_close_all, fd_getdents, fd_init, fd_is_tty, fd_lseek, fd_open,
-    fd_poll, fd_read, fd_stat, fd_write,
+    Readiness, fd_access, fd_close, fd_close_all, fd_getdents, fd_init, fd_is_tty, fd_lseek,
+    fd_open, fd_poll, fd_read, fd_stat, fd_write,
 };
 
 use super::{fd_char_ioctl, fd_char_mmap};
@@ -39,8 +39,8 @@ impl kernel_fs::char::CharDevice for MockCharDevice {
         Ok(i64::from(request) + 1)
     }
 
-    fn poll(&self, events: i16) -> i16 {
-        events & POLLIN
+    fn poll(&self, request: Readiness) -> Readiness {
+        request.intersect(Readiness::READABLE)
     }
 }
 
@@ -55,7 +55,10 @@ fn dynamic_character_descriptors_route_read_write_ioctl_and_poll() {
     assert_eq!(metadata.mode, S_IFCHR | 0o600);
     assert_eq!(fd_is_tty(SLOT, fd), Some(false));
     assert_eq!(fd_access(SLOT, fd), Some((true, true)));
-    assert_eq!(fd_poll(SLOT, fd, POLLIN | crate::fd::POLLOUT), POLLIN);
+    assert_eq!(
+        fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::READABLE
+    );
 
     let mut buffer = [0u8; 4];
     assert_eq!(fd_read(SLOT, fd, &mut buffer).unwrap(), 4);

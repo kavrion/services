@@ -1,8 +1,8 @@
-//! Descriptor-facing `AF_UNIX` socket.
+//! Descriptor-facing local-socket socket.
 //!
 //! [`kernel_net::unix`] owns the queues and the pathname/abstract registry;
 //! this wrapper adds the descriptor contract the syscall layer needs: the
-//! stored socket options, `O_NONBLOCK`/`SOCK_NONBLOCK` to `EAGAIN` mapping and
+//! stored socket options, non-blocking flag/non-blocking to `EAGAIN` mapping and
 //! the wake-ups that tell blocked readers, acceptors and `poll`/`epoll`
 //! waiters that the local socket changed.
 //!
@@ -16,13 +16,14 @@ use kavrion_abi::types::PeerCredentials;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
+use kernel_net::ShutdownHow;
 use kernel_net::unix::{
     UnixAddr, UnixReceived, UnixRights, UnixSocket as CoreUnixSocket, UnixSocketType,
 };
 
-use super::{SockOptValue, SockOptions, current_groups, current_ucred};
+use super::{SockOptions, SocketOption, SocketOptionValue, current_groups, current_ucred};
 
-/// Canonical logical path used as the registry key for an `AF_UNIX` pathname.
+/// Canonical logical path used as the registry key for an local-socket pathname.
 ///
 /// The kernel VFS walker resolves intermediate symlinks (`/var/run -> ../run`)
 /// and the global chroot prefix; `root_relative_global` strips that prefix so
@@ -47,7 +48,7 @@ fn canonical_unix_addr(addr: &UnixAddr) -> UnixAddr {
     }
 }
 
-/// One end of an `AF_UNIX` socket pair or named socket.
+/// One end of an local-socket socket pair or named socket.
 pub struct UnixSocket {
     socket: CoreUnixSocket,
     options: SpinLock<SockOptions>,
@@ -98,7 +99,7 @@ impl UnixSocket {
         self.socket.nonblock()
     }
 
-    /// Store the descriptor's `O_NONBLOCK`/`SOCK_NONBLOCK` state.
+    /// Store the descriptor's non-blocking flag/non-blocking state.
     pub fn set_nonblock(&self, nonblock: bool) {
         self.socket.set_nonblock(nonblock);
     }
@@ -160,7 +161,7 @@ impl UnixSocket {
     /// Pop a completed connection.
     ///
     /// An empty queue returns `Ok(None)`; the caller decides whether that is
-    /// `EAGAIN` from the listener's own `O_NONBLOCK`. `nonblock` is the
+    /// `EAGAIN` from the listener's own non-blocking flag. `nonblock` is the
     /// `accept4` flag applied to the accepted descriptor only, as on Linux.
     pub fn accept(&self, nonblock: bool) -> KernelResult<Option<Self>> {
         match self.socket.accept()? {
@@ -193,7 +194,7 @@ impl UnixSocket {
     ///
     /// A would-block on a non-blocking socket is returned as `EAGAIN` so the
     /// generic `read(2)` path, which only special-cases `WouldBlock`, honours
-    /// `O_NONBLOCK` without changes.
+    /// non-blocking flag without changes.
     pub fn read(&self, buf: &mut [u8]) -> KernelResult<usize> {
         match self.socket.recv(buf) {
             Ok(Some(read)) => {
@@ -227,7 +228,7 @@ impl UnixSocket {
         self.send_to_with_rights(addr, data, alloc::vec::Vec::new())
     }
 
-    /// Connected send carrying optional `SCM_RIGHTS` handles.
+    /// Connected send carrying optional descriptor rights handles.
     pub fn send_with_rights(
         &self,
         data: &[u8],
@@ -278,7 +279,7 @@ impl UnixSocket {
         result
     }
 
-    /// Copy queued data without consuming it (`MSG_PEEK`).
+    /// Copy queued data without consuming it (peek).
     pub fn peek(&self, buf: &mut [u8]) -> KernelResult<Option<usize>> {
         self.socket.peek(buf)
     }
@@ -310,12 +311,12 @@ impl UnixSocket {
         Ok(received)
     }
 
-    /// `SO_PEERCRED` credentials of the connected peer (zero when unknown).
+    /// peer credentials credentials of the connected peer (zero when unknown).
     pub fn peer_cred(&self) -> PeerCredentials {
         self.socket.peer_creds()
     }
 
-    /// `SO_PEERGROUPS` supplementary groups of the known peer.
+    /// peer groups supplementary groups of the known peer.
     pub fn peer_groups(&self) -> Option<alloc::vec::Vec<u32>> {
         self.socket.peer_groups()
     }
@@ -325,9 +326,8 @@ impl UnixSocket {
         self.socket.set_peer_identity(creds, groups);
     }
 
-    /// `shutdown(2)`; wakes blocked peers and local readiness waiters.
-    pub fn shutdown(&self, how: u64) -> KernelResult<()> {
-        let how = u8::try_from(how).map_err(|_| KernelError::InvalidArgument)?;
+    /// Shutdown a stream direction; wakes blocked peers and local waiters.
+    pub fn shutdown(&self, how: ShutdownHow) -> KernelResult<()> {
         let result = self.socket.shutdown(how);
         if result.is_ok() {
             crate::process::wake_net_waiters();
@@ -370,22 +370,22 @@ impl UnixSocket {
         self.socket.hangup()
     }
 
-    /// Store one `setsockopt` value on this socket.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> KernelResult<()> {
-        self.options.lock().set(level, optname, value, false)
+    /// Store one typed socket option on this socket.
+    pub fn set_option(&self, option: SocketOption, value: SocketOptionValue) -> KernelResult<()> {
+        self.options.lock().set(option, value, false)
     }
 
-    /// Answer one stored `getsockopt` value on this socket.
-    pub fn get_option(&self, level: u64, optname: u64) -> KernelResult<SockOptValue> {
-        self.options.lock().get(level, optname, false)
+    /// Answer one stored typed socket option on this socket.
+    pub fn get_option(&self, option: SocketOption) -> KernelResult<SocketOptionValue> {
+        self.options.lock().get(option, false)
     }
 
-    /// Whether `SO_PASSCRED` is enabled for `recvmsg(2)`.
+    /// Whether credential delivery is enabled for received messages.
     pub fn passcred(&self) -> bool {
         self.options.lock().passcred()
     }
 
-    /// Receive timestamp configuration for `recvmsg(2)`.
+    /// Receive timestamp configuration for ancillary messages.
     pub fn timestamp_state(&self) -> super::TimestampState {
         self.options.lock().timestamp_state()
     }

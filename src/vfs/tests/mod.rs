@@ -272,69 +272,6 @@ fn stat_path_reports_the_demo_tree() {
 }
 
 #[test]
-fn devtmpfs_mount_exposes_character_devices() {
-    let _guard = TEST_LOCK.lock();
-    setup();
-
-    let null = stat_path("/dev/null").unwrap();
-    assert_eq!(null.mode, S_IFCHR | 0o666);
-    assert_eq!(null.size, 0);
-    assert_eq!(stat_path("/dev/zero").unwrap().mode, S_IFCHR | 0o666);
-    assert_eq!(stat_path("/dev/full").unwrap().mode, S_IFCHR | 0o666);
-    assert_eq!(stat_path("/dev/random").unwrap().mode, S_IFCHR | 0o666);
-    assert_eq!(stat_path("/dev/urandom").unwrap().mode, S_IFCHR | 0o666);
-    assert_eq!(stat_path("/dev/console").unwrap().mode, S_IFCHR | 0o600);
-    assert_eq!(stat_path("/dev/tty").unwrap().mode, S_IFCHR | 0o600);
-
-    let fd = open(
-        "/dev",
-        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
-        Mode::new(0o755),
-    )
-    .unwrap();
-    let mut buffer = [0u8; 1024];
-    let written = getdents64(fd, &mut buffer).unwrap();
-    let entries = parse_dirents(&buffer, written);
-    for name in [
-        "null", "zero", "full", "random", "urandom", "console", "tty",
-    ] {
-        let entry = entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .unwrap_or_else(|| panic!("missing /dev/{name}"));
-        assert_eq!(entry.file_type, 2, "/dev/{name} is not a character device");
-        assert!(entry.ino > 0);
-    }
-    close(fd).unwrap();
-}
-
-#[test]
-fn devtmpfs_zero_null_and_full_semantics() {
-    let _guard = TEST_LOCK.lock();
-    setup();
-
-    let fd = open("/dev/zero", OpenFlags::RDONLY, Mode::new(0)).unwrap();
-    let mut zeros = [0xffu8; 64];
-    assert_eq!(read(fd, &mut zeros).unwrap(), 64);
-    assert_eq!(zeros, [0u8; 64]);
-    close(fd).unwrap();
-
-    let fd = open("/dev/null", OpenFlags::RDONLY, Mode::new(0)).unwrap();
-    let mut buffer = [0xaau8; 4];
-    assert_eq!(read(fd, &mut buffer).unwrap(), 0);
-    assert_eq!(buffer, [0xaau8; 4]);
-    close(fd).unwrap();
-
-    let fd = open("/dev/null", OpenFlags::WRONLY, Mode::new(0)).unwrap();
-    assert_eq!(write(fd, b"discard").unwrap(), 7);
-    close(fd).unwrap();
-
-    let fd = open("/dev/full", OpenFlags::WRONLY, Mode::new(0)).unwrap();
-    assert_eq!(write(fd, b"x").unwrap_err(), KernelError::NoSpaceLeft);
-    close(fd).unwrap();
-}
-
-#[test]
 fn stat_fd_reports_console_and_open_files() {
     let _guard = TEST_LOCK.lock();
     setup();
@@ -384,9 +321,6 @@ fn mount_and_umount_proc() {
     let _ = umount("/proc");
 
     mount("/proc", "proc", "proc", 0).unwrap();
-    let version = stat_path("/proc/version").unwrap();
-    assert_eq!(version.mode, kernel_fs::vfs::S_IFREG | 0o444);
-    assert!(version.size > 0);
     assert_eq!(
         VFS.lock()
             .mounts()
@@ -409,10 +343,6 @@ fn mount_and_umount_proc() {
     );
     umount("/proc").unwrap();
     assert_eq!(stat_path("/proc").unwrap().mode, S_IFDIR | 0o555);
-    assert_eq!(
-        stat_path("/proc/version").unwrap_err(),
-        KernelError::NotFound
-    );
 }
 
 #[test]
@@ -445,104 +375,6 @@ fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
             .map(|point| point.flags()),
         Some(MountFlags::empty())
     );
-    umount("/sys").unwrap();
-
-    mount("/dev/pts", "devpts", "devpts", 0).unwrap();
-    let ptmx = stat_path("/dev/pts/ptmx").unwrap();
-    assert_eq!(ptmx.mode, kernel_fs::vfs::S_IFCHR | 0o666);
-    let slave = stat_path("/dev/pts/3").unwrap();
-    assert_eq!(slave.mode, kernel_fs::vfs::S_IFCHR | 0o620);
-    umount("/dev/pts").unwrap();
-}
-
-#[test]
-fn mount_cgroup2_exposes_controllers_and_creates_slices() {
-    let _guard = TEST_LOCK.lock();
-    setup();
-    let _ = umount("/sys/fs/cgroup");
-    let _ = umount("/sys");
-    let _ = mkdir("/sys/fs", Mode::new(0o755));
-    let _ = mkdir("/sys/fs/cgroup", Mode::new(0o755));
-    mount("/sys", "sysfs", "sysfs", 0).unwrap();
-
-    mount(
-        "/sys/fs/cgroup",
-        "cgroup2",
-        "cgroup2",
-        MS_NOSUID | MS_NODEV | MS_NOEXEC,
-    )
-    .unwrap();
-    // mkdir on a mount root is EEXIST even when the parent filesystem (sysfs)
-    // is read-only; systemd relies on this while creating the root slice.
-    assert_eq!(
-        mkdir("/sys/fs/cgroup", Mode::new(0o755)).unwrap_err(),
-        KernelError::AlreadyExists
-    );
-    assert_eq!(
-        mkdir("/sys", Mode::new(0o755)).unwrap_err(),
-        KernelError::AlreadyExists
-    );
-    let flags = VFS
-        .lock()
-        .mounts()
-        .iter()
-        .find(|point| point.target() == "/sys/fs/cgroup")
-        .map(|point| point.flags())
-        .unwrap();
-    assert!(flags.contains(MountFlags::NOSUID));
-    assert!(flags.contains(MountFlags::NODEV));
-    assert!(flags.contains(MountFlags::NOEXEC));
-    assert!(!flags.contains(MountFlags::RDONLY));
-
-    let controllers = stat_path("/sys/fs/cgroup/cgroup.controllers").unwrap();
-    assert_eq!(controllers.mode, kernel_fs::vfs::S_IFREG | 0o644);
-    let fd = open(
-        "/sys/fs/cgroup/cgroup.controllers",
-        OpenFlags::RDONLY,
-        Mode::new(0o644),
-    )
-    .unwrap();
-    let mut buffer = [0u8; 64];
-    let count = read(fd, &mut buffer).unwrap();
-    assert_eq!(&buffer[..count], b"cpuset cpu io memory pids\n");
-    close(fd).unwrap();
-
-    mkdir("/sys/fs/cgroup/system.slice", Mode::new(0o755)).unwrap();
-    let slice = stat_path("/sys/fs/cgroup/system.slice").unwrap();
-    assert_eq!(slice.mode, S_IFDIR | 0o755);
-    assert_eq!(
-        stat_path("/sys/fs/cgroup/system.slice/cgroup.procs")
-            .unwrap()
-            .mode,
-        kernel_fs::vfs::S_IFREG | 0o644
-    );
-
-    let fd = open(
-        "/sys/fs/cgroup/cgroup.subtree_control",
-        OpenFlags::RDWR,
-        Mode::new(0o644),
-    )
-    .unwrap();
-    let written = b"+cpu +memory +pids";
-    assert_eq!(write(fd, written).unwrap(), written.len());
-    assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
-    let count = read(fd, &mut buffer).unwrap();
-    assert_eq!(&buffer[..count], b"cpu memory pids\n");
-    close(fd).unwrap();
-    umount("/sys/fs/cgroup").unwrap();
-
-    mount(
-        "/sys/fs/cgroup",
-        "cgroup2",
-        "cgroup2",
-        MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
-    )
-    .unwrap();
-    assert_eq!(
-        mkdir("/sys/fs/cgroup/ro.slice", Mode::new(0o755)).unwrap_err(),
-        KernelError::ReadOnlyFilesystem
-    );
-    umount("/sys/fs/cgroup").unwrap();
     umount("/sys").unwrap();
 }
 

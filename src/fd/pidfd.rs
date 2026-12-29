@@ -13,8 +13,8 @@
 //!
 //! - `pidfd_open` accepts zero or `O_CLOEXEC`; any other flag is `EINVAL`.
 //!   A non-positive PID is `EINVAL` and an unknown PID is `ESRCH`.
-//! - `poll` reports `POLLIN` once the target is a zombie or no longer exists
-//!   and zero while it is alive. The probe never blocks: pending completion
+//! - `poll` reports read readiness once the target is a zombie or no longer
+//!   exists and none while it is alive. The probe never blocks: pending completion
 //!   may call it with the process table already held.
 //! - `pidfd_send_signal` only accepts `flags == 0` and a null `siginfo`
 //!   pointer; the signal is queued through the regular `kill` path, so the
@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 
 use kavrion_abi::flags::OpenFlags;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::char::{CHAR_POLLIN, CharDevice};
+use kernel_fs::char::{CharDevice, Readiness};
 use kernel_fs::vfs::S_IFREG;
 
 use super::table::{CharObject, FdObject, active_slot, fd_insert, fd_object};
@@ -50,12 +50,14 @@ struct PidfdDevice {
 }
 
 impl CharDevice for PidfdDevice {
-    /// `POLLIN` only after the target exited; a live process reports nothing.
-    fn poll(&self, events: i16) -> i16 {
-        if crate::process::pidfd_exited(self.pid) == Some(true) {
-            events & CHAR_POLLIN
+    /// Readiness only after the target exited; a live process reports nothing.
+    fn poll(&self, request: Readiness) -> Readiness {
+        if crate::process::pidfd_exited(self.pid) == Some(true)
+            && request.contains(Readiness::READABLE)
+        {
+            Readiness::READABLE
         } else {
-            0
+            Readiness::NONE
         }
     }
 }
@@ -113,7 +115,7 @@ pub fn fd_pidfd_pid_at(slot: usize, fd: u64) -> KernelResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fd::{POLLIN, fd_close, fd_close_all, fd_dup, fd_get_cloexec, fd_init, fd_poll};
+    use crate::fd::{Readiness, fd_close, fd_close_all, fd_dup, fd_get_cloexec, fd_init, fd_poll};
     use crate::process::test_support::{TABLE_TEST_LOCK, clear, install, set_current};
     use kernel_core::task::TaskState;
 
@@ -192,13 +194,13 @@ mod tests {
         setup();
 
         let fd = fd_pidfd_open(PID as i64, 0).unwrap();
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
 
         install(SLOT, PID, TaskState::Zombie);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::READABLE);
 
         clear();
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::READABLE);
 
         cleanup();
     }

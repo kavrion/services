@@ -1,7 +1,7 @@
 //! Page-table mapping helpers for the low and high user windows.
 //!
-//! The low-level mappers live outside `user.rs` to keep the ELF loader and
-//! stack builder focused and within the file-size limit. Every failure is
+//! The low-level mappers live outside `user.rs` to keep the user image loader
+//! and stack builder focused and within the file-size limit. Every failure is
 //! reported as `None`/`ElfError::NoMemory`: frame exhaustion never panics.
 
 use kernel_core::arch::x86_64::syscall::USER_BASE;

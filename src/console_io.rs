@@ -27,9 +27,9 @@ pub enum ConsoleReadOutcome {
 /// The bare-metal path reads what is immediately available and returns
 /// [`KernelError::WouldBlock`] when no byte is ready so `sys_read` can block
 /// the task in [`crate::process::Pending::ConsoleRead`] instead of spinning
-/// with interrupts disabled. `ISIG` bytes are consumed by the terminal and
-/// raise the interrupt (`0x03`), quit (`0x1c`) or terminal-stop (`0x1a`)
-/// event for the console foreground process group; the call then fails with
+/// with interrupts disabled. Signal-mode control bytes are consumed by the
+/// terminal and raise the configured interrupt, quit or terminal-stop event
+/// for the console foreground process group; the call then fails with
 /// [`KernelError::Interrupted`] so the syscall returns `EINTR` and the exit
 /// hook delivers the signal. Host builds have no UART and return 0.
 pub fn console_read(buffer: &mut [u8]) -> KernelResult<usize> {
@@ -53,10 +53,9 @@ pub fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
     }
     #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
     {
-        use crate::console::{ECHO, ECHOE, ECHOK, ICANON, ICRNL};
-        let termios = crate::console::console_termios();
+        let config = crate::console::console_config();
         let mut state = CONSOLE_LINE.lock();
-        if termios.c_lflag & ICANON != 0 {
+        if config.local.canonical {
             let mut read = 0usize;
             while read < buffer.len() && state.line_pos < state.line_len {
                 buffer[read] = state.line[state.line_pos];
@@ -71,70 +70,63 @@ pub fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
                 return ConsoleReadOutcome::Read(read);
             }
             while let Some(byte) = console_try_byte() {
-                let byte = if termios.c_iflag & ICRNL != 0 && byte == b'\r' {
+                let byte = if config.input.cr_to_nl && byte == b'\r' {
                     b'\n'
                 } else {
                     byte
                 };
-                if let Some(signal) = crate::console::isig_signal(&termios, byte) {
+                if let Some(signal) = crate::console::isig_signal(&config, byte) {
                     state.edit_len = 0;
                     return ConsoleReadOutcome::Signal(signal);
                 }
-                match byte {
-                    b'\x7f' | b'\x08' => {
-                        if state.edit_len != 0 {
-                            state.edit_len -= 1;
-                            if termios.c_lflag & ECHO != 0 {
-                                console_echo(if termios.c_lflag & ECHOE != 0 {
-                                    b"\x08 \x08"
-                                } else {
-                                    b"\x08"
-                                });
-                            }
+                if (config.control.erase != 0 && byte == config.control.erase) || byte == 0x08 {
+                    if state.edit_len != 0 {
+                        state.edit_len -= 1;
+                        if config.local.echo {
+                            console_echo(if config.local.echo_erase {
+                                b"\x08 \x08"
+                            } else {
+                                b"\x08"
+                            });
                         }
                     }
-                    b'\x15' => {
-                        state.edit_len = 0;
-                        if termios.c_lflag & ECHO != 0 && termios.c_lflag & ECHOK != 0 {
-                            console_echo(b"\r\n");
-                        }
+                } else if config.control.kill != 0 && byte == config.control.kill {
+                    state.edit_len = 0;
+                    if config.local.echo && config.local.echo_kill {
+                        console_echo(b"\r\n");
                     }
-                    b'\n' => {
-                        if state.edit_len < CONSOLE_LINE_MAX {
-                            let index = state.edit_len;
-                            state.edit[index] = b'\n';
-                            state.edit_len += 1;
-                        }
-                        let line_len = state.edit_len;
-                        let ConsoleLineState { edit, line, .. } = &mut *state;
-                        line[..line_len].copy_from_slice(&edit[..line_len]);
-                        state.line_len = state.edit_len;
+                } else if byte == b'\n' {
+                    if state.edit_len < CONSOLE_LINE_MAX {
+                        let index = state.edit_len;
+                        state.edit[index] = b'\n';
+                        state.edit_len += 1;
+                    }
+                    let line_len = state.edit_len;
+                    let ConsoleLineState { edit, line, .. } = &mut *state;
+                    line[..line_len].copy_from_slice(&edit[..line_len]);
+                    state.line_len = state.edit_len;
+                    state.line_pos = 0;
+                    state.edit_len = 0;
+                    if config.local.echo {
+                        console_echo(b"\r\n");
+                    }
+                    let mut read = 0usize;
+                    while read < buffer.len() && state.line_pos < state.line_len {
+                        buffer[read] = state.line[state.line_pos];
+                        read += 1;
+                        state.line_pos += 1;
+                    }
+                    if state.line_pos == state.line_len {
+                        state.line_len = 0;
                         state.line_pos = 0;
-                        state.edit_len = 0;
-                        if termios.c_lflag & ECHO != 0 {
-                            console_echo(b"\r\n");
-                        }
-                        let mut read = 0usize;
-                        while read < buffer.len() && state.line_pos < state.line_len {
-                            buffer[read] = state.line[state.line_pos];
-                            read += 1;
-                            state.line_pos += 1;
-                        }
-                        if state.line_pos == state.line_len {
-                            state.line_len = 0;
-                            state.line_pos = 0;
-                        }
-                        return ConsoleReadOutcome::Read(read);
                     }
-                    _ => {
-                        if state.edit_len < CONSOLE_LINE_MAX {
-                            let index = state.edit_len;
-                            state.edit[index] = byte;
-                            state.edit_len += 1;
-                            if termios.c_lflag & ECHO != 0 {
-                                console_echo(&[byte]);
-                            }
-                        }
+                    return ConsoleReadOutcome::Read(read);
+                } else if state.edit_len < CONSOLE_LINE_MAX {
+                    let index = state.edit_len;
+                    state.edit[index] = byte;
+                    state.edit_len += 1;
+                    if config.local.echo {
+                        console_echo(&[byte]);
                     }
                 }
             }
@@ -145,10 +137,10 @@ pub fn console_try_read(buffer: &mut [u8]) -> ConsoleReadOutcome {
             let Some(byte) = console_try_byte() else {
                 break;
             };
-            if let Some(signal) = crate::console::isig_signal(&termios, byte) {
+            if let Some(signal) = crate::console::isig_signal(&config, byte) {
                 return ConsoleReadOutcome::Signal(signal);
             }
-            if termios.c_lflag & ECHO != 0 {
+            if config.local.echo {
                 console_echo(&[byte]);
             }
             buffer[read] = byte;

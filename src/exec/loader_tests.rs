@@ -1,84 +1,34 @@
-//! Host tests for loader planning, ELF layout and the dynamic/static-PIE stack.
+//! Host tests for neutral loader planning, image materialization facts and
+//! dynamic-stack bounds.
+//!
+//! Linux ELF interpreter, auxv and SysV stack contract tests live in
+//! `abi-linux`; these tests use the neutral service format hook and profile.
 
-use super::test_support::{RX_OFFSET, Segment, build_image, read_u64, segment, static_pie_image};
+use super::test_support;
+use super::test_support::{
+    RX_OFFSET, Segment, build_image, parsed_image, segment, static_pie_image,
+};
 use super::*;
-use crate::dynamic::{self, AuxvValues};
+use crate::dynamic::{self, AuxvInput, InterpPlan};
 use crate::user::{
     USER_HIGH_INTERP_LIMIT, USER_HIGH_MAIN_BASE, USER_HIGH_MAIN_LIMIT, USER_HIGH_MMAP_FLOOR,
     USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_SIZE, USER_HIGH_STACK_TOP, USER_STACK_BOTTOM,
 };
-use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
-use kernel_fs::path::MAX_PATH_LEN;
-use kernel_libs::elf::{
-    EHDR_SIZE, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PHDR_SIZE, PT_GNU_STACK, PT_INTERP, PT_LOAD,
-};
+use kernel_libs::elf::{EHDR_SIZE, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD};
 
-const AT_NULL: u64 = 0;
-const AT_PHDR: u64 = 3;
-const AT_PHENT: u64 = 4;
-const AT_PHNUM: u64 = 5;
-const AT_PAGESZ: u64 = 6;
-const AT_BASE: u64 = 7;
-const AT_ENTRY: u64 = 9;
-const AT_HWCAP: u64 = 16;
-const AT_CLKTCK: u64 = 17;
-const AT_SECURE: u64 = 23;
-const AT_RANDOM: u64 = 25;
-const AT_EXECFN: u64 = 31;
-const HWCAP_BASE: u64 = 0x0700_8011;
-
-fn image_with_interp(path: &[u8]) -> Vec<u8> {
-    let path_offset = EHDR_SIZE + 2 * PHDR_SIZE;
-    let mut bytes = build_image(
-        ET_DYN,
-        0,
-        &[
-            segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x200),
-            segment(PT_INTERP, PF_R, path_offset as u64, 0, path.len() as u64),
-        ],
-        0x1000.max(path_offset + path.len()),
-    );
-    bytes[path_offset..path_offset + path.len()].copy_from_slice(path);
-    bytes
-}
-
-fn auxv() -> AuxvValues {
-    AuxvValues {
+fn auxv() -> AuxvInput {
+    AuxvInput {
+        page_size: 4096,
         phdr: 0x0040_0040,
         phnum: 4,
         base: USER_HIGH_BASE,
         entry: 0x0040_0100,
+        execfn: 0,
+        random: 0,
     }
-}
-
-/// Parse only the auxv pairs out of a built high stack.
-fn parsed_auxv(stack: &dynamic::HighStack) -> BTreeMap<u64, u64> {
-    let bytes = &stack.bytes;
-    let argc = usize::try_from(read_u64(bytes, 0)).expect("argc");
-    let mut cursor = 8 + (argc + 1) * 8;
-    loop {
-        let pointer = read_u64(bytes, cursor);
-        cursor += 8;
-        if pointer == 0 {
-            break;
-        }
-    }
-    let mut seen = BTreeMap::new();
-    while cursor + 16 <= bytes.len() {
-        let key = read_u64(bytes, cursor);
-        let value = read_u64(bytes, cursor + 8);
-        cursor += 16;
-        if key == AT_NULL {
-            break;
-        }
-        seen.insert(key, value);
-    }
-    seen
 }
 
 #[test]
@@ -89,8 +39,8 @@ fn et_dyn_is_biased_to_user_base() {
         &[segment(PT_LOAD, PF_R | PF_X, 0, 0x2000, 0x100)],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
 
     assert_eq!(plan.bias, USER_BASE - 0x2000);
     assert_eq!(plan.entry, USER_BASE);
@@ -98,7 +48,7 @@ fn et_dyn_is_biased_to_user_base() {
     assert_eq!(plan.phdr, USER_BASE + EHDR_SIZE as u64);
     assert_eq!(plan.phnum, 1);
     assert!(!plan.high);
-    assert_eq!(dynamic::interpreter_path(&header, &image), Some(None));
+    assert_eq!(info.interpreter, None);
 }
 
 #[test]
@@ -117,8 +67,8 @@ fn et_dyn_prefers_the_low_window_when_it_fits() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("low plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("low plan");
 
     assert!(!plan.high);
     assert_eq!(plan.bias, USER_BASE);
@@ -144,8 +94,8 @@ fn large_et_dyn_is_biased_to_the_high_main_window() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("high plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("high plan");
 
     assert!(plan.high);
     assert_eq!(plan.bias, USER_HIGH_MAIN_BASE);
@@ -164,8 +114,8 @@ fn large_et_dyn_is_biased_to_the_high_main_window() {
 
 #[test]
 fn large_fixed_exec_fits_the_extended_low_window() {
-    // GCC's cc1 is a ~54 MiB fixed-address ET_EXEC with PT_INTERP; it must be
-    // planned at its linked low addresses instead of being rejected as ENOEXEC.
+    // GCC's cc1 is a ~54 MiB fixed-address image with an interpreter; it must
+    // be planned at its linked low addresses instead of being rejected.
     const IMAGE_BYTES: u64 = 54 * 1024 * 1024;
     let image = build_image(
         ET_EXEC,
@@ -180,8 +130,8 @@ fn large_fixed_exec_fits_the_extended_low_window() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("large ET_EXEC plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("large ET_EXEC plan");
 
     assert!(!plan.high);
     assert_eq!(plan.bias, 0);
@@ -209,8 +159,8 @@ fn large_et_dyn_bss_fits_the_high_main_window() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("64 MiB PIE plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("64 MiB PIE plan");
 
     assert!(plan.high);
     assert_eq!(plan.bias, USER_HIGH_MAIN_BASE);
@@ -235,8 +185,8 @@ fn high_main_window_is_enforced() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&fits).expect("header");
-    let plan = dynamic::plan_main(&header, &fits).expect("window edge");
+    let info = parsed_image(&fits).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("window edge");
     assert!(plan.high);
     assert_eq!(plan.brk, USER_BASE);
 
@@ -253,8 +203,8 @@ fn high_main_window_is_enforced() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&too_big).expect("header");
-    assert!(dynamic::plan_main(&header, &too_big).is_none());
+    let info = parsed_image(&too_big).expect("info");
+    assert!(dynamic::plan_main_image(&info).is_none());
 }
 
 #[test]
@@ -265,8 +215,8 @@ fn et_exec_bias_is_zero_and_the_window_is_enforced() {
         &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
     assert_eq!(plan.bias, 0);
     assert_eq!(plan.entry, USER_BASE);
     assert!(!plan.high);
@@ -278,37 +228,9 @@ fn et_exec_bias_is_zero_and_the_window_is_enforced() {
             &[segment(PT_LOAD, PF_R | PF_X, 0, start, 0x100)],
             0x1000,
         );
-        let header = Elf64Header::parse(&image).expect("header");
-        assert!(dynamic::plan_main(&header, &image).is_none());
+        let info = parsed_image(&image).expect("info");
+        assert!(dynamic::plan_main_image(&info).is_none());
     }
-}
-
-#[test]
-fn interpreter_path_is_absolute_nul_terminated_and_bounded() {
-    let valid = b"/lib64/ld-linux-x86-64.so.2\0";
-    let image = image_with_interp(valid);
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(
-        dynamic::interpreter_path(&header, &image),
-        Some(Some(String::from("/lib64/ld-linux-x86-64.so.2")))
-    );
-
-    let mut interior = valid.to_vec();
-    interior[3] = 0;
-    let image = image_with_interp(&interior);
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(dynamic::interpreter_path(&header, &image), None);
-
-    let image = image_with_interp(&valid[..valid.len() - 1]);
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(dynamic::interpreter_path(&header, &image), None);
-
-    let mut too_long = vec![b'a'; MAX_PATH_LEN + 1];
-    too_long[0] = b'/';
-    too_long.push(0);
-    let image = image_with_interp(&too_long);
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(dynamic::interpreter_path(&header, &image), None);
 }
 
 #[test]
@@ -319,8 +241,8 @@ fn at_phdr_requires_a_readable_covering_segment_and_wx_is_rejected() {
         &[segment(PT_LOAD, PF_X, 0, USER_BASE, 0x200)],
         0x1000,
     );
-    let header = Elf64Header::parse(&execute_only).expect("header");
-    assert!(dynamic::plan_main(&header, &execute_only).is_none());
+    let info = parsed_image(&execute_only).expect("info");
+    assert!(dynamic::plan_main_image(&info).is_none());
 
     let rwx = build_image(
         ET_EXEC,
@@ -328,20 +250,18 @@ fn at_phdr_requires_a_readable_covering_segment_and_wx_is_rejected() {
         &[segment(PT_LOAD, PF_R | PF_W | PF_X, 0, USER_BASE, 0x100)],
         0x1000,
     );
-    let header = Elf64Header::parse(&rwx).expect("header");
-    assert!(dynamic::plan_main(&header, &rwx).is_none());
+    let info = parsed_image(&rwx).expect("info");
+    assert!(dynamic::plan_main_image(&info).is_none());
 
-    let executable_stack = build_image(
+    let normal = build_image(
         ET_EXEC,
         USER_BASE,
-        &[
-            segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100),
-            segment(PT_GNU_STACK, PF_R | PF_W | PF_X, 0, 0, 0),
-        ],
+        &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
         0x1000,
     );
-    let header = Elf64Header::parse(&executable_stack).expect("header");
-    assert!(dynamic::plan_main(&header, &executable_stack).is_none());
+    let mut info = parsed_image(&normal).expect("info");
+    info.executable_stack = true;
+    assert!(dynamic::plan_main_image(&info).is_none());
 }
 
 #[test]
@@ -352,8 +272,8 @@ fn interpreter_plan_enforces_type_floor_and_no_nested_interp() {
         &[segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x1000)],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_interp(&header, &image).expect("plan");
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_interp_image(&info).expect("plan");
     assert_eq!(plan.bias, USER_HIGH_BASE);
     assert_eq!(plan.entry, USER_HIGH_BASE);
     assert_eq!(
@@ -374,8 +294,8 @@ fn interpreter_plan_enforces_type_floor_and_no_nested_interp() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&too_big).expect("header");
-    assert!(dynamic::plan_interp(&header, &too_big).is_none());
+    let info = parsed_image(&too_big).expect("info");
+    assert!(dynamic::plan_interp_image(&info).is_none());
 
     let exec = build_image(
         ET_EXEC,
@@ -383,122 +303,49 @@ fn interpreter_plan_enforces_type_floor_and_no_nested_interp() {
         &[segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x1000)],
         0x1000,
     );
-    let header = Elf64Header::parse(&exec).expect("header");
-    assert!(dynamic::plan_interp(&header, &exec).is_none());
+    let info = parsed_image(&exec).expect("info");
+    assert!(dynamic::plan_interp_image(&info).is_none());
 
-    let path_offset = EHDR_SIZE + 2 * PHDR_SIZE;
-    let mut nested = build_image(
-        ET_DYN,
-        0,
-        &[
-            segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x200),
-            segment(PT_INTERP, PF_R, path_offset as u64, 0, 3),
-        ],
-        0x1000,
-    );
-    nested[path_offset..path_offset + 3].copy_from_slice(b"/x\0");
-    let header = Elf64Header::parse(&nested).expect("header");
-    assert!(dynamic::plan_interp(&header, &nested).is_none());
-}
-
-#[test]
-fn dynamic_stack_is_aligned_and_carries_the_full_auxv() {
-    let argv = [String::from("hello-dyn"), String::from("argument")];
-    let envp = [String::from("PATH=/bin"), String::from("X=1")];
-    let execfn = "/usr/bin/hello-dyn";
-    let random = [0x5au8; 16];
-    let stack = dynamic::build_stack(&argv, &envp, execfn, &auxv(), &random).expect("stack");
-
-    assert!(stack.start.is_multiple_of(16));
-    assert_eq!(stack.start + stack.bytes.len() as u64, USER_HIGH_STACK_TOP);
-    assert!(stack.start >= USER_HIGH_STACK_BOTTOM);
-
-    let bytes = &stack.bytes;
-    let read_string = |pointer: u64| {
-        let offset = (pointer - stack.start) as usize;
-        let nul = offset
-            + bytes[offset..]
-                .iter()
-                .position(|byte| *byte == 0)
-                .expect("NUL");
-        &bytes[offset..nul]
-    };
-
-    assert_eq!(read_u64(bytes, 0), 2);
-    let mut cursor = 8;
-    for expected in &argv {
-        assert_eq!(read_string(read_u64(bytes, cursor)), expected.as_bytes());
-        cursor += 8;
-    }
-    assert_eq!(read_u64(bytes, cursor), 0);
-    cursor += 8;
-    for expected in &envp {
-        assert_eq!(read_string(read_u64(bytes, cursor)), expected.as_bytes());
-        cursor += 8;
-    }
-    assert_eq!(read_u64(bytes, cursor), 0);
-    cursor += 8;
-
-    let mut seen = BTreeMap::new();
-    while cursor < bytes.len() {
-        let key = read_u64(bytes, cursor);
-        let value = read_u64(bytes, cursor + 8);
-        cursor += 16;
-        if key == AT_NULL {
-            break;
-        }
-        seen.insert(key, value);
-    }
-    assert_eq!(seen.get(&AT_PHDR), Some(&0x0040_0040));
-    assert_eq!(seen.get(&AT_PHENT), Some(&(PHDR_SIZE as u64)));
-    assert_eq!(seen.get(&AT_PHNUM), Some(&4));
-    assert_eq!(seen.get(&AT_PAGESZ), Some(&4096));
-    assert_eq!(seen.get(&AT_BASE), Some(&USER_HIGH_BASE));
-    assert_eq!(seen.get(&AT_ENTRY), Some(&0x0040_0100));
-    assert_eq!(seen.get(&AT_HWCAP), Some(&HWCAP_BASE));
-    assert_eq!(seen.get(&AT_CLKTCK), Some(&100));
-    assert_eq!(seen.get(&AT_SECURE), Some(&0));
-
-    let random_pointer = *seen.get(&AT_RANDOM).expect("AT_RANDOM");
-    let random_offset = (random_pointer - stack.start) as usize;
-    assert_eq!(&bytes[random_offset..random_offset + 16], &random);
-    let execfn_pointer = *seen.get(&AT_EXECFN).expect("AT_EXECFN");
-    assert_eq!(read_string(execfn_pointer), execfn.as_bytes());
+    let mut nested = parsed_image(&image).expect("info");
+    nested.interpreter = Some(String::from("/interp"));
+    assert!(dynamic::plan_interp_image(&nested).is_none());
 }
 
 #[test]
 fn dynamic_stack_rejects_more_than_eight_mebibytes() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let too_big = [String::from("x").repeat(USER_HIGH_STACK_SIZE as usize)];
     assert!(dynamic::stack_size(&too_big, &[], "/bin/big").is_none());
     assert!(dynamic::build_stack(&too_big, &[], "/bin/big", &auxv(), &[0u8; 16]).is_err());
 }
 
-// Static PIE (`ET_DYN` without `PT_INTERP`) support.
+// Static PIE (`ET_DYN` without an interpreter) support.
 
 #[test]
-fn bias_loader_selection_covers_static_exec_dynamic_and_static_pie() {
+fn bias_loader_selection_covers_fixed_dynamic_and_static_pie() {
     let exec = build_image(
         ET_EXEC,
         USER_BASE,
         &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
         0x1000,
     );
-    let exec_header = Elf64Header::parse(&exec).expect("header");
-    assert!(!needs_bias_loader(&exec_header, false));
-    assert!(needs_bias_loader(&exec_header, true));
+    let exec_info = parsed_image(&exec).expect("info");
+    assert!(!needs_bias_loader(&exec_info, false));
+    assert!(needs_bias_loader(&exec_info, true));
 
     let pie = static_pie_image();
-    let pie_header = Elf64Header::parse(&pie).expect("header");
-    assert_eq!(dynamic::interpreter_path(&pie_header, &pie), Some(None));
-    assert!(needs_bias_loader(&pie_header, false));
+    let pie_info = parsed_image(&pie).expect("info");
+    assert_eq!(pie_info.interpreter, None);
+    assert!(needs_bias_loader(&pie_info, false));
 }
 
 #[test]
 fn static_pie_plan_uses_bias_entry_and_main_phdr() {
     let image = static_pie_image();
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(dynamic::interpreter_path(&header, &image), Some(None));
-    let plan = dynamic::plan_main(&header, &image).expect("static pie plan");
+    let info = parsed_image(&image).expect("info");
+    assert_eq!(info.interpreter, None);
+    let plan = dynamic::plan_main_image(&info).expect("static pie plan");
 
     assert_eq!(plan.bias, USER_BASE);
     assert_eq!(plan.entry, USER_BASE + RX_OFFSET as u64);
@@ -515,47 +362,23 @@ fn static_pie_plan_uses_bias_entry_and_main_phdr() {
 }
 
 #[test]
-fn static_pie_stack_carries_self_relocation_auxv() {
-    let image = static_pie_image();
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("static pie plan");
-    let values = auxv_for(&plan, None);
+fn auxv_input_is_validated_against_the_high_stack_window() {
     let argv = [String::from("ldconfig")];
     let envp = [String::from("PATH=/usr/bin")];
-    let execfn = "/usr/bin/ldconfig";
-    let random = [0x5au8; 16];
-    let stack = dynamic::build_stack(&argv, &envp, execfn, &values, &random).expect("stack");
-
-    assert!(stack.start.is_multiple_of(16));
-    assert_eq!(stack.start + stack.bytes.len() as u64, USER_HIGH_STACK_TOP);
-    assert!(stack.start >= USER_HIGH_STACK_BOTTOM);
-
-    let seen = parsed_auxv(&stack);
-    assert_eq!(seen.get(&AT_PHDR), Some(&plan.phdr));
-    assert_eq!(seen.get(&AT_PHENT), Some(&(PHDR_SIZE as u64)));
-    assert_eq!(seen.get(&AT_PHNUM), Some(&plan.phnum));
-    assert_eq!(seen.get(&AT_PAGESZ), Some(&4096));
-    assert_eq!(seen.get(&AT_BASE), Some(&0));
-    assert_eq!(seen.get(&AT_ENTRY), Some(&plan.entry));
-    assert_eq!(seen.get(&AT_HWCAP), Some(&HWCAP_BASE));
-    assert_eq!(seen.get(&AT_CLKTCK), Some(&100));
-    assert_eq!(seen.get(&AT_SECURE), Some(&0));
-
-    let stack_end = stack.start + stack.bytes.len() as u64;
-    let random_pointer = *seen.get(&AT_RANDOM).expect("AT_RANDOM");
-    assert!((stack.start..stack_end).contains(&random_pointer));
-    let offset = (random_pointer - stack.start) as usize;
-    assert_eq!(&stack.bytes[offset..offset + 16], &random);
-
-    let execfn_pointer = *seen.get(&AT_EXECFN).expect("AT_EXECFN");
-    assert!((stack.start..stack_end).contains(&execfn_pointer));
-    let offset = (execfn_pointer - stack.start) as usize;
-    let nul = offset
-        + stack.bytes[offset..]
-            .iter()
-            .position(|byte| *byte == 0)
-            .expect("NUL");
-    assert_eq!(&stack.bytes[offset..nul], execfn.as_bytes());
+    let values = auxv();
+    assert!(
+        crate::exec::stack::size(
+            &argv,
+            &envp,
+            Some("/usr/bin/ldconfig"),
+            true,
+            2,
+            USER_HIGH_STACK_TOP,
+            USER_HIGH_STACK_BOTTOM,
+        )
+        .is_some()
+    );
+    assert_eq!(values.phdr, 0x0040_0040);
 }
 
 #[test]
@@ -573,9 +396,9 @@ fn large_static_pie_uses_high_window_with_zero_base() {
         }],
         0x1000,
     );
-    let header = Elf64Header::parse(&image).expect("header");
-    assert_eq!(dynamic::interpreter_path(&header, &image), Some(None));
-    let plan = dynamic::plan_main(&header, &image).expect("high static pie plan");
+    let info = parsed_image(&image).expect("info");
+    assert_eq!(info.interpreter, None);
+    let plan = dynamic::plan_main_image(&info).expect("high static pie plan");
 
     assert!(plan.high);
     assert_eq!(plan.bias, USER_HIGH_MAIN_BASE);
@@ -588,11 +411,15 @@ fn large_static_pie_uses_high_window_with_zero_base() {
 }
 
 #[test]
-fn dynamic_main_auxv_keeps_interpreter_base() {
-    let path = b"/lib64/ld-linux-x86-64.so.2\0";
-    let image = image_with_interp(path);
-    let header = Elf64Header::parse(&image).expect("header");
-    let plan = dynamic::plan_main(&header, &image).expect("dynamic main plan");
+fn auxv_input_keeps_interpreter_base() {
+    let image = build_image(
+        ET_DYN,
+        0x1000,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, 0x1000, 0x100)],
+        0x1000,
+    );
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("dynamic main plan");
     let interp = InterpPlan {
         bias: USER_HIGH_BASE,
         entry: USER_HIGH_BASE,

@@ -22,8 +22,9 @@ use kernel_fs::vfs::FileType;
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP, USER_STACK_BOTTOM, page_align_up};
 
+use super::limits::Resource;
 use super::mm_device::{DeviceMapGuard, materialize_device};
-use super::table::{INIT_OK, PROCESSES, RLIMIT_AS, RLIMIT_DATA, mapping_target, resource_index};
+use super::table::{INIT_OK, PROCESSES, mapping_target, resource_index};
 pub use super::vma::page_flags;
 use super::vma::{
     Vma, VmaKind, VmaTable, allows_write_execute, file_sharing_policy, materialize_file,
@@ -183,8 +184,8 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         };
     }
 
-    let external_data = super::limits::limit_of_pid(crate::process::current_pid(), RLIMIT_DATA)
-        .map_or(u64::MAX, |limit| limit.rlim_cur);
+    let external_data = super::limits::limit_of_pid(crate::process::current_pid(), Resource::Data)
+        .map_or(u64::MAX, |limit| limit.current);
     let mut table = PROCESSES.lock();
     let index = resource_index(&table).ok_or(KernelError::WouldBlock)?;
     let Some(process) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
@@ -198,8 +199,8 @@ pub fn brk(new: u64) -> KernelResult<u64> {
         return Ok(current);
     }
     if new > current {
-        let data_limit = process.limits[RLIMIT_DATA as usize]
-            .rlim_cur
+        let data_limit = process.limits[Resource::Data.index()]
+            .current
             .min(external_data);
         if data_limit != u64::MAX {
             let used = new.saturating_sub(USER_BASE);
@@ -359,7 +360,7 @@ fn mmap_request(
 ) -> KernelResult<u64> {
     let anonymous = flags & MAP_ANONYMOUS != 0;
     let shared = flags & MAP_SHARED != 0;
-    let address_limit = super::table::rlimit_cur_for_slot(index, RLIMIT_AS as usize);
+    let address_limit = super::table::resource_limit_for_slot(index, Resource::AddressSpace);
 
     // A character device that supports mmap owns the physical pages. Ask it
     // before the generic file path; a non-character descriptor returns
@@ -464,7 +465,7 @@ fn mmap_request(
                 let total = total.checked_add(length).ok_or(KernelError::NoMemory)?;
                 if total > address_limit {
                     mmap_diag_failure(
-                        "rlimit",
+                        "resource-limit",
                         address,
                         length,
                         protection,

@@ -410,10 +410,10 @@ fn pipe_write_result(result: KernelResult<usize>) -> KernelResult<usize> {
 /// the current process. The event is queued after the pipe lock is released
 /// and delivered by the syscall-exit hook.
 pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
-    // Enforce RLIMIT_FSIZE for regular files before taking the object lock.
+    // Enforce the per-process file-size limit before taking the object lock.
     // lseek fails with ESPIPE on pipes/char devices and EBADF for O_PATH, so
     // only seekable regular-file descriptors receive a position.
-    let fsize = crate::process::rlimit_cur_for_slot(slot, crate::process::RLIMIT_FSIZE as usize);
+    let fsize = crate::process::resource_limit_for_slot(slot, crate::process::Resource::FileSize);
     let position = if fsize == u64::MAX {
         None
     } else {
