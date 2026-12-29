@@ -29,10 +29,10 @@ use kernel_drivers::virtio_gpu::{
     GpuError, GpuFormat, GpuQueue, MemEntry, Rect, ResourceSpec, ResponseError, VirtioGpu2D,
 };
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DRM_MODE_DPMS_OFF, DriverVersion, DrmClipRect, DrmError,
-    DrmModeFbCmd, DrmModeFbCmd2, DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply,
-    DrmWaitVblankRequest, DumbBuffer, EncoderInfo, MOCK_CRTC_ID, PageFlip, ResourceInfo,
-    SetCrtcRequest,
+    BlobData, CapValue, Capability, ClipRect, ConnectorInfo, CrtcState, DirtyFlags, DisplayFormat,
+    DisplayMode, Dpms, DriverVersion, DrmError, DumbBuffer, EncoderInfo, FramebufferDesc,
+    FramebufferDesc2, MOCK_CRTC_ID, ObjectType, PageFlip, PlaneRequest, ResourceInfo,
+    SetCrtcRequest, VblankReply, VblankRequest,
 };
 
 use super::backend::{AtomicProp, AtomicResult, BackendKind, DrmBackend, DrmBackendOps, PlaneInfo};
@@ -44,7 +44,7 @@ const SCANOUT_ID: u32 = 0;
 #[derive(Clone, Copy)]
 struct ResourceEntry {
     resource: u32,
-    format: u32,
+    format: DisplayFormat,
 }
 
 struct VirtioState<Q: GpuQueue + Send> {
@@ -124,7 +124,7 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
         state: &mut VirtioState<Q>,
         inner: &DrmBackend,
         handle: u32,
-        format: u32,
+        format: DisplayFormat,
     ) -> Result<u32, DrmError> {
         if let Some(entry) = state.resources.get(&handle) {
             if entry.format == format {
@@ -142,9 +142,8 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
         // from the resource width, so the resource is as wide as the aligned
         // dumb pitch. The visible rectangle is still the logical framebuffer.
         let gpu_format = match format {
-            kernel_gfx::drm::DRM_FORMAT_ARGB8888 => GpuFormat::B8G8R8A8Unorm,
-            kernel_gfx::drm::DRM_FORMAT_XRGB8888 => GpuFormat::B8G8R8X8Unorm,
-            _ => return Err(DrmError::InvalidArgument),
+            DisplayFormat::Argb8888 => GpuFormat::B8G8R8A8Unorm,
+            DisplayFormat::Xrgb8888 => GpuFormat::B8G8R8X8Unorm,
         };
         let resource_width = pitch / GpuFormat::BYTES_PER_PIXEL;
         let spec =
@@ -249,10 +248,7 @@ impl<Q: GpuQueue + Send> VirtioGpuBackend<Q> {
     fn sync_scanout(&self) -> Result<(), DrmError> {
         let crtc = self.inner.get_crtc(MOCK_CRTC_ID)?;
         let mut state = self.state.lock();
-        if crtc.fb_id != 0
-            && crtc.mode.is_some()
-            && self.inner.connector_dpms() != DRM_MODE_DPMS_OFF
-        {
+        if crtc.fb_id != 0 && crtc.mode.is_some() && self.inner.connector_dpms() != Dpms::Off {
             self.program_scanout(&mut state, crtc.fb_id)
         } else {
             state
@@ -272,7 +268,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.version()
     }
 
-    fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         self.inner.get_cap(capability)
     }
 
@@ -296,7 +292,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.revoke_master();
     }
 
-    fn connector_dpms(&self) -> u32 {
+    fn connector_dpms(&self) -> Dpms {
         self.inner.connector_dpms()
     }
 
@@ -346,7 +342,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         self.inner.get_connector(connector_id, encoders, modes)
     }
@@ -368,7 +364,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.destroy_dumb(handle)
     }
 
-    fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+    fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError> {
         let handle = request.handles[0];
         let format = request.pixel_format;
         let fb = self.inner.add_fb2(request)?;
@@ -381,20 +377,17 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         Ok(fb)
     }
 
-    fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         self.inner.get_fb2(fb_id)
     }
 
-    fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError> {
         let handle = request.handle;
         let fb = self.inner.add_fb(request)?;
         let mut state = self.state.lock();
-        if let Err(error) = Self::ensure_resource(
-            &mut state,
-            &self.inner,
-            handle,
-            kernel_gfx::drm::DRM_FORMAT_XRGB8888,
-        ) {
+        if let Err(error) =
+            Self::ensure_resource(&mut state, &self.inner, handle, DisplayFormat::Xrgb8888)
+        {
             drop(state);
             let _ = self.inner.remove_fb(fb);
             return Err(error);
@@ -402,7 +395,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         Ok(fb)
     }
 
-    fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         self.inner.get_fb(fb_id)
     }
 
@@ -441,7 +434,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.flush_fb(&mut state, flip.fb_id)
     }
 
-    fn wait_vblank(&self, request: DrmWaitVblankRequest) -> Result<DrmWaitVblankReply, DrmError> {
+    fn wait_vblank(&self, request: VblankRequest) -> Result<VblankReply, DrmError> {
         self.inner.wait_vblank(request)
     }
 
@@ -488,7 +481,11 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         Ok(freed)
     }
 
-    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError> {
+    fn object_properties(
+        &self,
+        obj_id: u32,
+        obj_type: ObjectType,
+    ) -> Result<Vec<(u32, u64)>, DrmError> {
         self.inner.object_properties(obj_id, obj_type)
     }
 
@@ -500,18 +497,22 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.inner.create_blob(data)
     }
 
+    fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError> {
+        self.inner.create_mode_blob(mode)
+    }
+
     fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
         self.inner.destroy_blob(blob_id)
     }
 
-    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+    fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError> {
         self.inner.get_blob(blob_id)
     }
 
     fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError> {
@@ -520,9 +521,9 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         self.sync_scanout()
     }
 
-    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+    fn dirty_fb(&self, fb_id: u32, flags: DirtyFlags, clips: &[ClipRect]) -> Result<(), DrmError> {
         self.inner.dirty_fb(fb_id, flags, clips)?;
-        if self.inner.connector_dpms() == DRM_MODE_DPMS_OFF {
+        if self.inner.connector_dpms() == Dpms::Off {
             return Ok(());
         }
         let mut state = self.state.lock();
@@ -557,7 +558,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         Ok(())
     }
 
-    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+    fn set_plane(&self, request: &PlaneRequest) -> Result<(), DrmError> {
         self.inner.set_plane(request)?;
         if request.plane_id == crate::drm::props::PRIMARY_PLANE_ID {
             self.sync_scanout()?;
@@ -576,7 +577,7 @@ impl<Q: GpuQueue + Send> DrmBackendOps for VirtioGpuBackend<Q> {
         // redraw into the same buffer and rely on the flip to flush it. A
         // disabling commit goes through `sync_scanout` to detach scanout.
         if !test_only
-            && (result.changed || result.active || self.inner.connector_dpms() == DRM_MODE_DPMS_OFF)
+            && (result.changed || result.active || self.inner.connector_dpms() == Dpms::Off)
         {
             self.sync_scanout()?;
         }

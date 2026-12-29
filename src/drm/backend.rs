@@ -24,19 +24,12 @@ use alloc::vec::Vec;
 use kernel_core::sync::SpinLock;
 
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DRM_CAP_ADDFB2_MODIFIERS, DRM_CAP_ASYNC_PAGE_FLIP,
-    DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT,
-    DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER, DRM_CAP_DUMB_PREFER_SHADOW,
-    DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ,
-    DRM_CAP_SYNCOBJ_TIMELINE, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_CAP_VBLANK_HIGH_CRTC,
-    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH,
-    DRM_MODE_CONNECTED, DRM_MODE_CONNECTOR_VIRTUAL, DRM_MODE_ENCODER_VIRTUAL,
-    DRM_MODE_FB_INTERLACED, DRM_MODE_FB_MODIFIERS, DRM_MODE_PAGE_FLIP_EVENT,
-    DRM_MODE_PAGE_FLIP_FLAGS, DRM_PRIME_CAP_EXPORT, DRM_PRIME_CAP_IMPORT, DRM_VBLANK_ABSOLUTE,
-    DRM_VBLANK_RELATIVE, DriverVersion, DrmDevice, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer, DumbLimits, EncoderInfo,
-    MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC, PageFlip, ResourceInfo,
-    ScanoutInfo, SetCrtcRequest,
+    BlobData, CapValue, Capability, ConnectionState, ConnectorInfo, ConnectorType, CrtcState,
+    DisplayFormat, DisplayMode, Dpms, DriverVersion, DrmDevice, DrmError, DumbBuffer, DumbLimits,
+    EncoderInfo, EncoderType, FormatModifier, FramebufferDesc, FramebufferDesc2, FramebufferFlags,
+    MAX_DUMB_HEIGHT, MAX_DUMB_WIDTH, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID, MOCK_MAGIC,
+    PageFlip, PageFlipFlags, ResourceInfo, ScanoutInfo, SetCrtcRequest, VblankKind, VblankReply,
+    VblankRequest,
 };
 
 use super::memory::DumbMemory;
@@ -51,7 +44,7 @@ mod props;
 mod simpledrm;
 mod state;
 mod syncobj;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod tests_support;
 
 pub use atomic::{AtomicProp, AtomicResult};
@@ -87,32 +80,25 @@ impl DrmBackend {
         DriverVersion::KAVRION
     }
 
-    pub fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    pub fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         match capability {
-            DRM_CAP_DUMB_BUFFER => Ok(1),
-            DRM_CAP_DUMB_PREFERRED_DEPTH => Ok(24),
-            // Flip/vblank events carry calibrated monotonic timestamps and the
-            // CRTC id in every event.
-            DRM_CAP_TIMESTAMP_MONOTONIC | DRM_CAP_CRTC_IN_VBLANK_EVENT => Ok(1),
-            // GEM objects can be exported to and imported from dma-buf/PRIME
-            // descriptors (card0 and renderD128 share the same backend).
-            DRM_CAP_PRIME => Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
-            // A cursor plane is exposed with 64x64 hardware-cursor dimensions
-            // even though software compositors draw the cursor themselves.
-            DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => Ok(64),
-            // AddFB2 accepts the LINEAR modifier with the MODIFIERS flag and
-            // the plane advertises it through IN_FORMATS.
-            DRM_CAP_ADDFB2_MODIFIERS => Ok(1),
-            // Syncobj binary and timeline point operations are implemented
-            // (export/import as sync_file descriptors is not).
-            DRM_CAP_SYNCOBJ | DRM_CAP_SYNCOBJ_TIMELINE => Ok(1),
-            // Async flips, high-CRTC vblank and targeted flips stay absent.
-            DRM_CAP_VBLANK_HIGH_CRTC
-            | DRM_CAP_DUMB_PREFER_SHADOW
-            | DRM_CAP_ASYNC_PAGE_FLIP
-            | DRM_CAP_PAGE_FLIP_TARGET
-            | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => Ok(0),
-            _ => Err(DrmError::InvalidArgument),
+            Capability::DumbBuffer => Ok(CapValue::Bool(true)),
+            Capability::DumbPreferredDepth => Ok(CapValue::Count(24)),
+            Capability::TimestampMonotonic | Capability::CrtcInVblankEvent => {
+                Ok(CapValue::Bool(true))
+            }
+            Capability::Prime => Ok(CapValue::Prime {
+                import: true,
+                export: true,
+            }),
+            Capability::CursorWidth | Capability::CursorHeight => Ok(CapValue::Count(64)),
+            Capability::AddFb2Modifiers => Ok(CapValue::Bool(true)),
+            Capability::Syncobj | Capability::SyncobjTimeline => Ok(CapValue::Bool(true)),
+            Capability::VblankHighCrtc
+            | Capability::DumbPreferShadow
+            | Capability::AsyncPageFlip
+            | Capability::PageFlipTarget
+            | Capability::AtomicAsyncPageFlip => Ok(CapValue::Bool(false)),
         }
     }
 
@@ -159,8 +145,8 @@ impl DrmBackend {
         self.state.lock().master = None;
     }
 
-    /// Connector DPMS state (`DRM_MODE_DPMS_*`).
-    pub fn connector_dpms(&self) -> u32 {
+    /// Connector DPMS state.
+    pub fn connector_dpms(&self) -> Dpms {
         self.state.lock().connector_dpms
     }
 
@@ -196,7 +182,10 @@ impl DrmBackend {
             .blobs
             .get(&state.edid_blob)
             .ok_or(DrmError::NotFound)?;
-        Ok(blob.data.clone())
+        match &blob.data {
+            BlobData::Raw(bytes) => Ok(bytes.clone()),
+            _ => Err(DrmError::NotFound),
+        }
     }
 
     /// Run `f` with the dumb-buffer bytes backing `fb_id`.
@@ -206,7 +195,7 @@ impl DrmBackend {
     pub fn with_fb_bytes<R>(
         &self,
         fb_id: u32,
-        f: impl FnOnce(&[u8], u32, u32, u32, u32) -> R,
+        f: impl FnOnce(&[u8], u32, u32, u32, DisplayFormat) -> R,
     ) -> Result<R, DrmError> {
         let state = self.state.lock();
         let fb = state.fbs.get(&fb_id).copied().ok_or(DrmError::NotFound)?;
@@ -273,9 +262,9 @@ impl DrmBackend {
             count_connectors: 1,
             count_encoders: 1,
             min_width: 1,
-            max_width: DRM_MAX_DUMB_WIDTH,
+            max_width: MAX_DUMB_WIDTH,
             min_height: 1,
-            max_height: DRM_MAX_DUMB_HEIGHT,
+            max_height: MAX_DUMB_HEIGHT,
         }
     }
 
@@ -301,7 +290,7 @@ impl DrmBackend {
         let state = self.state.lock();
         Ok(EncoderInfo {
             id: MOCK_ENCODER_ID,
-            encoder_type: DRM_MODE_ENCODER_VIRTUAL,
+            encoder_type: EncoderType::Virtual,
             crtc_id: if state.scanout.enabled {
                 MOCK_CRTC_ID
             } else {
@@ -316,7 +305,7 @@ impl DrmBackend {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         if connector_id != MOCK_CONNECTOR_ID {
             return Err(DrmError::NotFound);
@@ -331,9 +320,9 @@ impl DrmBackend {
         Ok(ConnectorInfo {
             id: MOCK_CONNECTOR_ID,
             encoder_id: MOCK_ENCODER_ID,
-            connector_type: DRM_MODE_CONNECTOR_VIRTUAL,
+            connector_type: ConnectorType::Virtual,
             connector_type_id: 1,
-            connection: DRM_MODE_CONNECTED,
+            connection: ConnectionState::Connected,
             mm_width: 0,
             mm_height: 0,
             subpixel: 0,
@@ -433,27 +422,31 @@ impl DrmBackend {
         Ok(())
     }
 
-    pub fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
-        let known_flags = DRM_MODE_FB_INTERLACED | DRM_MODE_FB_MODIFIERS;
-        let modifier_requested = request.flags & DRM_MODE_FB_MODIFIERS != 0;
+    pub fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError> {
+        let known_flags = FramebufferFlags::INTERLACED.union(FramebufferFlags::MODIFIERS);
+        let modifier_requested = request.flags.contains(FramebufferFlags::MODIFIERS);
         if request.fb_id != 0
-            || request.flags & !known_flags != 0
-            || request.flags & DRM_MODE_FB_INTERLACED != 0
+            || request.flags.raw() & !known_flags.raw() != 0
+            || request.flags.contains(FramebufferFlags::INTERLACED)
             || !matches!(
                 request.pixel_format,
-                DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888
+                DisplayFormat::Xrgb8888 | DisplayFormat::Argb8888
             )
         {
             return Err(DrmError::InvalidArgument);
         }
-        // Linux ignores `modifier[]` unless DRM_MODE_FB_MODIFIERS is set. The
+        // Linux ignores `modifier[]` unless FramebufferFlags::MODIFIERS is set. The
         // only modifier this linear-only device supports is LINEAR (0), which
         // GBM/EGL clients may pass explicitly with the flag set.
         if request.handles[0] == 0
             || request.handles[1..].iter().any(|handle| *handle != 0)
             || request.pitches[1..].iter().any(|pitch| *pitch != 0)
             || request.offsets.iter().any(|offset| *offset != 0)
-            || (modifier_requested && request.modifier.iter().any(|modifier| *modifier != 0))
+            || (modifier_requested
+                && request
+                    .modifier
+                    .iter()
+                    .any(|modifier| *modifier != FormatModifier::LINEAR))
         {
             return Err(DrmError::InvalidArgument);
         }
@@ -473,21 +466,21 @@ impl DrmBackend {
         )
     }
 
-    pub fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    pub fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         let state = self.state.lock();
         let fb = state.fbs.get(&fb_id).ok_or(DrmError::NotFound)?;
-        Ok(DrmModeFbCmd2 {
+        Ok(FramebufferDesc2 {
             fb_id: fb.id,
             width: fb.width,
             height: fb.height,
             pixel_format: fb.format,
             handles: [fb.handle, 0, 0, 0],
             pitches: [fb.pitch, 0, 0, 0],
-            ..DrmModeFbCmd2::default()
+            ..FramebufferDesc2::default()
         })
     }
 
-    pub fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    pub fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError> {
         if request.fb_id != 0
             || request.bpp != 32
             || (request.depth != 24 && request.depth != 32)
@@ -501,15 +494,15 @@ impl DrmBackend {
             request.width,
             request.height,
             request.pitch,
-            DRM_FORMAT_XRGB8888,
+            DisplayFormat::Xrgb8888,
             request.handle,
         )
     }
 
-    pub fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    pub fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         let state = self.state.lock();
         let fb = state.fbs.get(&fb_id).ok_or(DrmError::NotFound)?;
-        Ok(DrmModeFbCmd {
+        Ok(FramebufferDesc {
             fb_id: fb.id,
             width: fb.width,
             height: fb.height,
@@ -565,7 +558,7 @@ impl DrmBackend {
         if fb.width != mode.width || fb.height != mode.height {
             return Err(DrmError::InvalidArgument);
         }
-        let mode_info = DrmModeModeInfo::from(mode);
+        let mode_info = DisplayMode::from(mode);
         let blob_id = props::install_mode_blob(&mut state, &mode_info)?;
         state.scanout = ScanoutInfo {
             enabled: true,
@@ -585,12 +578,12 @@ impl DrmBackend {
         if flip.crtc_id != MOCK_CRTC_ID {
             return Err(DrmError::NotFound);
         }
-        if flip.flags & !DRM_MODE_PAGE_FLIP_FLAGS != 0 {
+        if flip.flags.raw() & !PageFlipFlags::ALL.raw() != 0 {
             return Err(DrmError::InvalidArgument);
         }
         // Flip completion is synchronous: only the event request flag is
         // accepted; async and targeted flips are not implemented.
-        if flip.flags & !DRM_MODE_PAGE_FLIP_EVENT != 0 {
+        if flip.flags.raw() & !PageFlipFlags::EVENT.raw() != 0 {
             return Err(DrmError::InvalidArgument);
         }
         let mut state = self.state.lock();
@@ -616,23 +609,16 @@ impl DrmBackend {
         Ok(())
     }
 
-    pub fn wait_vblank(
-        &self,
-        request: DrmWaitVblankRequest,
-    ) -> Result<DrmWaitVblankReply, DrmError> {
-        if request.type_ != DRM_VBLANK_ABSOLUTE && request.type_ != DRM_VBLANK_RELATIVE {
-            return Err(DrmError::NotSupported);
-        }
+    pub fn wait_vblank(&self, request: VblankRequest) -> Result<VblankReply, DrmError> {
         let state = self.state.lock();
-        let sequence = if request.type_ == DRM_VBLANK_ABSOLUTE {
-            state.vblank_sequence.max(u64::from(request.sequence))
-        } else {
-            state
+        let sequence = match request.kind {
+            VblankKind::Absolute => state.vblank_sequence.max(u64::from(request.sequence)),
+            VblankKind::Relative => state
                 .vblank_sequence
-                .saturating_add(u64::from(request.sequence))
+                .saturating_add(u64::from(request.sequence)),
         };
-        Ok(DrmWaitVblankReply {
-            type_: request.type_,
+        Ok(VblankReply {
+            kind: request.kind,
             sequence: sequence.min(u64::from(u32::MAX)) as u32,
             tval_sec: 0,
             tval_usec: 0,
@@ -642,7 +628,7 @@ impl DrmBackend {
     /// Set the connector mode advertised by `GETCONNECTOR`.
     pub fn set_default_mode(&self, width: u32, height: u32) {
         let mut state = self.state.lock();
-        state.mode = DrmModeModeInfo::new(width.max(1), height.max(1), 60);
+        state.mode = DisplayMode::new(width.max(1), height.max(1), 60);
         state.refresh_edid();
     }
 

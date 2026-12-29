@@ -1,8 +1,12 @@
-//! Basic epoll descriptors: interest list, control operations and readiness.
+//! Epoll descriptors: neutral interest list, control operations and readiness.
 //!
 //! An epoll descriptor is an ordinary [`FdObject::Epoll`] entry backed by a
 //! shared [`EpollState`]. `dup`, `dup2`, `dup3` and `fork` clone the `Arc`, so
 //! duplicates watch the same interest list, like any other open file.
+//!
+//! Registration interest uses semantic [`Interest`] flags and collected events
+//! return semantic [`Readiness`] snapshots; ABI personalities translate wire
+//! event masks and control operations at the syscall boundary.
 //!
 //! Lock order: the epoll interest lock is taken after the descriptor table and
 //! the epoll object lock are released, and above the descriptor table/pipe
@@ -14,46 +18,57 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use super::ops::fd_is_open;
-use super::poll::{
-    POLLIN, POLLNVAL, POLLOUT, fd_poll_state, is_console_active_path, is_hostname_sysctl_path,
-    is_mountinfo_path,
-};
+use super::poll::{fd_poll_state, special_poll_readiness};
+use super::readiness::{EpollOp, Interest, Readiness};
 use super::table::{FdObject, fd_insert, fd_object, fd_slot_token};
 
-/// Maximum number of events returned by one `epoll_wait`.
-pub const MAX_EPOLL_EVENTS: usize = 1024;
+/// Default maximum number of events returned by one epoll collection.
+pub const DEFAULT_EPOLL_LIMIT: usize = 1024;
 
-/// `epoll_ctl` operations (Linux x86_64).
-pub const EPOLL_CTL_ADD: u64 = 1;
-pub const EPOLL_CTL_DEL: u64 = 2;
-pub const EPOLL_CTL_MOD: u64 = 3;
+static EPOLL_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_EPOLL_LIMIT);
 
-/// Edge-triggered mode (`EPOLLET`) in the user `events` word.
-pub const EPOLLET: u32 = 0x8000_0000;
-/// One-shot mode (`EPOLLONESHOT`): disarm after one delivery until `MOD`.
-pub const EPOLLONESHOT: u32 = 0x4000_0000;
+/// Current service epoll event limit.
+pub fn epoll_limit() -> usize {
+    EPOLL_LIMIT.load(Ordering::Acquire)
+}
+
+/// Replace the service epoll event limit.
+pub fn set_epoll_limit(limit: usize) {
+    EPOLL_LIMIT.store(limit, Ordering::Release);
+}
+
+/// Validate an event count against the configured service limit.
+pub fn validate_epoll_count(maxevents: usize) -> KernelResult<()> {
+    if maxevents > epoll_limit() {
+        Err(KernelError::InvalidArgument)
+    } else {
+        Ok(())
+    }
+}
 
 /// One registered descriptor and its per-registration edge state.
 #[derive(Clone, Copy)]
-struct Interest {
+struct Registration {
     fd: u64,
-    events: u32,
+    interest: Interest,
     data: u64,
     token: u32,
-    /// Set once an `EPOLLET` event has been reported; cleared when the
+    /// Set once an edge-triggered event has been reported; cleared when the
     /// descriptor stops being ready or the interest is re-armed.
     edge_seen: bool,
     /// Readiness observed on the last collection for this registration.
-    last_revents: i16,
+    last_readiness: Readiness,
     /// Descriptor counter (pipe bytes/eventfd count) observed last.
     last_counter: Option<u64>,
     /// Socket activity generation observed last.
     last_activity: Option<u64>,
-    /// Disarmed by an `EPOLLONESHOT` delivery until `EPOLL_CTL_MOD`.
+    /// Disarmed by a one-shot delivery until modify.
     oneshot_disabled: bool,
 }
 
@@ -62,24 +77,14 @@ struct Interest {
 /// [`epoll_collect`], so unrelated descriptor activity never re-arms it.
 pub fn note_activity() {}
 
-/// A user `struct epoll_event` (packed, 12 bytes on x86_64).
-#[repr(C, packed)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EpollEvent {
-    pub events: u32,
-    pub data: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<EpollEvent>() == 12);
-
 /// Shared interest list of an epoll descriptor.
 pub struct EpollState {
-    /// `(fd, events, data, token)` entries registered with `epoll_ctl`.
+    /// `(fd, interest, data, token)` entries registered with control calls.
     ///
     /// `token` identifies one lifetime of the descriptor slot; when an fd is
     /// closed and its number is reused, the old token no longer matches and the
-    /// stale interest is purged instead of making `ADD` fail with `EEXIST`.
-    interests: SpinLock<Vec<Interest>>,
+    /// stale interest is purged instead of making add fail with `EEXIST`.
+    interests: SpinLock<Vec<Registration>>,
 }
 
 impl Default for EpollState {
@@ -108,11 +113,11 @@ impl EpollState {
     }
 
     /// Copy the current interest list for deadline scans.
-    pub fn interests_snapshot(&self) -> Vec<(u64, u32, u64)> {
+    pub fn interests_snapshot(&self) -> Vec<(u64, Interest, u64)> {
         self.interests
             .lock()
             .iter()
-            .map(|entry| (entry.fd, entry.events, entry.data))
+            .map(|entry| (entry.fd, entry.interest, entry.data))
             .collect()
     }
 }
@@ -129,8 +134,8 @@ impl core::fmt::Debug for EpollState {
 
 /// Install a new epoll descriptor in `slot`.
 ///
-/// `cloexec` records `O_CLOEXEC`. The caller validates the `epoll_create1`
-/// flags before this point.
+/// `cloexec` records `O_CLOEXEC`. The caller validates the create flags
+/// before this point.
 pub fn fd_epoll_create(slot: usize, cloexec: bool) -> KernelResult<u64> {
     fd_insert(slot, FdObject::Epoll(Arc::new(EpollState::new())), cloexec)
 }
@@ -148,25 +153,17 @@ pub fn fd_epoll_state(slot: usize, epfd: u64) -> KernelResult<Arc<EpollState>> {
     }
 }
 
-/// Apply an `epoll_ctl` operation.
-///
-/// `fd` must be open in `slot`; watching the epoll descriptor itself, an
-/// unknown operation, adding a duplicate and removing/modifying an unregistered
-/// descriptor return `EINVAL`, `EEXIST` and `ENOENT` respectively.
-/// Whether `fd` supports `poll` (and therefore `epoll_ctl`).
+/// Whether `fd` supports `poll` (and therefore epoll control).
 ///
 /// Anonymous files created by `memfd_create` are shmem-backed and pollable;
-/// named VFS files, directories and `O_PATH` references are not, except the
-/// poll-capable procfs files used by systemd (`mountinfo` and the hostname
-/// sysctl).
+/// named VFS files, directories and `O_PATH` references are not, except paths
+/// owned by the installed special poll provider and terminal descriptors.
 fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
     match crate::fd::fd_fs_class(slot, fd) {
         Ok(crate::fd::FdFsClass::File(path)) => match path {
             None => true,
             Some(path) => {
-                is_mountinfo_path(&path)
-                    || is_hostname_sysctl_path(&path)
-                    || is_console_active_path(&path)
+                super::poll::special_poll_handles(&path)
                     || crate::fd::fd_is_tty(slot, fd) == Some(true)
             }
         },
@@ -176,12 +173,17 @@ fn epoll_target_is_pollable(slot: usize, fd: u64) -> bool {
     }
 }
 
+/// Apply a neutral epoll control operation.
+///
+/// `fd` must be open in `slot`; watching the epoll descriptor itself, adding a
+/// duplicate and removing/modifying an unregistered descriptor return
+/// `EINVAL`, `EEXIST` and `ENOENT` respectively.
 pub fn fd_epoll_ctl(
     slot: usize,
     epfd: u64,
-    op: u64,
+    op: EpollOp,
     fd: u64,
-    events: u32,
+    interest: Interest,
     data: u64,
 ) -> KernelResult<()> {
     let state = fd_epoll_state(slot, epfd)?;
@@ -192,7 +194,7 @@ pub fn fd_epoll_ctl(
         return Err(KernelError::BadHandle);
     }
     if !epoll_target_is_pollable(slot, fd) {
-        // Regular files, directories and O_PATH descriptors have no poll
+        // Regular files, directories and `O_PATH` descriptors have no poll
         // implementation; Linux rejects them with EPERM and callers such as
         // systemd fall back to inotify/timers instead of spinning on an
         // always-ready descriptor.
@@ -216,39 +218,39 @@ pub fn fd_epoll_ctl(
         index = None;
     }
     match op {
-        EPOLL_CTL_ADD => {
+        EpollOp::Add => {
             if index.is_some() {
                 return Err(KernelError::AlreadyExists);
             }
-            interests.push(Interest {
+            interests.push(Registration {
                 fd,
-                events,
+                interest,
                 data,
                 token,
                 edge_seen: false,
-                last_revents: 0,
+                last_readiness: Readiness::NONE,
                 last_counter: None,
                 last_activity: None,
                 oneshot_disabled: false,
             });
             Ok(())
         }
-        EPOLL_CTL_DEL => match index {
+        EpollOp::Delete => match index {
             Some(index) => {
                 interests.swap_remove(index);
                 Ok(())
             }
             None => Err(KernelError::NotFound),
         },
-        EPOLL_CTL_MOD => match index {
+        EpollOp::Modify => match index {
             Some(index) => {
-                interests[index] = Interest {
+                interests[index] = Registration {
                     fd,
-                    events,
+                    interest,
                     data,
                     token,
                     edge_seen: false,
-                    last_revents: 0,
+                    last_readiness: Readiness::NONE,
                     last_counter: None,
                     last_activity: None,
                     oneshot_disabled: false,
@@ -257,7 +259,6 @@ pub fn fd_epoll_ctl(
             }
             None => Err(KernelError::NotFound),
         },
-        _ => Err(KernelError::InvalidArgument),
     }
 }
 
@@ -290,65 +291,81 @@ fn epoll_watches(slot: usize, state: &EpollState, needle: &Arc<EpollState>, dept
 /// Readiness of an epoll descriptor itself when polled directly or watched
 /// through another epoll instance.
 ///
-/// Linux epoll descriptors are pollable: they report `POLLIN` while the
+/// Linux epoll descriptors are pollable: they report read readiness while the
 /// interest list has at least one ready descriptor. This is how libinput's
 /// epoll fd (registered in the Wayland event loop's own epoll) wakes the
 /// compositor when an evdev node becomes readable. The readiness probe is
 /// non-destructive: it never consumes edge state of the inner interests, so
-/// the real `epoll_wait` on the inner descriptor still observes the event.
+/// the real epoll wait on the inner descriptor still observes the event.
 /// Recursion is bounded so a pathological cyclic registration cannot exhaust
 /// the kernel stack.
-pub fn epoll_fd_poll(slot: usize, state: &EpollState, events: i16) -> i16 {
-    if events & POLLIN == 0 {
-        return 0;
+pub fn epoll_fd_poll(slot: usize, state: &EpollState, request: Readiness) -> Readiness {
+    if !request.contains(Readiness::READABLE) {
+        return Readiness::NONE;
     }
-    epoll_ready(slot, state, 4)
+    let ready = epoll_ready(slot, state, 4);
+    if ready.is_empty() {
+        Readiness::NONE
+    } else {
+        Readiness::READABLE
+    }
 }
 
-fn epoll_ready(slot: usize, state: &EpollState, depth: usize) -> i16 {
+fn epoll_ready(slot: usize, state: &EpollState, depth: usize) -> Readiness {
     let interests = state.interests.lock().clone();
     for entry in interests {
         if entry.oneshot_disabled || fd_slot_token(slot, entry.fd) != Some(entry.token) {
             continue;
         }
-        let mask = entry.events as i16;
-        let object = match fd_object(slot, entry.fd) {
-            Ok(object) => object,
-            Err(_) => continue,
+        let request = entry.interest.request_readiness();
+        let Ok(object) = fd_object(slot, entry.fd) else {
+            continue;
         };
-        let revents = {
-            let locked = object.lock();
-            match &*locked {
-                FdObject::Epoll(nested) => {
-                    let nested = Arc::clone(nested);
-                    drop(locked);
-                    if depth == 0 {
-                        continue;
+        let (nested, special) = {
+            let mut locked = object.lock();
+            let nested = match &*locked {
+                FdObject::Epoll(nested) => Some(Arc::clone(nested)),
+                _ => None,
+            };
+            let special = if nested.is_none() {
+                match &mut *locked {
+                    FdObject::File(file) => {
+                        match (file.path.as_deref(), &mut file.special_poll_state) {
+                            (Some(path), state) => {
+                                special_poll_readiness(path, request, state, false)
+                            }
+                            (None, _) => None,
+                        }
                     }
-                    epoll_ready(slot, &nested, depth - 1) & mask
+                    _ => None,
                 }
-                FdObject::File(file) if file.path().is_some_and(is_mountinfo_path) => {
-                    if mask & POLLIN != 0 && file.mountinfo_seen != crate::vfs::mount_generation() {
-                        POLLIN
-                    } else {
-                        0
-                    }
-                }
-                _ => {
-                    drop(locked);
-                    fd_poll_state(slot, entry.fd, mask).revents
-                }
+            } else {
+                None
+            };
+            (nested, special)
+        };
+        let readiness = if let Some(nested) = nested {
+            if depth == 0 {
+                continue;
             }
+            epoll_ready(slot, &nested, depth - 1).intersect(request)
+        } else if let Some(readiness) = special {
+            readiness
+        } else {
+            fd_poll_state(slot, entry.fd, request).readiness
         };
-        if revents == 0 || revents & POLLNVAL != 0 {
+        if readiness.is_empty() || readiness.contains(Readiness::INVALID) {
             continue;
         }
-        if entry.events & EPOLLET != 0 && entry.edge_seen && revents == entry.last_revents {
+        if entry.interest.contains(Interest::EDGE_TRIGGERED)
+            && entry.edge_seen
+            && readiness == entry.last_readiness
+        {
             continue;
         }
-        return POLLIN;
+        return Readiness::READABLE;
     }
-    0
+    Readiness::NONE
 }
 
 /// Collect up to `maxevents` ready events from `state`.
@@ -356,7 +373,7 @@ fn epoll_ready(slot: usize, state: &EpollState, depth: usize) -> i16 {
 /// The caller must run with the address space of `slot` active. Stale entries
 /// whose descriptor was closed are removed from the interest list; a closed
 /// descriptor is never reported to userspace (Linux also drops it).
-pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(u32, u64)> {
+pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(Readiness, u64)> {
     let mut ready = Vec::new();
     let mut interests = state.interests.lock();
     let mut index = 0;
@@ -370,22 +387,22 @@ pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(
             index += 1;
             continue;
         }
-        let polled = fd_poll_state(slot, entry.fd, entry.events as i16);
-        let revents = polled.revents;
-        if revents & POLLNVAL != 0 {
+        let polled = fd_poll_state(slot, entry.fd, entry.interest.request_readiness());
+        let readiness = polled.readiness;
+        if readiness.contains(Readiness::INVALID) {
             interests.swap_remove(index);
             continue;
         }
-        let edge = entry.events & EPOLLET != 0;
-        let oneshot = entry.events & EPOLLONESHOT != 0;
-        if revents == 0 {
+        let edge = entry.interest.contains(Interest::EDGE_TRIGGERED);
+        let oneshot = entry.interest.contains(Interest::ONESHOT);
+        if readiness.is_empty() {
             // Readiness went away: re-arm an edge-triggered interest so the
-            // next transition is reported again. EPOLLONESHOT stays disarmed
-            // until EPOLL_CTL_MOD even if readiness cycles.
+            // next transition is reported again. One-shot stays disarmed
+            // until modify even if readiness cycles.
             if edge {
                 interests[index].edge_seen = false;
             }
-            interests[index].last_revents = 0;
+            interests[index].last_readiness = Readiness::NONE;
             interests[index].last_counter = polled.counter;
             interests[index].last_activity = polled.edge_activity;
             index += 1;
@@ -396,12 +413,13 @@ pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(
             continue;
         }
         if edge {
-            let revents_changed = revents != entry.last_revents;
+            let readiness_changed = readiness != entry.last_readiness;
             let counter_fresh = match (entry.last_counter, polled.counter) {
                 (Some(previous), Some(current)) => {
                     let grew = current > previous;
                     let shrank = current < previous;
-                    (grew && revents & POLLIN != 0) || (shrank && revents & POLLOUT != 0)
+                    (grew && readiness.contains(Readiness::READABLE))
+                        || (shrank && readiness.contains(Readiness::WRITABLE))
                 }
                 _ => false,
             };
@@ -409,11 +427,11 @@ pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(
                 (Some(previous), Some(current)) => current != previous,
                 _ => false,
             };
-            let fresh = !entry.edge_seen || revents_changed || counter_fresh || activity_fresh;
+            let fresh = !entry.edge_seen || readiness_changed || counter_fresh || activity_fresh;
             // Always record what this registration observed so a counter that
             // only decreased (for example a pipe read that left bytes behind)
             // does not look like new data later.
-            interests[index].last_revents = revents;
+            interests[index].last_readiness = readiness;
             interests[index].last_counter = polled.counter;
             interests[index].last_activity = polled.edge_activity;
             if !fresh {
@@ -424,12 +442,12 @@ pub fn epoll_collect(slot: usize, state: &EpollState, maxevents: usize) -> Vec<(
             if oneshot {
                 interests[index].oneshot_disabled = true;
             }
-            ready.push((revents as u32, entry.data));
+            ready.push((readiness, entry.data));
         } else {
             if oneshot {
                 interests[index].oneshot_disabled = true;
             }
-            ready.push((revents as u32, entry.data));
+            ready.push((readiness, entry.data));
         }
         index += 1;
     }

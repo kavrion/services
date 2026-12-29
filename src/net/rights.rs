@@ -1,19 +1,22 @@
-//! `SCM_RIGHTS` descriptor-passing helpers.
+//! Descriptor-rights passing helpers for local sockets.
 //!
-//! An outgoing runtime `SCM_RIGHTS` payload keeps its references alive by
-//! cloning the shared `FdObject` handles from the sender table into an opaque
-//! payload carried by `kernel-net` with the message. No hidden sender
-//! descriptors are allocated, so passing fds does not consume sender table
-//! slots or depend on the sender's `RLIMIT_NOFILE` (matching Linux, which
-//! attaches `struct file` references).
+//! An outgoing rights payload keeps its references alive by cloning the
+//! shared `FdObject` handles from the sender table into an opaque payload
+//! carried by `kernel-net` with the message. No hidden sender descriptors are
+//! allocated, so passing descriptors does not consume sender table slots or
+//! depend on the sender's `RLIMIT_NOFILE` (matching Linux, which attaches
+//! `struct file` references).
 //!
 //! Receiving installs the shared object references directly into the receiver
 //! table with [`fd_install_shared`], respecting the receiver's soft
 //! `RLIMIT_NOFILE`. The receiver gets the same open file description as the
-//! sender: socket options, `accept`/`listen`, address queries, `SO_PEERCRED`,
-//! `shutdown`, pipe ends and regular-file cursor/flags all work without a
-//! forwarding wrapper. Dropping a queued or truncated payload releases the
-//! references automatically.
+//! sender: socket options, `accept`/`listen`, address queries, peer
+//! credentials, `shutdown`, pipe ends and regular-file cursor/flags all work
+//! without a forwarding wrapper. Dropping a queued or truncated payload
+//! releases the references automatically.
+//!
+//! The ABI adapter parses/encodes its descriptor-rights control message and
+//! hands the neutral [`SocketRights`] descriptor list to this module.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,7 +27,55 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::{FdObject, fd_install_shared, fd_object};
 
-/// Opaque payload attached to one `AF_UNIX` message carrying shared fds.
+/// Neutral list of descriptor numbers attached to a message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocketRights {
+    descriptors: Vec<i32>,
+}
+
+impl SocketRights {
+    /// Empty rights list.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wrap an existing descriptor list.
+    pub fn from_descriptors(descriptors: Vec<i32>) -> Self {
+        Self { descriptors }
+    }
+
+    /// Append one descriptor number.
+    pub fn push(&mut self, descriptor: i32) {
+        self.descriptors.push(descriptor);
+    }
+
+    /// Borrow the descriptor numbers in order.
+    pub fn descriptors(&self) -> &[i32] {
+        &self.descriptors
+    }
+
+    /// Consume the rights list and return its descriptor numbers.
+    pub fn into_descriptors(self) -> Vec<i32> {
+        self.descriptors
+    }
+
+    /// Whether the message carries no descriptor rights.
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty()
+    }
+
+    /// Number of attached descriptors.
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+
+    /// Reserve room for additional descriptor numbers.
+    pub fn reserve(&mut self, additional: usize) {
+        self.descriptors.reserve(additional);
+    }
+}
+
+/// Opaque payload attached to one local-socket message carrying shared fds.
 pub struct RightsPayload {
     objects: SpinLock<Vec<Arc<SpinLock<FdObject>>>>,
 }
@@ -45,17 +96,19 @@ impl RightsPayload {
     }
 }
 
-/// Validate and clone every user descriptor from `SCM_RIGHTS`.
+/// Validate and clone every descriptor from `rights`.
 ///
-/// `fds` are native `int` values parsed from the control buffer. A negative or
-/// closed descriptor returns `EBADF`; previously cloned references are dropped
-/// automatically.
-pub fn intake_rights(slot: usize, fds: &[i32]) -> KernelResult<Vec<Arc<dyn Any + Send + Sync>>> {
-    if fds.is_empty() {
+/// A negative or closed descriptor returns `BadHandle`; previously cloned
+/// references are dropped automatically.
+pub fn intake_rights(
+    slot: usize,
+    rights: &SocketRights,
+) -> KernelResult<Vec<Arc<dyn Any + Send + Sync>>> {
+    if rights.is_empty() {
         return Ok(Vec::new());
     }
-    let mut objects = Vec::with_capacity(fds.len());
-    for raw in fds {
+    let mut objects = Vec::with_capacity(rights.len());
+    for raw in rights.descriptors() {
         if *raw < 0 {
             return Err(KernelError::BadHandle);
         }

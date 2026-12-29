@@ -10,11 +10,11 @@ use alloc::vec::Vec;
 
 use kernel_core::sync::SpinLock;
 use kernel_drivers::X86PortIo;
-use kernel_drivers::i8042::{I8042, Ps2EventKind, Ps2Keyboard, Ps2Mouse};
-use kernel_drivers::virtio_input::VirtioInputEvent;
+use kernel_drivers::i8042::{I8042, Ps2Keyboard, Ps2Mouse};
 
-use super::EV_BITS_BYTES;
-use super::evdev::{EV_KEY, EV_REL, InputInfo, KEY_BITS_BYTES};
+use super::EVENT_BITS_BYTES;
+use super::evdev::{InputInfo, KEY_BITS_BYTES};
+use kernel_gfx::input::{EventType, InputEvent, button, rel};
 
 /// Decoded event role of one published PS/2 device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +28,8 @@ struct Ps2Shared {
     keyboard: Ps2Keyboard,
     mouse: Ps2Mouse,
     mouse_ready: bool,
-    keyboard_events: Vec<VirtioInputEvent>,
-    mouse_events: Vec<VirtioInputEvent>,
+    keyboard_events: Vec<InputEvent>,
+    mouse_events: Vec<InputEvent>,
 }
 
 impl Ps2Shared {
@@ -43,28 +43,21 @@ impl Ps2Shared {
                     && let Some(report) = self.mouse.feed(byte)
                 {
                     for event in self.mouse.events(report).as_slice().iter().flatten() {
-                        let type_ = match event.kind {
-                            Ps2EventKind::Key => EV_KEY,
-                            Ps2EventKind::Rel => EV_REL,
-                        };
                         if self.mouse_events.len() < 256 {
-                            self.mouse_events.push(VirtioInputEvent {
-                                type_,
-                                code: event.code,
-                                value: event.value,
-                            });
+                            self.mouse_events.push(InputEvent::new(
+                                event.kind,
+                                event.code,
+                                event.value,
+                            ));
                         }
                     }
                 }
             } else if let Some(event) = self.keyboard.decode(byte)
-                && event.kind == Ps2EventKind::Key
+                && event.kind == EventType::Key
                 && self.keyboard_events.len() < 256
             {
-                self.keyboard_events.push(VirtioInputEvent {
-                    type_: EV_KEY,
-                    code: event.code,
-                    value: event.value,
-                });
+                self.keyboard_events
+                    .push(InputEvent::new(EventType::Key, event.code, event.value));
             }
         }
     }
@@ -77,7 +70,7 @@ pub struct Ps2Input {
 }
 
 impl Ps2Input {
-    pub fn poll(&mut self) -> Vec<VirtioInputEvent> {
+    pub fn poll(&mut self) -> Vec<InputEvent> {
         let mut shared = self.shared.lock();
         shared.pump();
         match self.role {
@@ -162,7 +155,7 @@ fn keyboard_info() -> InputInfo {
     key_bitmap(&mut info);
     info.ids = ids(0x11, 0x0001, 0x0001, 0xab83);
     info.rebuild_ev_bits();
-    info.ev_bits_len = EV_BITS_BYTES;
+    info.ev_bits_len = EVENT_BITS_BYTES;
     info
 }
 
@@ -170,8 +163,14 @@ fn mouse_info() -> InputInfo {
     let mut info = InputInfo::new();
     info.set_name(b"PS/2 Generic Mouse");
     info.set_phys(b"isa0060/serio1/input0");
-    key_bitmap(&mut info);
-    for code in [0x00u16, 0x01, 0x08] {
+    for code in [button::LEFT, button::RIGHT, button::MIDDLE] {
+        let index = usize::from(code / 8);
+        if let Some(byte) = info.key_bits.get_mut(index) {
+            *byte |= 1 << (code % 8);
+        }
+    }
+    info.key_bits_len = KEY_BITS_BYTES;
+    for code in [rel::X, rel::Y, rel::WHEEL] {
         let index = usize::from(code / 8);
         if let Some(byte) = info.rel_bits.get_mut(index) {
             *byte |= 1 << (code % 8);
@@ -180,6 +179,6 @@ fn mouse_info() -> InputInfo {
     info.rel_bits_len = 8;
     info.ids = ids(0x11, 0x0002, 0x0001, 0x0000);
     info.rebuild_ev_bits();
-    info.ev_bits_len = EV_BITS_BYTES;
+    info.ev_bits_len = EVENT_BITS_BYTES;
     info
 }

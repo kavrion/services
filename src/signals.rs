@@ -3,9 +3,9 @@
 //!
 //! Codes `1..=64` identify service-internal notifications queued in a 64-bit
 //! pending mask (event `n` is bit `n - 1`) and delivered when a process is
-//! about to return to ring 3. These are not Linux signal numbers: the ABI
-//! adapter translates its userspace signal numbers and action flags into these
-//! neutral codes and back.
+//! about to return to ring 3. They are not the wire signal numbers of any ABI
+//! personality: the ABI adapter translates its userspace signal numbers and
+//! action flags into these neutral codes and back.
 //!
 //! The service models `DEFAULT_ACTION`, `IGNORE_ACTION` and a user handler
 //! with restorer; the per-process action table lives in [`crate::process`].
@@ -98,8 +98,8 @@ pub const IGNORE_ACTION: u64 = 1;
 
 /// Service-internal action flags with compact bit positions.
 pub mod action {
-    pub const NO_CLD_STOP: u64 = 1 << 0;
-    pub const NO_CLD_WAIT: u64 = 1 << 1;
+    pub const NO_CHILD_STOP: u64 = 1 << 0;
+    pub const NO_CHILD_WAIT: u64 = 1 << 1;
     pub const DETAILED_INFO: u64 = 1 << 2;
     pub const RESTORER: u64 = 1 << 3;
     pub const ON_STACK: u64 = 1 << 4;
@@ -116,7 +116,7 @@ pub enum MaskOperation {
     Set,
 }
 
-/// Neutral POSIX-timer notification target.
+/// Neutral per-process timer notification target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerNotification {
     /// Deliver `signal` to the owning thread group.
@@ -129,7 +129,7 @@ pub enum TimerNotification {
     ThreadId { signal: u64, tid: i32 },
 }
 
-/// Decoded request for creating a POSIX timer.
+/// Decoded request for creating a per-process timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerCreateRequest {
     pub clockid: u64,
@@ -137,14 +137,23 @@ pub struct TimerCreateRequest {
     pub notification: TimerNotification,
 }
 
-/// Internal `siginfo` code of a userspace-generated notification.
-pub const SIGNAL_CODE_USER: i32 = 0;
-/// Internal `siginfo` code for queued notifications.
-pub const SIGNAL_CODE_QUEUE: i32 = -1;
-/// Internal `siginfo` code for a POSIX timer expiration.
-pub const SIGNAL_CODE_TIMER: i32 = -2;
-/// Internal `siginfo` code reserved for thread-directed kills.
-pub const SIGNAL_CODE_TKILL: i32 = -6;
+/// Neutral origin of a queued signal notification.
+///
+/// Services only distinguish the origins they generate or act on. ABI
+/// personalities map these variants to and from their own wire detail codes
+/// and may carry an opaque code for explicit queued sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignalOrigin {
+    /// Plain user-space signal send.
+    #[default]
+    User,
+    /// Explicit queued notification with an ABI-defined opaque code.
+    Queued(i32),
+    /// Per-process timer expiration.
+    Timer,
+    /// Thread-directed notification.
+    ThreadDirected,
+}
 
 /// Disposition of an event after combining the action with the default table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,9 +232,11 @@ pub const fn sanitize_blocked(mask: u64) -> u64 {
 
 static MISSING_RESTORER_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Kernel view of `struct sigaction` on x86_64.
+/// Kernel view of one signal action.
 ///
-/// `handler`, `flags`, `restorer` and `mask` map to offsets 0, 8, 16 and 24.
+/// The service stores the neutral handler, compact action flags, optional
+/// return trampoline and mask; the ABI personality encodes any userspace
+/// `sigaction` layout and flag numbers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SigAction {

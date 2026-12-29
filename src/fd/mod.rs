@@ -56,6 +56,7 @@ mod pidfd;
 mod pipe;
 mod poll;
 mod range;
+mod readiness;
 mod signalfd;
 mod socket;
 mod table;
@@ -72,10 +73,9 @@ pub use dma_buf::{DmaBufObject, fd_dma_buf_get_active, fd_dma_buf_install_active
 pub use dma_buf::{fd_dma_buf_get, fd_dma_buf_install, fd_is_dma_buf};
 pub use dup::{fd_dup, fd_dup_from, fd_dup2, fd_dup3};
 pub use epoll::{
-    EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EpollEvent, EpollState, MAX_EPOLL_EVENTS,
-    fd_epoll_create, fd_epoll_ctl, fd_epoll_state,
+    DEFAULT_EPOLL_LIMIT, EpollState, epoll_collect, epoll_limit, fd_epoll_create, fd_epoll_ctl,
+    fd_epoll_state, note_activity, set_epoll_limit, validate_epoll_count,
 };
-pub use epoll::{epoll_collect, note_activity};
 pub use eventfd::{
     EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, Eventfd, fd_eventfd, fd_eventfd_object,
 };
@@ -113,8 +113,12 @@ pub use ops::{
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
-pub use poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, fd_poll};
+pub use poll::{
+    SpecialPollProvider, clear_special_poll_provider, fd_poll, fd_readiness,
+    set_special_poll_provider,
+};
 pub use range::{close_range as fd_close_range, set_cloexec_range as fd_set_cloexec_range};
+pub use readiness::{EpollOp, Interest, Readiness};
 pub use signalfd::{
     QueuedSiginfo, Signalfd, SignalfdEvent, SignalfdEventEncode, SignalfdEventSize,
     encode_signalfd_event, fd_signalfd, fd_signalfd_object, fd_signalfd_update,

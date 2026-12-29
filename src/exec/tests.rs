@@ -1,5 +1,13 @@
 //! Host tests for `execve` path resolution, image selection and VFS roots.
 
+use alloc::string::String;
+
+use kavrion_abi::flags::OpenFlags;
+use kavrion_abi::types::Mode;
+use kernel_fs::vfs::File;
+
+use super::file::read_executable_with_limit;
+use super::test_support;
 use super::test_support::{build_image, segment};
 use super::*;
 use kernel_core::arch::x86_64::syscall::USER_BASE;
@@ -197,6 +205,8 @@ fn vfs_executable_reads_regular_files_and_rejects_placeholders() {
 
 #[test]
 fn executable_with_trailing_debug_data_reads_only_the_loaded_prefix() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let _guard = crate::vfs::TEST_LOCK.lock();
     crate::vfs::init().unwrap();
     let _ = crate::vfs::rmdir("/f6-exec-prefix");
@@ -236,6 +246,8 @@ fn executable_with_trailing_debug_data_reads_only_the_loaded_prefix() {
 
 #[test]
 fn interpreter_path_is_resolved_inside_the_logical_root() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
     let _guard = crate::vfs::TEST_LOCK.lock();
     crate::vfs::init().unwrap();
     for directory in ["/f6-root", "/f6-root/lib64"] {
@@ -249,8 +261,10 @@ fn interpreter_path_is_resolved_inside_the_logical_root() {
     );
     write_vfs_file("/f6-root/lib64/ld-test.so", &image);
 
-    let (loaded, plan) = load_interpreter_in_root("/f6-root", "/", "/lib64/ld-test.so").unwrap();
+    let (loaded, info, plan) =
+        load_interpreter_in_root("/f6-root", "/", "/lib64/ld-test.so").unwrap();
     assert_eq!(loaded, image);
+    assert_eq!(info.kind, image::ImageKind::PositionIndependent);
     assert_eq!(plan.bias, USER_HIGH_BASE);
     assert_eq!(plan.entry, USER_HIGH_BASE);
 
@@ -357,4 +371,68 @@ fn logical_root_paths_map_back_to_the_root_view() {
         crate::vfs::root_relative_global("/", "").unwrap_err(),
         KernelError::InvalidArgument
     );
+}
+
+fn sample_script_hook(
+    data: &[u8],
+    script: &str,
+    fs_root: &str,
+    argv: &[String],
+    depth: u8,
+) -> KernelResult<Option<(String, Vec<String>)>> {
+    if !data.starts_with(b"#!") {
+        return Ok(None);
+    }
+    assert_eq!(depth, 0);
+    assert_eq!(fs_root, "/");
+    assert_eq!(script, "/script");
+    assert_eq!(argv.first().map(String::as_str), Some("script"));
+    Ok(Some((
+        String::from("/bin/sh"),
+        vec![String::from("/bin/sh"), String::from("/script")],
+    )))
+}
+
+#[test]
+fn script_invocation_uses_the_registered_abi_hook_only() {
+    clear_script_invocation_hook();
+    assert!(!script_invocation_hook_registered());
+    let argv = [String::from("script")];
+    assert_eq!(
+        script_invocation(b"#!/bin/sh\n", "/script", "/", &argv, 0),
+        Ok(None)
+    );
+
+    set_script_invocation_hook(sample_script_hook);
+    assert!(script_invocation_hook_registered());
+    assert_eq!(
+        script_invocation(b"#!/bin/sh\n", "/script", "/", &argv, 0),
+        Ok(Some((
+            String::from("/bin/sh"),
+            vec![String::from("/bin/sh"), String::from("/script")]
+        )))
+    );
+    assert_eq!(
+        script_invocation(b"\x7fELF", "/script", "/", &argv, 0),
+        Ok(None)
+    );
+
+    clear_script_invocation_hook();
+    assert!(!script_invocation_hook_registered());
+}
+
+#[test]
+fn native_profile_without_hooks_does_not_interpret_images() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::clear_exec_hooks();
+    assert!(!exec_hooks_registered());
+    assert_eq!(
+        image::parse_image_required(b"\x7fELF"),
+        Err(KernelError::NotSupported)
+    );
+    assert_eq!(
+        stack::profile_for(stack::StackKind::Dynamic).unwrap_err(),
+        KernelError::NotSupported
+    );
+    test_support::install_image_hooks();
 }

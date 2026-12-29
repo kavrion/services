@@ -20,7 +20,8 @@ use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs};
 pub struct Metadata {
     /// Non-zero filesystem/device identifier used to populate `st_dev`.
     pub dev: u64,
-    /// Linux `dev_t` major/minor encoding for `st_rdev` on device nodes.
+    /// Opaque device identifier for `st_rdev` on device nodes; the active ABI
+    /// personality owns its major/minor layout.
     pub rdev: u64,
     pub ino: u64,
     pub mode: u32,
@@ -191,9 +192,10 @@ fn devfs_console_read(buffer: &mut [u8]) -> usize {
 }
 
 fn setup() -> KernelResult<()> {
-    // Install the live procfs backend before the mount target exists; a later
-    // `mount -t proc` then serves kernel state instead of the static fallback.
-    crate::proc_backend::install();
+    // Only neutral storage is mounted at boot. Linux virtual views (`/proc`,
+    // `/sys`, `/dev/pts`, cgroup2) are attached on demand through the VFS
+    // hooks installed by the active ABI personality; the directories below are
+    // plain tmpfs mount-point placeholders.
     // Keep the demo/initramfs root at 0755; only mounts without an explicit
     // mode use the sticky tmpfs default (for example /dev/shm).
     let tmpfs = Tmpfs::with_mount_data("mode=0755")?;

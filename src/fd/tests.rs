@@ -856,7 +856,10 @@ fn tcp_socket_descriptor_stat_and_io_without_stack() {
         Some(KernelError::InvalidArgument)
     );
     assert_eq!(fd_access(PARENT, fd), Some((false, false)));
-    assert_eq!(fd_poll(PARENT, fd, POLLIN | POLLOUT), 0);
+    assert_eq!(
+        fd_poll(PARENT, fd, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::NONE
+    );
     assert_eq!(
         fd_read(PARENT, fd, &mut [0u8; 4]).unwrap_err(),
         KernelError::NetworkDown
@@ -931,7 +934,10 @@ fn socket_descriptor_stat_io_and_poll_without_stack() {
         Some(KernelError::InvalidArgument)
     );
     assert_eq!(fd_access(PARENT, fd), Some((false, false)));
-    assert_eq!(fd_poll(PARENT, fd, POLLIN | POLLOUT), 0);
+    assert_eq!(
+        fd_poll(PARENT, fd, Readiness::READABLE | Readiness::WRITABLE),
+        Readiness::NONE
+    );
 
     // Cerrar libera el puerto (aunque no hubiera pila) y reutiliza el slot.
     fd_close(PARENT, fd).unwrap();

@@ -14,10 +14,10 @@ use kernel_fs::vfs::{
 
 /// Convert the running process credentials into the `kernel-fs` DAC view.
 ///
-/// The filesystem IDs come from `fsuid`/`fsgid`, matching Linux VFS checks,
-/// and the effective capability mask folds in the `euid == 0` root shortcut
-/// (unless `SECBIT_NOROOT` is set) so `kernel-fs` sees the same capabilities
-/// as `Credentials::has_cap_effective`.
+/// The filesystem IDs come from the current filesystem user/group IDs, and
+/// the effective capability mask folds in the root-user shortcut (unless the
+/// no-root policy bit is set) so `kernel-fs` sees the same capabilities as
+/// `Credentials::has_cap_effective`.
 pub fn current_fs_credentials() -> FsCredentials {
     let creds = crate::process::current_credentials_or_root();
     let mut capabilities = 0u64;
@@ -35,7 +35,7 @@ pub fn has_effective_cap(cap: u32) -> bool {
     crate::process::current_credentials_or_root().has_cap_effective(cap)
 }
 
-/// Require an effective capability, returning `EPERM` otherwise.
+/// Require an effective capability, returning `NotPermitted` otherwise.
 pub fn require_cap(cap: u32) -> KernelResult<()> {
     if has_effective_cap(cap) {
         Ok(())
@@ -49,7 +49,7 @@ pub fn require_sys_admin() -> KernelResult<()> {
     require_cap(SYS_ADMIN)
 }
 
-/// Filesystem ids assigned to newly created inodes (`fsuid`/`fsgid`).
+/// Filesystem IDs assigned to newly created inodes.
 pub fn new_owner_ids() -> (u32, u32) {
     let creds = crate::process::current_credentials_or_root();
     (creds.fsuid, creds.fsgid)
@@ -63,9 +63,9 @@ pub fn assign_new_owner(inode: &dyn Inode) -> KernelResult<()> {
     }
     match inode.set_owner(uid, gid) {
         Ok(()) => Ok(()),
-        // Filesystems without ownership semantics (9p with security_model=none,
-        // FAT mounts, etc.) may reject chown; creation still succeeds with the
-        // ownership reported by the server, matching Linux VFS behaviour.
+        // Filesystems without ownership semantics (for example a 9p export
+        // with no ownership or a FAT mount) may reject owner updates; creation
+        // still succeeds with the ownership reported by the filesystem.
         Err(
             KernelError::NotPermitted
             | KernelError::OperationNotSupported
@@ -87,13 +87,13 @@ pub fn check_truncate(inode: &dyn Inode) -> KernelResult<()> {
     InodeMeta::from_inode(inode).check_truncate(&creds)
 }
 
-/// Check `access(2)` mode bits on an inode with explicit credentials.
+/// Check access mode bits on an inode with explicit credentials.
 pub fn check_access_with(inode: &dyn Inode, mode: u32, creds: &FsCredentials) -> KernelResult<()> {
     let wanted = mode & 0o7;
     InodeMeta::from_inode(inode).check_access(creds, AccessMode(wanted))
 }
 
-/// Check `access(2)` mode bits on an inode with the running credentials.
+/// Check access mode bits on an inode with the running credentials.
 pub fn check_access(inode: &dyn Inode, mode: u32) -> KernelResult<()> {
     let creds = current_fs_credentials();
     check_access_with(inode, mode, &creds)
@@ -130,8 +130,8 @@ pub fn check_rename_entry(
     Ok(())
 }
 
-/// `chmod`/`fchmod`: the inode owner or a process with `FOWNER` may change
-/// permission bits.
+/// Mode change permission check: the inode owner or a process with `FOWNER`
+/// may change permission bits.
 pub fn check_chmod(inode: &dyn Inode) -> KernelResult<()> {
     let creds = crate::process::current_credentials_or_root();
     if creds.fsuid == inode.uid() || creds.has_cap_effective(FOWNER) {
@@ -141,7 +141,7 @@ pub fn check_chmod(inode: &dyn Inode) -> KernelResult<()> {
     }
 }
 
-/// `chown` family permission check.
+/// Ownership change permission check.
 ///
 /// A caller must be the inode owner or hold `FOWNER`/`CHOWN` to change
 /// ownership at all. Changing the user ID requires `CHOWN`. Changing the

@@ -5,7 +5,8 @@
 //! 1. [`backend`] defines the [`DrmBackendOps`] seam, the memory fallback and
 //!    the shared dumb-buffer/framebuffer bookkeeping.
 //! 2. [`file`] holds per-open handle ownership and implements [`CharDevice`].
-//! 3. [`ioctl`] validates user pointers and dispatches the supported uAPI.
+//! 3. [`file`] delegates raw ioctls to the ABI personality hook, which parses
+//!    the Linux uAPI and calls the typed operations.
 //! 4. [`init`] probes the modern virtio-gpu device, selects virtio-gpu or the
 //!    memory backend and publishes `dri/card0` in devtmpfs.
 //!
@@ -22,7 +23,6 @@ pub mod backend;
 mod dma_buf;
 pub mod events;
 pub mod file;
-pub mod ioctl;
 mod memory;
 pub mod props;
 mod sysfs_hooks;
@@ -39,20 +39,20 @@ use kernel_fs::devfs;
 use kernel_gfx::drm::DrmError;
 
 use backend::{BackendKind, DrmBackend, DrmBackendOps};
-use file::DrmNode;
+use file::{DrmFile, DrmNode};
 #[cfg(any(test, not(feature = "test-support")))]
 use virtio::VirtioGpuBackend;
 
 /// Devtmpfs path published by [`init`].
-pub const DRM_CARD_PATH: &str = "/dev/dri/card0";
+pub const CARD_DEVICE_PATH: &str = "/dev/dri/card0";
 /// Devtmpfs render-node path published by [`init`].
-pub const DRM_RENDER_PATH: &str = "/dev/dri/renderD128";
+pub const RENDER_DEVICE_PATH: &str = "/dev/dri/renderD128";
 /// DRM major used by `card0`/`renderD128` (Linux `drm` major).
-pub const DRM_MAJOR: u32 = 226;
+pub const CARD_MAJOR: u32 = 226;
 /// `card0` minor.
-pub const DRM_MINOR: u32 = 0;
+pub const CARD_MINOR: u32 = 0;
 /// First render-node minor (`128` for `renderD128`).
-pub const DRM_RENDER_MINOR: u32 = 128;
+pub const RENDER_MINOR: u32 = 128;
 
 /// Publish `/dev/dri/card0` behind the selected backend.
 ///
@@ -66,10 +66,10 @@ pub fn init() -> KernelResult<()> {
     let backend = select_backend();
     log_kind(backend.kind());
     let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(Arc::clone(&backend)));
-    devfs::register_char_device("dri/card0", DRM_MAJOR, DRM_MINOR, node)?;
+    devfs::register_char_device("dri/card0", CARD_MAJOR, CARD_MINOR, node)?;
     let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(Arc::clone(&backend)));
     if let Err(error) =
-        devfs::register_char_device("dri/renderD128", DRM_MAJOR, DRM_RENDER_MINOR, render)
+        devfs::register_char_device("dri/renderD128", CARD_MAJOR, RENDER_MINOR, render)
     {
         let _ = devfs::unregister_char_device("dri/card0");
         return Err(error);
@@ -155,6 +155,31 @@ fn log_kind(kind: BackendKind) {
     {
         let _ = kind.name();
     }
+}
+
+/// Handler for raw ABI ioctl requests on a DRM file description.
+pub type DrmIoctlHook = fn(&DrmFile, u32, u64) -> KernelResult<i64>;
+
+static IOCTL_HOOK: kernel_core::sync::SpinLock<Option<DrmIoctlHook>> =
+    kernel_core::sync::SpinLock::new(None);
+
+/// Install the ABI DRM ioctl dispatcher.
+pub fn set_ioctl_hook(hook: DrmIoctlHook) {
+    *IOCTL_HOOK.lock() = Some(hook);
+}
+
+/// Clear the installed DRM ioctl dispatcher (host tests).
+pub fn clear_ioctl_hook() {
+    *IOCTL_HOOK.lock() = None;
+}
+
+/// Whether a DRM ioctl dispatcher is installed.
+pub fn ioctl_hook_installed() -> bool {
+    IOCTL_HOOK.lock().is_some()
+}
+
+pub(crate) fn ioctl_hook() -> Option<DrmIoctlHook> {
+    *IOCTL_HOOK.lock()
 }
 
 /// Translate the kernel-gfx DRM error into the kernel error vocabulary.

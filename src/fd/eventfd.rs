@@ -180,7 +180,7 @@ pub fn fd_eventfd_object(slot: usize, fd: u64) -> Option<Arc<Eventfd>> {
 mod tests {
     use super::*;
     use crate::fd::{
-        EPOLL_CTL_ADD, POLLIN, POLLOUT, fd_close, fd_close_all, fd_dup, fd_epoll_create,
+        EpollOp, Interest, Readiness, fd_close, fd_close_all, fd_dup, fd_epoll_create,
         fd_epoll_ctl, fd_epoll_state, fd_init, fd_poll, fd_read, fd_set_status_flags,
         fd_status_flags, fd_write,
     };
@@ -315,29 +315,35 @@ mod tests {
         setup();
 
         let fd = fd_eventfd(SLOT, 0, EFD_NONBLOCK).unwrap();
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
-        assert_eq!(fd_poll(SLOT, fd, POLLOUT), POLLOUT);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::WRITABLE), Readiness::WRITABLE);
 
         let epfd = fd_epoll_create(SLOT, false).unwrap();
         let state = fd_epoll_state(SLOT, epfd).unwrap();
-        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, fd, POLLIN as u32, 0x77).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EpollOp::Add, fd, Interest::READABLE, 0x77).unwrap();
         assert!(crate::fd::epoll_collect(SLOT, &state, 8).is_empty());
 
         write_value(fd, 1);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), POLLIN | POLLOUT);
+        assert_eq!(
+            fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+            Readiness::READABLE | Readiness::WRITABLE
+        );
         let ready = crate::fd::epoll_collect(SLOT, &state, 8);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0], (POLLIN as u32, 0x77));
+        assert_eq!(ready[0], (Readiness::READABLE, 0x77));
 
         assert_eq!(read_value(fd), 1);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
         assert!(crate::fd::epoll_collect(SLOT, &state, 8).is_empty());
 
         // A full counter is readable but no longer writable.
         fd_close(SLOT, fd).unwrap();
         let full = fd_eventfd(SLOT, u64::MAX - 1, 0).unwrap();
-        assert_eq!(fd_poll(SLOT, full, POLLIN), POLLIN);
-        assert_eq!(fd_poll(SLOT, full, POLLOUT), 0);
+        assert_eq!(
+            fd_poll(SLOT, full, Readiness::READABLE),
+            Readiness::READABLE
+        );
+        assert_eq!(fd_poll(SLOT, full, Readiness::WRITABLE), Readiness::NONE);
 
         fd_close(SLOT, full).unwrap();
         fd_close(SLOT, epfd).unwrap();

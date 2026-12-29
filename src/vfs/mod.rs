@@ -21,7 +21,7 @@
 //! - [`path`] resolves paths, devtmpfs virtual links and inode identities;
 //! - [`mutate`] implements local namespace and metadata mutations;
 //! - [`permissions`] maps process credentials to `kernel-fs` DAC checks;
-//! - [`security`] stores `security.capability` and namespace-magic entries.
+//! - [`security`] stores managed privilege xattrs and namespace-magic entries.
 
 mod backing;
 mod mount;
@@ -48,16 +48,18 @@ pub use crate::fd::{
 };
 
 pub use mutate::{
-    access_path, access_path_mode, chmod, chmod_nofollow, chown, create_socket_node, lchown, link,
-    mkdir, mknod, rename, rmdir, set_times, set_times_nofollow, symlink, truncate_path, unlink,
+    access_path, access_path_mode, chmod, chmod_nofollow, chown, chown_nofollow,
+    create_socket_node, link, mkdir, mknod, rename, rmdir, set_times, set_times_nofollow, symlink,
+    truncate_path, unlink,
 };
 pub use path::readlink_inode;
 pub use path::{inode_at, lstat_path, readlink, stat_path};
 pub use state::{Metadata, init, is_detached_mount_path, mount_generation};
 
 pub use mount::{
-    mount, mount_9p, mount_ext4, mount_ext4_disk, mount_persistent_overlay, mount_table,
-    mount_table_try, mount_with_data, umount, umount_with_flags,
+    MountRequest, UmountRequest, mount, mount_9p, mount_ext4, mount_ext4_disk,
+    mount_persistent_overlay, mount_table, mount_table_try, mount_with_data, mount_with_request,
+    umount, umount_with_request,
 };
 
 pub use mount::{
@@ -71,15 +73,10 @@ pub use namespace::{
 #[cfg(any(test, feature = "test-support"))]
 pub use namespace::{namespace_id_for_slot, reset_namespaces};
 
+#[cfg(test)]
+pub use mount::block_device_from_source;
 pub use mount::mount_flags_from_attr;
-#[cfg(test)]
-pub use mount::mount_flags_from_ms;
 pub use mount::mount_id_of_path;
-#[cfg(test)]
-pub use mount::{
-    MNT_DETACH, MNT_FORCE, MS_BIND, MS_MOVE, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_RDONLY,
-    MS_REC, MS_REMOUNT, MS_SHARED, MS_SLAVE, MS_UNBINDABLE, block_device_from_source,
-};
 pub use mount::{
     attach_detached_mount, move_detached_mount, move_mount_path, remove_detached_mount,
     set_mount_flags,
@@ -96,9 +93,9 @@ pub use permissions::{
     check_chown as check_chown_inode,
 };
 pub use security::{
-    NamespaceTarget, SECURITY_CAPABILITY, extend_xattr_list, namespace_magic_link,
-    namespace_magic_meta, namespace_magic_ref, read_capability_inode, remove_capability,
-    require_setfcap, store_capability, stored_capability,
+    NamespaceTarget, extend_managed_xattr_list, namespace_magic_link, namespace_magic_meta,
+    namespace_magic_ref, read_managed_xattr, remove_managed_xattr, require_setfcap,
+    store_managed_xattr, stored_managed_xattr,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use state::TEST_LOCK;

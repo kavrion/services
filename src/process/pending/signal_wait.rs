@@ -16,7 +16,7 @@ use crate::fd::QueuedSiginfo;
 use crate::process::complete_slot_result;
 use crate::process::signal::{pending_deliverable, take_pending_signal_in};
 use crate::process::table::ProcessTable;
-use crate::signals::SIGNAL_CODE_USER;
+use crate::signals::SignalOrigin;
 
 use super::PendingOutcome;
 
@@ -24,7 +24,7 @@ use super::PendingOutcome;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignalWaitInfo {
     pub signal: u64,
-    pub code: i32,
+    pub origin: SignalOrigin,
     pub pid: u32,
     pub uid: u32,
     pub value: u64,
@@ -66,21 +66,21 @@ pub fn write_signal_wait_info(root: Frame, info_ptr: u64, info: Option<SignalWai
 
 /// Build the neutral payload for a consumed pending signal.
 ///
-/// Signals queued through `rt_sigqueueinfo` keep their code/pid/uid/value;
-/// plain `kill`/`tgkill` report `SIGNAL_CODE_USER` with zero sender fields
-/// because the pending bitmap does not retain the sender.
+/// Explicitly queued notifications keep their origin/pid/uid/value; plain
+/// user sends report [`SignalOrigin::User`] with zero sender fields because
+/// the pending bitmap does not retain the sender.
 pub fn signal_wait_info(signal: u64, queued: Option<QueuedSiginfo>) -> SignalWaitInfo {
     match queued {
         Some(info) => SignalWaitInfo {
             signal,
-            code: info.code,
+            origin: info.origin,
             pid: info.pid,
             uid: info.uid,
             value: info.value,
         },
         None => SignalWaitInfo {
             signal,
-            code: SIGNAL_CODE_USER,
+            origin: SignalOrigin::User,
             pid: 0,
             uid: 0,
             value: 0,
@@ -90,8 +90,8 @@ pub fn signal_wait_info(signal: u64, queued: Option<QueuedSiginfo>) -> SignalWai
 
 /// Finish a woken `rt_sigtimedwait` in the target address space.
 ///
-/// Precedence matches Linux and the other pending paths: a selected pending
-/// signal is consumed and returned even if another signal is pending; an
+/// Precedence matches the other pending paths: a selected pending signal is
+/// consumed and returned even if another signal is pending; an
 /// unblocked deliverable signal outside the set interrupts with `-EINTR`; an
 /// expired timeout returns `-EAGAIN`; otherwise a spurious wake re-blocks.
 pub fn complete_signal_wait(

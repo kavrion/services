@@ -1,77 +1,60 @@
-//! evdev metadata, bitmaps and per-device state.
+//! Neutral input device metadata, bitmaps and per-device state.
 //!
-//! The structs and limits follow the x86_64 Linux evdev uAPI: word-rounded
-//! bitmaps (8 bytes for everything except `EV_KEY`, which uses 96 bytes for
-//! `KEY_MAX = 0x2ff`), `struct input_absinfo` (24 bytes) for absolute axes and
-//! a default driver version of `0x00010001`.
+//! The bitmaps are word-rounded capability sets over the internal input code
+//! space (8 bytes for most types and 96 bytes for the key/button set up to
+//! `KEY_MAX = 0x2ff`). Linux uAPI layouts and ioctl requests live in the
+//! `abi-linux` personality; this module owns only the neutral model and device
+//! state.
 
-use kernel_drivers::virtio_input::{VirtioInputDevIds, VirtioInputEvent};
+use kernel_drivers::virtio_input::VirtioInputDevIds;
+use kernel_gfx::input::{
+    BUTTON_CODE_BASE, EventType, InputEvent, KeySequence, abs as abs_code, button, key,
+    modifier_for_key, rel, terminal_key,
+};
 
-use kernel_gfx::input::{InputEvent, KeySequence};
-
-/// Size of one Linux `input_event` on x86_64.
-pub const INPUT_EVENT_BYTES: usize = 24;
-/// `EV_VERSION` reported by `EVIOCGVERSION`.
-pub const EV_VERSION: i32 = 0x0001_0001;
-/// `EV_SYN`, `EV_KEY`, `EV_REL`, `EV_ABS`, `EV_MSC`, `EV_SW`, `EV_LED`,
-/// `EV_SND`, `EV_REP`, `EV_FF`.
-pub const EV_SYN: u16 = 0x00;
-pub const EV_KEY: u16 = 0x01;
-pub const EV_REL: u16 = 0x02;
-pub const EV_ABS: u16 = 0x03;
-pub const EV_MSC: u16 = 0x04;
-pub const EV_SW: u16 = 0x05;
-pub const EV_LED: u16 = 0x11;
-pub const EV_SND: u16 = 0x12;
-pub const EV_REP: u16 = 0x14;
-pub const EV_FF: u16 = 0x15;
+/// Maximum key/button code tracked in [`InputInfo::key_bits`].
+pub const KEY_MAX: u16 = 0x2ff;
+/// Maximum absolute axis code tracked in [`InputInfo::abs_info`].
+pub const ABS_MAX: u16 = abs_code::MAX;
+/// Number of absolute axes tracked in [`InputInfo`].
+pub const ABS_CNT: usize = ABS_MAX as usize + 1;
+/// Maximum LED code.
+pub const LED_MAX: u16 = 0x0f;
+/// Maximum switch code.
+pub const SW_MAX: u16 = 0x11;
+/// Maximum sound code.
+pub const SND_MAX: u16 = 0x07;
 /// Number of FF capability code bits (`FF_MAX = 0x7f`, word-rounded).
 pub const FF_BITS_BYTES: usize = 16;
-/// Maximum FF effect slots kept per device.
+/// Maximum force-feedback effect slots kept per device.
 pub const FF_MAX_EFFECTS: usize = 4;
-/// Size of Linux `struct ff_effect` on x86_64.
-pub const FF_EFFECT_BYTES: usize = 48;
 /// Multitouch slot count.
 pub const MT_SLOTS: usize = 10;
 /// First and last `ABS_MT_*` codes tracked per slot.
-pub const MT_FIRST: u16 = 0x2f;
-pub const MT_LAST: u16 = 0x3d;
+pub const MT_FIRST: u16 = abs_code::MT_FIRST;
+pub const MT_LAST: u16 = abs_code::MT_LAST;
 /// Number of `ABS_MT_*` codes (`ABS_MT_SLOT` plus axis values).
 pub const MT_CODES: usize = (MT_LAST - MT_FIRST + 1) as usize;
 /// `ABS_MT_SLOT` code.
-pub const ABS_MT_SLOT: u16 = 0x2f;
-/// `KEY_MAX` (`0x2ff`).
-pub const KEY_MAX: u16 = 0x2ff;
-/// `ABS_MAX` (`0x3f`).
-pub const ABS_MAX: u16 = 0x3f;
-/// Number of absolute axes tracked in [`InputInfo`].
-pub const ABS_CNT: usize = ABS_MAX as usize + 1;
-/// `LED_MAX`.
-pub const LED_MAX: u16 = 0x0f;
-/// `SW_MAX`.
-pub const SW_MAX: u16 = 0x11;
-/// `SND_MAX`.
-pub const SND_MAX: u16 = 0x07;
-/// `EV_MAX`.
-pub const EV_MAX: u16 = 0x1f;
+pub const ABS_MT_SLOT: u16 = abs_code::MT_SLOT;
 
-/// `EV_BITS` bitmap bytes (word-rounded on x86_64).
-pub const EV_BITS_BYTES: usize = 8;
-/// `KEY_BITS` bitmap bytes (`BITS_TO_LONGS(0x2ff) * 8`).
+/// Event-type capability bitmap bytes (word-rounded).
+pub const EVENT_BITS_BYTES: usize = 8;
+/// Key/button bitmap bytes (`BITS_TO_LONGS(0x2ff) * 8`).
 pub const KEY_BITS_BYTES: usize = 96;
-/// `REL_BITS` bitmap bytes (word-rounded).
+/// Relative-axis bitmap bytes.
 pub const REL_BITS_BYTES: usize = 8;
-/// `ABS_BITS` bitmap bytes.
+/// Absolute-axis bitmap bytes.
 pub const ABS_BITS_BYTES: usize = 8;
-/// `MSC_BITS` bitmap bytes.
+/// Misc bitmap bytes.
 pub const MSC_BITS_BYTES: usize = 8;
-/// `SW_BITS` bitmap bytes.
+/// Switch bitmap bytes.
 pub const SW_BITS_BYTES: usize = 8;
-/// `LED_BITS` bitmap bytes.
+/// LED bitmap bytes.
 pub const LED_BITS_BYTES: usize = 8;
-/// `SND_BITS` bitmap bytes.
+/// Sound bitmap bytes.
 pub const SND_BITS_BYTES: usize = 8;
-/// `INPUT_PROP_BITS` bitmap bytes.
+/// Input property bitmap bytes.
 pub const PROP_BITS_BYTES: usize = 8;
 /// Maximum string payload accepted from configuration.
 pub const MAX_NAME_BYTES: usize = 128;
@@ -79,27 +62,10 @@ pub const MAX_NAME_BYTES: usize = 128;
 pub const MAX_PHYS_BYTES: usize = 64;
 /// Maximum unique-id string bytes.
 pub const MAX_UNIQ_BYTES: usize = 64;
-/// Maximum user buffer processed for string ioctls.
-pub const STRING_IOCTL_MAX: usize = 256;
-/// First keyboard key code (`KEY_ESC`); standard keys live below `0x100`.
-const KEY_ESC: u16 = 0x01;
-/// Last standard keyboard key considered for classification (`KEY_MAX` of the
-/// classic PC keyboard range).
+/// Last standard keyboard key considered for classification.
 const KEY_LAST: u16 = 0x7f;
-/// `BTN_LEFT`/`BTN_MOUSE`, the primary pointer button.
-const BTN_LEFT: u16 = 0x110;
-/// `BTN_TOUCH`, present on tablets and touchpads.
-const BTN_TOUCH: u16 = 0x14a;
-/// `REL_X`.
-const REL_X: u16 = 0x00;
-/// `REL_Y`.
-const REL_Y: u16 = 0x01;
-/// `ABS_X`.
-const ABS_X: u16 = 0x00;
-/// `ABS_Y`.
-const ABS_Y: u16 = 0x01;
 
-/// Coarse evdev class used to pick the primary keyboard and pointer nodes.
+/// Coarse input class used to pick the primary keyboard and pointer nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputClass {
     Keyboard,
@@ -107,10 +73,9 @@ pub enum InputClass {
     Other,
 }
 
-/// Linux `struct input_absinfo` (24 bytes).
-#[repr(C)]
+/// Neutral absolute axis information.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InputAbsInfo {
+pub struct AbsInfo {
     pub value: i32,
     pub minimum: i32,
     pub maximum: i32,
@@ -119,7 +84,7 @@ pub struct InputAbsInfo {
     pub resolution: i32,
 }
 
-impl InputAbsInfo {
+impl AbsInfo {
     pub const ZERO: Self = Self {
         value: 0,
         minimum: 0,
@@ -131,6 +96,7 @@ impl InputAbsInfo {
 }
 
 /// Validated device metadata read from the backend.
+#[derive(Clone)]
 pub struct InputInfo {
     pub name: [u8; MAX_NAME_BYTES],
     pub name_len: usize,
@@ -138,7 +104,7 @@ pub struct InputInfo {
     pub phys_len: usize,
     pub uniq: [u8; MAX_UNIQ_BYTES],
     pub uniq_len: usize,
-    pub ev_bits: [u8; EV_BITS_BYTES],
+    pub ev_bits: [u8; EVENT_BITS_BYTES],
     pub ev_bits_len: usize,
     pub prop_bits: [u8; PROP_BITS_BYTES],
     pub prop_bits_len: usize,
@@ -158,7 +124,7 @@ pub struct InputInfo {
     pub snd_bits_len: usize,
     pub ff_bits: [u8; FF_BITS_BYTES],
     pub ff_bits_len: usize,
-    pub abs_info: [InputAbsInfo; ABS_CNT],
+    pub abs_info: [AbsInfo; ABS_CNT],
     pub ids: VirtioInputDevIds,
 }
 
@@ -177,7 +143,7 @@ impl InputInfo {
             phys_len: 0,
             uniq: [0; MAX_UNIQ_BYTES],
             uniq_len: 0,
-            ev_bits: [0; EV_BITS_BYTES],
+            ev_bits: [0; EVENT_BITS_BYTES],
             ev_bits_len: 0,
             prop_bits: [0; PROP_BITS_BYTES],
             prop_bits_len: 0,
@@ -197,7 +163,7 @@ impl InputInfo {
             snd_bits_len: 0,
             ff_bits: [0; FF_BITS_BYTES],
             ff_bits_len: 0,
-            abs_info: [InputAbsInfo::ZERO; ABS_CNT],
+            abs_info: [AbsInfo::ZERO; ABS_CNT],
             ids: VirtioInputDevIds::default(),
         }
     }
@@ -230,12 +196,13 @@ impl InputInfo {
             .is_some_and(|byte| byte & (1 << (axis % 8)) != 0)
     }
 
-    /// Whether event type `event_type` is advertised in `EV_BITS`.
-    pub fn supports_ev(&self, event_type: u16) -> bool {
-        let index = usize::from(event_type / 8);
+    /// Whether neutral event kind `kind` is advertised in the type bitmap.
+    pub fn supports_kind(&self, kind: EventType) -> bool {
+        let code = kind.as_u16();
+        let index = usize::from(code / 8);
         self.ev_bits
             .get(index)
-            .is_some_and(|byte| byte & (1 << (event_type % 8)) != 0)
+            .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
     }
 
     /// Whether key/button code `code` is advertised in `KEY_BITS`.
@@ -256,22 +223,23 @@ impl InputInfo {
 
     /// Whether this device exposes standard keyboard keys.
     pub fn has_keyboard_keys(&self) -> bool {
-        self.supports_ev(EV_KEY) && (KEY_ESC..=KEY_LAST).any(|code| self.supports_key(code))
+        self.supports_kind(EventType::Key)
+            && (key::ESC..=KEY_LAST).any(|code| self.supports_key(code))
     }
 
     /// Whether this device exposes pointer axes or buttons.
     pub fn is_pointer(&self) -> bool {
-        let buttons = self.supports_ev(EV_KEY)
-            && (self.supports_key(BTN_LEFT) || self.supports_key(BTN_TOUCH));
-        let axes = (self.supports_ev(EV_REL)
-            && (self.supports_rel(REL_X) || self.supports_rel(REL_Y)))
-            || (self.supports_ev(EV_ABS)
-                && (self.supports_abs(usize::from(ABS_X))
-                    || self.supports_abs(usize::from(ABS_Y))));
+        let buttons = self.supports_kind(EventType::Key)
+            && (self.supports_key(button::LEFT) || self.supports_key(button::TOUCH));
+        let axes = (self.supports_kind(EventType::Rel)
+            && (self.supports_rel(rel::X) || self.supports_rel(rel::Y)))
+            || (self.supports_kind(EventType::Abs)
+                && (self.supports_abs(usize::from(abs_code::X))
+                    || self.supports_abs(usize::from(abs_code::Y))));
         buttons || axes
     }
 
-    /// Classify the device from its evdev capability bitmaps.
+    /// Classify the device from its capability bitmaps.
     pub fn classify(&self) -> InputClass {
         if self.has_keyboard_keys() {
             InputClass::Keyboard
@@ -282,40 +250,58 @@ impl InputInfo {
         }
     }
 
-    /// Rebuild the `EV_BITS` type bitmap from the per-type bitmaps.
+    /// Capability bitmap for a neutral event kind, with its advertised length.
+    pub fn bitmap_for_kind(&self, kind: EventType) -> Option<(&[u8], usize)> {
+        match kind {
+            EventType::Syn => Some((&self.ev_bits, EVENT_BITS_BYTES)),
+            EventType::Key | EventType::Button => {
+                Some((&self.key_bits, KEY_BITS_BYTES.min(self.key_bits.len())))
+            }
+            EventType::Rel => Some((&self.rel_bits, REL_BITS_BYTES)),
+            EventType::Abs => Some((&self.abs_bits, ABS_BITS_BYTES)),
+            EventType::Msc => Some((&self.msc_bits, MSC_BITS_BYTES)),
+            EventType::Sw => Some((&self.sw_bits, SW_BITS_BYTES)),
+            EventType::Led => Some((&self.led_bits, LED_BITS_BYTES)),
+            EventType::Snd => Some((&self.snd_bits, SND_BITS_BYTES)),
+            EventType::Ff => Some((&self.ff_bits, FF_BITS_BYTES.min(self.ff_bits.len()))),
+            _ => None,
+        }
+    }
+
+    /// Rebuild the event-type bitmap from the per-type bitmaps.
     pub fn rebuild_ev_bits(&mut self) {
-        self.ev_bits = [0; EV_BITS_BYTES];
-        set_bit(&mut self.ev_bits, EV_SYN);
+        self.ev_bits = [0; EVENT_BITS_BYTES];
+        set_bit(&mut self.ev_bits, EventType::Syn.as_u16());
         if self.key_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_KEY);
+            set_bit(&mut self.ev_bits, EventType::Key.as_u16());
         }
         if self.rel_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_REL);
+            set_bit(&mut self.ev_bits, EventType::Rel.as_u16());
         }
         if self.abs_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_ABS);
+            set_bit(&mut self.ev_bits, EventType::Abs.as_u16());
         }
         if self.msc_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_MSC);
+            set_bit(&mut self.ev_bits, EventType::Msc.as_u16());
         }
         if self.sw_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_SW);
+            set_bit(&mut self.ev_bits, EventType::Sw.as_u16());
         }
         if self.led_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_LED);
+            set_bit(&mut self.ev_bits, EventType::Led.as_u16());
         }
         if self.snd_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_SND);
+            set_bit(&mut self.ev_bits, EventType::Snd.as_u16());
         }
         if self.ff_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_FF);
+            set_bit(&mut self.ev_bits, EventType::Ff.as_u16());
         }
-        // Software key repeat is implemented by evdev itself, so every device
-        // with key codes advertises EV_REP (EVIOCGREP/EVIOCSREP).
+        // Software key repeat is implemented by the input core itself, so every
+        // device with key codes advertises the repeat type.
         if self.key_bits.iter().any(|byte| *byte != 0) {
-            set_bit(&mut self.ev_bits, EV_REP);
+            set_bit(&mut self.ev_bits, EventType::Rep.as_u16());
         }
-        self.ev_bits_len = EV_BITS_BYTES;
+        self.ev_bits_len = EVENT_BITS_BYTES;
     }
 }
 
@@ -327,14 +313,14 @@ pub fn set_bit(bitmap: &mut [u8], bit: u16) {
     }
 }
 
-/// Live evdev state bitmaps and per-device protocol state.
+/// Live input state bitmaps and per-device protocol state.
 pub struct EvdevState {
     pub key: [u8; KEY_BITS_BYTES],
     pub led: [u8; LED_BITS_BYTES],
     pub sw: [u8; SW_BITS_BYTES],
     pub snd: [u8; SND_BITS_BYTES],
     pub dropped: u64,
-    /// Per-slot multitouch values for codes `0x2f..=0x3d`.
+    /// Per-slot multitouch values for codes `MT_FIRST..=MT_LAST`.
     pub mt_slots: [[i32; MT_CODES]; MT_SLOTS],
     pub mt_current: u8,
     /// Software key-repeat settings and active key.
@@ -344,13 +330,14 @@ pub struct EvdevState {
     pub repeat_next_ns: u64,
     /// Console routing modifiers (`Modifiers` bits).
     pub console_modifiers: u8,
-    /// Uploaded FF effects (opaque `ff_effect` bytes, id in bytes 2..4).
-    pub ff_effects: [[u8; FF_EFFECT_BYTES]; FF_MAX_EFFECTS],
+    /// Uploaded force-feedback effects (opaque payloads owned by the ABI
+    /// personality or a test backend).
+    pub ff_effects: [alloc::vec::Vec<u8>; FF_MAX_EFFECTS],
     pub ff_used: [bool; FF_MAX_EFFECTS],
 }
 
 impl EvdevState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             key: [0; KEY_BITS_BYTES],
             led: [0; LED_BITS_BYTES],
@@ -364,7 +351,7 @@ impl EvdevState {
             repeat_key: None,
             repeat_next_ns: 0,
             console_modifiers: 0,
-            ff_effects: [[0; FF_EFFECT_BYTES]; FF_MAX_EFFECTS],
+            ff_effects: [const { alloc::vec::Vec::new() }; FF_MAX_EFFECTS],
             ff_used: [false; FF_MAX_EFFECTS],
         }
     }
@@ -381,7 +368,7 @@ impl EvdevState {
     }
 }
 
-/// Whether `code` is an `ABS_MT_*` code tracked by `EVIOCGMTSLOTS`.
+/// Whether `code` is a multitouch axis code tracked per slot.
 pub fn is_mt_code(code: u16) -> bool {
     (MT_FIRST..=MT_LAST).contains(&code)
 }
@@ -410,77 +397,86 @@ fn set_state_bit(bitmap: &mut [u8], code: u16, pressed: bool) {
     }
 }
 
-/// Fold one device event into the reported key/LED/switch/ABS state.
+/// Fold one neutral device event into the reported key/LED/switch/ABS state.
 #[cfg(test)]
 pub fn observe_event(
-    event: &VirtioInputEvent,
+    event: &InputEvent,
     state: &mut EvdevState,
-    abs_info: &mut [InputAbsInfo; ABS_CNT],
+    abs_info: &mut [AbsInfo; ABS_CNT],
 ) {
     observe_event_at(event, state, abs_info, 0);
 }
 
-/// Fold one device event into the state with a monotonic timestamp used to
-/// arm the software key-repeat timer.
+/// Fold one neutral device event into the state with a monotonic timestamp
+/// used to arm the software key-repeat timer.
 pub fn observe_event_at(
-    event: &VirtioInputEvent,
+    event: &InputEvent,
     state: &mut EvdevState,
-    abs_info: &mut [InputAbsInfo; ABS_CNT],
+    abs_info: &mut [AbsInfo; ABS_CNT],
     now_ns: u64,
 ) {
-    match event.type_ {
-        EV_KEY => {
-            if event.code <= KEY_MAX {
-                set_state_bit(&mut state.key, event.code, event.value != 0);
+    observe_kind(event.kind, event.code, event.value, state, abs_info, now_ns);
+}
+
+fn observe_kind(
+    kind: EventType,
+    code: u16,
+    value: i32,
+    state: &mut EvdevState,
+    abs_info: &mut [AbsInfo; ABS_CNT],
+    now_ns: u64,
+) {
+    match kind {
+        EventType::Key | EventType::Button => {
+            if code <= KEY_MAX {
+                set_state_bit(&mut state.key, code, value != 0);
             }
-            match event.value {
-                1 if event.code < 0x100
-                    && kernel_gfx::input::modifier_for_key(event.code).is_none() =>
-                {
-                    state.repeat_key = Some(event.code);
-                    let delay = u64::from(state.repeat_delay_ms).saturating_mul(1_000_000);
-                    state.repeat_next_ns = now_ns.saturating_add(delay);
+            if kind == EventType::Key {
+                match value {
+                    1 if code < BUTTON_CODE_BASE && modifier_for_key(code).is_none() => {
+                        state.repeat_key = Some(code);
+                        let delay = u64::from(state.repeat_delay_ms).saturating_mul(1_000_000);
+                        state.repeat_next_ns = now_ns.saturating_add(delay);
+                    }
+                    1 | 0 if state.repeat_key == Some(code) => {
+                        state.repeat_key = None;
+                    }
+                    _ => {}
                 }
-                1 | 0 if state.repeat_key == Some(event.code) => {
-                    state.repeat_key = None;
-                }
-                _ => {}
             }
         }
-        EV_LED => {
-            if event.code <= LED_MAX {
-                set_state_bit(&mut state.led, event.code, event.value != 0);
+        EventType::Led => {
+            if code <= LED_MAX {
+                set_state_bit(&mut state.led, code, value != 0);
             }
         }
-        EV_SW => {
-            if event.code <= SW_MAX {
-                set_state_bit(&mut state.sw, event.code, event.value != 0);
+        EventType::Sw => {
+            if code <= SW_MAX {
+                set_state_bit(&mut state.sw, code, value != 0);
             }
         }
-        EV_SND => {
-            if event.code <= SND_MAX {
-                set_state_bit(&mut state.snd, event.code, event.value != 0);
+        EventType::Snd => {
+            if code <= SND_MAX {
+                set_state_bit(&mut state.snd, code, value != 0);
             }
         }
-        EV_ABS => {
-            if (event.code <= ABS_MAX)
-                && let Some(info) = abs_info.get_mut(usize::from(event.code))
+        EventType::Abs => {
+            if code <= ABS_MAX
+                && let Some(info) = abs_info.get_mut(usize::from(code))
             {
-                info.value = event.value;
+                info.value = value;
             }
-            if event.code == ABS_MT_SLOT {
-                if event.value >= 0 {
-                    state.mt_current = u8::try_from(event.value)
-                        .unwrap_or(0)
-                        .min((MT_SLOTS - 1) as u8);
+            if code == ABS_MT_SLOT {
+                if value >= 0 {
+                    state.mt_current = u8::try_from(value).unwrap_or(0).min((MT_SLOTS - 1) as u8);
                 }
-            } else if is_mt_code(event.code) {
+            } else if is_mt_code(code) {
                 let slot = usize::from(state.mt_current).min(MT_SLOTS - 1);
-                let index = usize::from(event.code - MT_FIRST);
+                let index = usize::from(code - MT_FIRST);
                 if let Some(slot_values) = state.mt_slots.get_mut(slot)
                     && let Some(entry) = slot_values.get_mut(index)
                 {
-                    *entry = event.value;
+                    *entry = value;
                 }
             }
         }
@@ -489,21 +485,21 @@ pub fn observe_event_at(
 }
 
 /// Update live LED/SND state from an output event written by userland.
-pub fn handle_output_event(event: &VirtioInputEvent, state: &mut EvdevState) -> bool {
-    match event.type_ {
-        EV_LED => {
+pub fn handle_output_event(event: &InputEvent, state: &mut EvdevState) -> bool {
+    match event.kind {
+        EventType::Led => {
             if event.code <= LED_MAX {
                 set_state_bit(&mut state.led, event.code, event.value != 0);
             }
             true
         }
-        EV_SND => {
+        EventType::Snd => {
             if event.code <= SND_MAX {
                 set_state_bit(&mut state.snd, event.code, event.value != 0);
             }
             true
         }
-        EV_SYN | EV_FF => true,
+        EventType::Syn | EventType::Ff => true,
         _ => false,
     }
 }
@@ -514,14 +510,11 @@ pub fn handle_output_event(event: &VirtioInputEvent, state: &mut EvdevState) -> 
 /// Modifier presses update the per-device modifier state; non-modifier key
 /// presses and repeats map through the US keymap and terminal escape tables.
 /// Returns `None` when the event does not produce console input.
-pub fn route_console_event(
-    event: &VirtioInputEvent,
-    state: &mut EvdevState,
-) -> Option<KeySequence> {
-    if event.type_ != EV_KEY {
+pub fn route_console_event(event: &InputEvent, state: &mut EvdevState) -> Option<KeySequence> {
+    if event.kind != EventType::Key {
         return None;
     }
-    if let Some(modifier) = kernel_gfx::input::modifier_for_key(event.code) {
+    if let Some(modifier) = modifier_for_key(event.code) {
         if modifier == kernel_gfx::input::Modifiers::CAPS {
             if event.value == 1 {
                 state.console_modifiers ^= modifier.0;
@@ -537,51 +530,20 @@ pub fn route_console_event(
         return None;
     }
     let modifiers = kernel_gfx::input::Modifiers(state.console_modifiers);
-    kernel_gfx::input::terminal_key(event.code, modifiers)
+    terminal_key(event.code, modifiers)
 }
 
-/// Update state from an already-queued `InputEvent`.
+/// Update state from an already-queued neutral `InputEvent`.
 #[cfg(test)]
 pub fn observe_input_event(
     event: &InputEvent,
     state: &mut EvdevState,
-    abs_info: &mut [InputAbsInfo; ABS_CNT],
+    abs_info: &mut [AbsInfo; ABS_CNT],
 ) {
-    let wire = VirtioInputEvent {
-        type_: event.type_,
-        code: event.code,
-        value: event.value,
-    };
-    observe_event(&wire, state, abs_info);
+    observe_kind(event.kind, event.code, event.value, state, abs_info, 0);
 }
 
-/// Per-event-type default bitmap lookup used by `EVIOCGBIT`.
-pub fn bitmap_for_type(info: &InputInfo, event_type: u16) -> Option<(&[u8], usize)> {
-    match event_type {
-        EV_SYN => Some((&info.ev_bits, EV_BITS_BYTES)),
-        EV_KEY => Some((&info.key_bits, KEY_BITS_BYTES.min(info.key_bits.len()))),
-        EV_REL => Some((&info.rel_bits, REL_BITS_BYTES)),
-        EV_ABS => Some((&info.abs_bits, ABS_BITS_BYTES)),
-        EV_MSC => Some((&info.msc_bits, MSC_BITS_BYTES)),
-        EV_SW => Some((&info.sw_bits, SW_BITS_BYTES)),
-        EV_LED => Some((&info.led_bits, LED_BITS_BYTES)),
-        EV_SND => Some((&info.snd_bits, SND_BITS_BYTES)),
-        EV_FF => Some((&info.ff_bits, FF_BITS_BYTES.min(info.ff_bits.len()))),
-        _ => None,
-    }
-}
-
-/// `true` when the event type is one of the standard evdev types.
-pub fn valid_event_type(event_type: u16) -> bool {
-    event_type <= EV_MAX
-}
-
-/// Convert a raw evdev event into the public `InputEvent` type.
-pub fn public_event(event: VirtioInputEvent) -> InputEvent {
-    InputEvent::raw(event.type_, event.code, event.value)
-}
-
-/// Split monotonic nanoseconds into seconds and microseconds for evdev.
+/// Split monotonic nanoseconds into seconds and microseconds.
 pub fn split_monotonic_nanos(nanos: u64) -> (i64, i64) {
     let seconds = i64::try_from(nanos / 1_000_000_000).unwrap_or(i64::MAX);
     let micros = (nanos % 1_000_000_000) / 1_000;

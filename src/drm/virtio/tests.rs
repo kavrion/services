@@ -1,20 +1,20 @@
 use super::*;
 use kernel_drivers::virtio_gpu::{MockGpu, cmd};
-use kernel_gfx::drm::{DRM_FORMAT_XRGB8888, KmsMode, MOCK_CONNECTOR_ID, MOCK_CRTC_ID};
+use kernel_gfx::drm::{DisplayFormat, KmsMode, MOCK_CONNECTOR_ID, MOCK_CRTC_ID};
 
 fn backend() -> VirtioGpuBackend<MockGpu> {
     let gpu = VirtioGpu2D::new(MockGpu::new(), 1).expect("mock gpu");
     VirtioGpuBackend::new(gpu, 1024, 768)
 }
 
-fn fb_request(handle: u32, width: u32, height: u32, pitch: u32) -> DrmModeFbCmd2 {
-    DrmModeFbCmd2 {
+fn fb_request(handle: u32, width: u32, height: u32, pitch: u32) -> FramebufferDesc2 {
+    FramebufferDesc2 {
         width,
         height,
-        pixel_format: DRM_FORMAT_XRGB8888,
+        pixel_format: DisplayFormat::Xrgb8888,
         handles: [handle, 0, 0, 0],
         pitches: [pitch, 0, 0, 0],
-        ..DrmModeFbCmd2::default()
+        ..FramebufferDesc2::default()
     }
 }
 
@@ -66,7 +66,7 @@ fn add_fb_recreates_a_released_resource() {
     device.remove_fb(fb).unwrap();
     assert_eq!(device.state.lock().gpu.queue().resource_count(), 0);
 
-    let add = DrmModeFbCmd {
+    let add = FramebufferDesc {
         width: 64,
         height: 64,
         pitch: dumb.pitch,
@@ -142,74 +142,69 @@ fn atomic_commit_and_argb_framebuffer_program_scanout() {
         PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_FB_ID,
         PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W,
     };
-    use kernel_gfx::drm::{
-        DRM_FORMAT_ARGB8888, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC,
-        DRM_MODE_OBJECT_PLANE, MOCK_CONNECTOR_ID,
-    };
+    use kernel_gfx::drm::{DisplayFormat, MOCK_CONNECTOR_ID, ObjectType};
 
     let device = backend();
     let dumb = device.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
     let mut request = fb_request(dumb.handle, 64, 64, dumb.pitch);
-    request.pixel_format = DRM_FORMAT_ARGB8888;
+    request.pixel_format = DisplayFormat::Argb8888;
     let fb = device.add_fb2(request).unwrap();
     assert_eq!(device.state.lock().gpu.queue().resource_count(), 1);
 
-    let mode = DrmModeModeInfo::new(64, 64, 60);
-    let blob = device
-        .create_blob(crate::drm::props::encode_mode_info(&mode))
-        .unwrap();
+    let mode = DisplayMode::new(64, 64, 60);
+    let blob = device.create_mode_blob(mode).unwrap();
     let props = [
         AtomicProp {
             obj_id: MOCK_CRTC_ID,
-            obj_type: DRM_MODE_OBJECT_CRTC,
+            obj_type: ObjectType::Crtc,
             prop_id: PROP_ACTIVE,
             value: 1,
         },
         AtomicProp {
             obj_id: MOCK_CRTC_ID,
-            obj_type: DRM_MODE_OBJECT_CRTC,
+            obj_type: ObjectType::Crtc,
             prop_id: PROP_MODE_ID,
             value: u64::from(blob),
         },
         AtomicProp {
             obj_id: MOCK_CONNECTOR_ID,
-            obj_type: DRM_MODE_OBJECT_CONNECTOR,
+            obj_type: ObjectType::Connector,
             prop_id: PROP_CRTC_ID,
             value: u64::from(MOCK_CRTC_ID),
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_CRTC_ID,
             value: u64::from(MOCK_CRTC_ID),
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_FB_ID,
             value: u64::from(fb),
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_CRTC_W,
             value: 64,
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_CRTC_H,
             value: 64,
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_SRC_W,
             value: 64 << 16,
         },
         AtomicProp {
             obj_id: PRIMARY_PLANE_ID,
-            obj_type: DRM_MODE_OBJECT_PLANE,
+            obj_type: ObjectType::Plane,
             prop_id: PROP_SRC_H,
             value: 64 << 16,
         },
@@ -227,7 +222,7 @@ fn atomic_commit_and_argb_framebuffer_program_scanout() {
     assert_eq!(resource, scanout);
     let disable = [AtomicProp {
         obj_id: MOCK_CRTC_ID,
-        obj_type: DRM_MODE_OBJECT_CRTC,
+        obj_type: ObjectType::Crtc,
         prop_id: PROP_ACTIVE,
         value: 0,
     }];
@@ -242,7 +237,6 @@ fn atomic_commit_and_argb_framebuffer_program_scanout() {
 fn active_atomic_commit_reflushes_same_framebuffer() {
     use crate::drm::backend::AtomicProp;
     use crate::drm::props::{PRIMARY_PLANE_ID, PROP_FB_ID};
-    use kernel_gfx::drm::DRM_MODE_OBJECT_PLANE;
 
     let device = backend();
     let dumb = device.create_dumb(DumbBuffer::new(64, 64, 32)).unwrap();
@@ -263,7 +257,7 @@ fn active_atomic_commit_reflushes_same_framebuffer() {
     let before = device.state.lock().gpu.queue().command_count();
     let props = [AtomicProp {
         obj_id: PRIMARY_PLANE_ID,
-        obj_type: DRM_MODE_OBJECT_PLANE,
+        obj_type: ObjectType::Plane,
         prop_id: PROP_FB_ID,
         value: u64::from(fb),
     }];

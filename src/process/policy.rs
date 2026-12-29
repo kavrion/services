@@ -2,8 +2,8 @@
 //!
 //! `no_new_privs` is a kernel-wide process flag that suppresses privilege
 //! transitions on `exec`. ABI personalities can register lifecycle hooks at
-//! boot to keep their own per-slot policy state (for example Linux syscall
-//! filtering in `abi-linux`) synchronized with process creation and
+//! boot to keep their own per-slot policy state (for example syscall filtering
+//! in a personality crate) synchronized with process creation and
 //! destruction. Without an installed hook the lifecycle notifications are
 //! no-ops.
 

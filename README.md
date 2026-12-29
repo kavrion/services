@@ -27,7 +27,7 @@ cargo test -p kernel-services --all-targets --offline -- --test-threads=1
 cargo fmt -p kernel-services -p kavrion-abi
 ```
 
-Suite de host: **779 tests** de librería. El formato de este crate se valida
+Suite de host: **705 tests** de librería. El formato de este crate se valida
 con `cargo fmt -p kernel-services -p kavrion-abi` y el workspace completo con
 `cargo fmt --check`.
 
@@ -52,9 +52,39 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
 - `rt_sigtimedwait`/signalfd: `SignalWaitInfo`, `SignalfdEvent` y
   `set_signalfd_codec`; inotify: `NotifyMask` propio en `fd/notify_mask.rs`,
   `NotifyEvent` y `set_notify_codec`; timerfd: `TimerfdCreateFlags`/
-  `TimerfdSetFlags`; red: `NetSocket::take_error() -> Option<KernelError>`.
-- `process::table`: cache lock-free `CURRENT_ABI: AtomicU16` con
-  `publish_current_abi` y `set_current_abi_id`.
+  `TimerfdSetFlags`; red: `NetSocket::take_error() -> Option<KernelError>`,
+  `SocketOption*`/`SocketOptionValue`/`SocketOptionKind`/`TimestampingFlags`/
+  `DeviceName`, `AuxData`/`ReceivedAux`/`SocketRights` sin `cmsghdr`/`SCM_*`,
+  `ShutdownHow`, `MessageSocket`/`MessageProtocol`/`NetlinkOption`;
+  terminal/console: `TerminalConfig`/`InputFlags`/`OutputFlags`/`LocalFlags`/
+  `ControlChar(s)`/`WindowSize`/`FlushQueue`; poll/select: `Readiness`/
+  `Interest`/`EpollOp` y límite epoll configurable; SysV IPC: `Caller`,
+  `MessageReceiveFlags`/`Outcome`, `SemaphoreOp`/`Outcome` y hooks; klog:
+  ring neutral `LogRecord`/snapshot/push/capture; timer: API neutral en
+  ns/`Timespec` (`TimerUpdate`, create/set/get/delete).
+- `process/table`: cache lock-free `CURRENT_ABI: AtomicU16` con
+  `publish_current_abi` y `set_current_abi_id`; `process/waitid.rs`/
+  `process/wait.rs` usan `WaitSelector`/`WaitOptions`/`WaitEvent`/
+  `WaitEventKind` y `Wait4Options`/`ProcessExitStatus`/`WaitStatusWriter`.
+- `process/file_caps.rs`: `FilePrivilege`/`ExecImage`/`ExecPolicy`,
+  `FilePrivilegeReader`/`ExecPolicyHook`, `PrivilegePolicy`;
+  `services/vfs/security.rs` gestiona xattrs gestionados por nombre/hook sin el
+  literal `security.capability` (la semántica Linux vive en
+  `abi-linux/src/security_uapi/`).
+- `exec`/`dynamic`: `ImageFormat` (`parse` + `required_prefix`),
+  `ImageInfo`/`ImageSegment`, `set_image_format_hook`, `parse_image_required`;
+  `AuxvProfile`/`StackKind`/`AuxvInput`/`AuxvPair`/`StackLayout`/`StackFrame`,
+  `set_auxv_profile_hook`, `build_stack`/`build_registered`,
+  `ScriptInvocationHook`; el intérprete, el parseo ELF Linux, `PT_INTERP`, los
+  tags `AT_*`, el stack SysV y los límites de `#!` viven en
+  `abi-linux/src/dispatch/process/exec/` y `exec_format.rs`. Sin hooks el
+  perfil nativo no interpreta formatos de ejecución (`NotSupported`).
+- `input`/`drm`: `InputDeviceOps`/`InputEventCodec`/`InputIoctlHook` y
+  `DrmIoctlHook`/`DrmEventCodec`; los modelos neutrales viven en
+  `kernel-gfx`, y toda la uAPI Linux en `abi-linux/src/dispatch/io/`.
+- `vfs`: `MountRequest`/`UmountRequest` neutrales y `MountFlags` con
+  `NOSYMFOLLOW`; `kernel-fs` conserva contenedores/hooks y las vistas Linux se
+  instalan desde `abi-linux/src/linux_views/`.
 
 La feature `test-support = []` expone helpers de prueba con
 `cfg(any(test, feature = "test-support"))` sin afectar al build normal;
@@ -62,14 +92,27 @@ La feature `test-support = []` expone helpers de prueba con
 
 ## Deuda restante
 
-Las superficies de servicio/protocolo que siguen sin ser neutrales del todo
-son `/proc`, `/sys`, cgroup2 y sus backends en `kernel-fs`/servicios; netlink y
-`net/netlink_socket`; DRM/input/console termios e ioctls UAPI; los structs
-POSIX/Linux compartidos (`Termios`, `WinSize`, `Timeval`, `Itimerval`,
-`Itimerspec`, `Rlimit`) en `kavrion-abi`; las tablas wire 9P2002.L/netlink
-(`wire_error`, `linux_errno`), que son codecs de protocolo; y el loader
-ELF/auxv/platform Linux en servicios. No hay ya codificación Linux de frames,
-señales, inotify, seccomp, waitid/wait4 ni `ostype` fijo en servicios.
-`init` mantiene el asignador de frames, initramfs/kernel image y espacios de
-direcciones; `repos/kernel/src/init.rs` lo integra con
-`kernel_services::init::with_frames` sin statics duplicados.
+Los servicios ya no contienen la semántica Linux de red, DRM/input, proceso/
+exec/señales/file caps/RLIMIT, montajes, vistas, consola/termios, SysV IPC,
+poll/select ni klog; esa uAPI y sus tablas viven en `abi-linux`. Deuda honesta
+restante:
+
+- `services/src/process/exec` conserva el wrapper neutral
+  `dynamic::plan_main(&Elf64Header, ...)` y `ElfError` de `kernel-libs` que usa
+  `abi-linux/src/dispatch/mm.rs` (wrapper neutral/fixture).
+- `services/src/fd/mount.rs` y comentarios residuales; algunos comentarios/
+  hooks en servicios mantienen referencias históricas a Linux.
+- `kernel-net` conserva tablas numéricas rtnetlink privadas en
+  `netlink/route.rs` (sin API pública; `network/convert.rs` traduce) y
+  `kernel-fs/src/sysfs/fallback.rs` y `devfs/catalog.rs` conservan catálogo
+  mínimo neutral para tests nativos.
+- El reloj/timers KNA usan polling/yield; `core/policy.rs` mantiene
+  `AllowUser` como default de librería (el kernel nativo instala `Strict`).
+- Los servidores/servicios KNA-1 nativos completos (VM/IPC/FS por handles,
+  `EVENT_WAIT` con cola de espera, `TASK_SPAWN`) y el userland ring3 nativo
+  siguen pendientes.
+- `init` mantiene el asignador de frames, initramfs/kernel image y espacios de
+  direcciones; `repos/kernel/src/init.rs` lo integra con
+  `kernel_services::init::with_frames` sin statics duplicados y llama a
+  `abi_linux::dispatch::install_kernel_hooks()` y
+  `abi_linux::linux_views::install()` en el perfil compat.

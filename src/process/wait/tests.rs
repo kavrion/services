@@ -52,7 +52,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: ProcessExitS
         altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
-        limits: crate::process::DEFAULT_RLIMITS,
+        limits: crate::process::DEFAULT_LIMITS,
         robust_list: RobustList::EMPTY,
         exit_status,
     }
@@ -325,7 +325,10 @@ fn child_exit_updates_signalfd_readiness_with_process_table_held() {
     crate::fd::fd_init(0).unwrap();
     let fd = crate::fd::fd_signalfd(0, CHILD_BIT, false, false).unwrap();
     let signalfd = crate::fd::fd_signalfd_object(0, fd).unwrap();
-    assert_eq!(crate::fd::fd_poll(0, fd, crate::fd::POLLIN), 0);
+    assert_eq!(
+        crate::fd::fd_poll(0, fd, crate::fd::Readiness::READABLE),
+        crate::fd::Readiness::NONE
+    );
 
     {
         let mut table = PROCESSES.lock();

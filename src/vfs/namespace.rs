@@ -1,11 +1,11 @@
 //! Per-process mount namespaces.
 //!
 //! Process slots without an entry share the global initial namespace stored in
-//! [`crate::vfs::state::VFS`]. `unshare(CLONE_NEWNS)` installs a private
-//! namespace cell; `fork`/`clone` inherit the same cell (Linux shares the
-//! namespace until one side unshares) and `execve` preserves it. Path and mount
-//! operations route through [`with_vfs`] / [`with_vfs_read`], which operate on
-//! the calling slot's cell when present and on the initial namespace otherwise.
+//! [`crate::vfs::state::VFS`]. Unsharing installs a private namespace cell;
+//! new processes inherit the same cell (a namespace stays shared until one
+//! side unshares) and exec preserves it. Path and mount operations route
+//! through [`with_vfs`] / [`with_vfs_read`], which operate on the calling
+//! slot's cell when present and on the initial namespace otherwise.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -198,8 +198,8 @@ fn install_current_cell(cell: Arc<SpinLock<NamespaceCell>>) -> KernelResult<()> 
     Ok(())
 }
 
-/// `unshare(CLONE_NEWNS)`: clone the caller's namespace so later mount changes
-/// are private to the calling slot.
+/// Clone the caller's namespace so later mount changes are private to the
+/// calling slot.
 pub fn unshare_current() -> KernelResult<()> {
     permissions::require_sys_admin()?;
     let namespace = current_namespace_clone();
@@ -207,7 +207,7 @@ pub fn unshare_current() -> KernelResult<()> {
     install_current_cell(cell)
 }
 
-/// Inherit the parent's namespace cell for `fork`/`clone`.
+/// Inherit the parent's namespace cell for a new process.
 pub fn inherit(parent_slot: usize, child_slot: usize) {
     if child_slot >= MAX_PROCESSES {
         return;
@@ -244,8 +244,7 @@ pub fn current_reference() -> NamespaceRef {
     reference_for_slot(current_slot())
 }
 
-/// `setns(2)` for mount namespace descriptors: replace the caller's namespace
-/// with a private clone of the referenced one.
+/// Replace the caller's namespace with a private clone of the referenced one.
 pub fn setns_current(reference: &NamespaceRef) -> KernelResult<()> {
     permissions::require_sys_admin()?;
     let namespace = reference.snapshot();

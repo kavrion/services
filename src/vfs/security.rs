@@ -1,10 +1,11 @@
-//! Kernel-level `security.capability` storage and namespace magic entries.
+//! Kernel-side managed extended attributes and namespace magic entries.
 //!
-//! The tmpfs driver in `kernel-fs` intentionally accepts only `user.*` xattrs,
-//! so `security.capability` values set through the xattr syscalls are kept in a
-//! small kernel side table keyed by inode identity. Exec reads both the inode
-//! xattr and this table. Namespace magic entries provide the
-//! `/proc/self/ns/mnt` and `/proc/<pid>/ns/mnt` descriptors used by `setns`.
+//! Filesystem drivers such as tmpfs only accept user-namespace xattrs, so ABI
+//! personalities can persist validated privilege payloads in a kernel side
+//! table keyed by inode identity and attribute name. The table is opaque
+//! storage: naming and format validation belong to the ABI adapter. Namespace
+//! magic entries provide the procfs namespace descriptors used by namespace
+//! entry operations.
 
 use alloc::format;
 use alloc::string::String;
@@ -21,116 +22,126 @@ use crate::vfs::path::identity_for_inode;
 use crate::vfs::permissions;
 use crate::vfs::state::Metadata;
 
-/// Name of the file capability extended attribute.
-pub const SECURITY_CAPABILITY: &str = "security.capability";
-/// Maximum number of inodes with stored file capabilities.
-const CAPABILITY_SLOTS: usize = 64;
+/// Maximum number of inodes/names with stored managed attributes.
+const MANAGED_XATTR_SLOTS: usize = 64;
 
-#[derive(Clone, Copy)]
-struct CapabilityEntry {
+struct ManagedXattr {
     key: (u64, u64),
-    len: usize,
-    value: [u8; 24],
+    name: String,
+    value: Vec<u8>,
 }
 
-impl CapabilityEntry {
-    const EMPTY: Self = Self {
-        key: (0, 0),
-        len: 0,
-        value: [0; 24],
-    };
-}
+static MANAGED_XATTRS: SpinLock<Vec<ManagedXattr>> = SpinLock::new(Vec::new());
 
-static CAPABILITIES: SpinLock<[CapabilityEntry; CAPABILITY_SLOTS]> =
-    SpinLock::new([CapabilityEntry::EMPTY; CAPABILITY_SLOTS]);
-
-fn capability_key(inode: &dyn Inode, path: Option<&str>) -> (u64, u64) {
+fn inode_key(inode: &dyn Inode, path: Option<&str>) -> (u64, u64) {
     identity_for_inode(inode, path).key
 }
 
-/// Read a stored `security.capability` value for `inode`.
-pub fn stored_capability(inode: &dyn Inode, path: Option<&str>) -> Option<Vec<u8>> {
-    let key = capability_key(inode, path);
-    let entries = CAPABILITIES.lock();
-    entries
-        .iter()
-        .find(|entry| entry.len != 0 && entry.key == key)
-        .map(|entry| entry.value[..entry.len].to_vec())
+fn copy_value(value: &[u8]) -> KernelResult<Vec<u8>> {
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(value.len())
+        .map_err(|_| KernelError::NoMemory)?;
+    owned.extend_from_slice(value);
+    Ok(owned)
 }
 
-/// Store a `security.capability` value for `inode`.
+fn copy_name(name: &str) -> KernelResult<String> {
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| KernelError::NoMemory)?;
+    owned.push_str(name);
+    Ok(owned)
+}
+
+/// Read a stored managed attribute value for `inode`.
+pub fn stored_managed_xattr(inode: &dyn Inode, path: Option<&str>, name: &str) -> Option<Vec<u8>> {
+    let key = inode_key(inode, path);
+    let entries = MANAGED_XATTRS.lock();
+    entries
+        .iter()
+        .find(|entry| entry.key == key && entry.name == name)
+        .map(|entry| entry.value.clone())
+}
+
+/// Store a managed attribute value for `inode`.
 ///
-/// Callers must already hold `SETFCAP`; this helper validates the length
-/// and flags stored by `syscall::xattr`.
-pub fn store_capability(
+/// Callers must already hold the required capability; this helper validates
+/// the neutral `CREATE`/`REPLACE` attribute flags and bounds the side table.
+pub fn store_managed_xattr(
     inode: &dyn Inode,
     path: Option<&str>,
+    name: &str,
     value: &[u8],
     flags: u32,
 ) -> KernelResult<()> {
-    if value.len() > 24 {
-        return Err(KernelError::ArgumentListTooLong);
-    }
-    let key = capability_key(inode, path);
-    let mut entries = CAPABILITIES.lock();
+    let key = inode_key(inode, path);
+    let mut entries = MANAGED_XATTRS.lock();
     let existing = entries
         .iter()
-        .position(|entry| entry.len != 0 && entry.key == key);
+        .position(|entry| entry.key == key && entry.name == name);
     if existing.is_some() && flags & kavrion_abi::flags::xattr::CREATE != 0 {
         return Err(KernelError::AlreadyExists);
     }
     if existing.is_none() && flags & kavrion_abi::flags::xattr::REPLACE != 0 {
         return Err(KernelError::NoData);
     }
-    let mut entry = CapabilityEntry {
-        key,
-        len: value.len(),
-        value: [0; 24],
-    };
-    entry.value[..value.len()].copy_from_slice(value);
+    let owned_value = copy_value(value)?;
     if let Some(index) = existing {
-        entries[index] = entry;
+        entries[index].value = owned_value;
         return Ok(());
     }
-    if let Some(slot) = entries.iter_mut().find(|entry| entry.len == 0) {
-        *slot = entry;
+    let owned_name = copy_name(name)?;
+    let entry = ManagedXattr {
+        key,
+        name: owned_name,
+        value: owned_value,
+    };
+    if entries.len() < MANAGED_XATTR_SLOTS {
+        entries.try_reserve(1).map_err(|_| KernelError::NoMemory)?;
+        entries.push(entry);
         return Ok(());
     }
-    // Replace the oldest/highest slot deterministically: file capabilities are
-    // rare and bounded; the table is keyed so eviction only loses a cap.
-    entries[CAPABILITY_SLOTS - 1] = entry;
+    // Replace the oldest/highest slot deterministically: managed attributes
+    // are rare and bounded; the table is keyed so eviction only loses a value.
+    entries[MANAGED_XATTR_SLOTS - 1] = entry;
     Ok(())
 }
 
-/// Remove the stored `security.capability` value for `inode`.
-pub fn remove_capability(inode: &dyn Inode, path: Option<&str>) -> KernelResult<()> {
-    let key = capability_key(inode, path);
-    let mut entries = CAPABILITIES.lock();
+/// Remove the stored managed attribute value for `inode`.
+pub fn remove_managed_xattr(inode: &dyn Inode, path: Option<&str>, name: &str) -> KernelResult<()> {
+    let key = inode_key(inode, path);
+    let mut entries = MANAGED_XATTRS.lock();
     let Some(index) = entries
         .iter()
-        .position(|entry| entry.len != 0 && entry.key == key)
+        .position(|entry| entry.key == key && entry.name == name)
     else {
         return Err(KernelError::NoData);
     };
-    entries[index] = CapabilityEntry::EMPTY;
+    entries.remove(index);
     Ok(())
 }
 
-/// Append `security.capability` to a `listxattr` result when present.
-pub fn extend_xattr_list(inode: &dyn Inode, path: Option<&str>, names: &mut Vec<String>) {
-    if stored_capability(inode, path).is_some()
-        && !names.iter().any(|name| name == SECURITY_CAPABILITY)
+/// Append `name` to an attribute listing when a managed value is present.
+pub fn extend_managed_xattr_list(
+    inode: &dyn Inode,
+    path: Option<&str>,
+    name: &str,
+    names: &mut Vec<String>,
+) {
+    if stored_managed_xattr(inode, path, name).is_some() && !names.iter().any(|entry| entry == name)
     {
-        names.push(String::from(SECURITY_CAPABILITY));
+        names.push(String::from(name));
     }
 }
 
-/// Read the xattr value from an inode or the kernel side table.
-pub fn read_capability_inode(inode: &dyn Inode, path: Option<&str>) -> Option<Vec<u8>> {
-    if let Ok(value) = inode.get_xattr(SECURITY_CAPABILITY) {
+/// Read the attribute value from an inode or the kernel side table.
+pub fn read_managed_xattr(inode: &dyn Inode, path: Option<&str>, name: &str) -> Option<Vec<u8>> {
+    if let Ok(value) = inode.get_xattr(name) {
         return Some(value.to_vec());
     }
-    stored_capability(inode, path)
+    stored_managed_xattr(inode, path, name)
 }
 
 /// Unified namespace descriptor target: mount or UTS namespace.
@@ -247,7 +258,8 @@ pub fn namespace_magic_link(path: &str) -> Option<KernelResult<Vec<u8>>> {
     )
 }
 
-/// Require `SETFCAP` before changing `security.capability`.
+/// Require the set-file-capabilities capability before changing managed
+/// privilege attributes.
 pub fn require_setfcap() -> KernelResult<()> {
     permissions::require_cap(kavrion_abi::caps::SETFCAP)
 }

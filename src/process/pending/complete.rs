@@ -139,13 +139,13 @@ pub fn complete_pending(
             end,
         } => complete_record_lock(table, slot, frame, key, owner, pid, exclusive, start, end),
         Pending::MsgRecv {
-            msqid,
+            queue,
             msgp,
             msgsz,
-            msgtyp,
-            msgflg,
-        } => complete_msg_recv(table, slot, frame, (msqid, msgp, msgsz, msgtyp, msgflg)),
-        Pending::SemOp { semid, ops } => complete_semop(table, slot, frame, semid, &ops),
+            selector,
+            flags,
+        } => complete_msg_recv(table, slot, frame, (queue, msgp, msgsz, selector, flags)),
+        Pending::SemOp { set, ops } => complete_semop(table, slot, frame, set, &ops),
     };
     let outcome = if outcome == PendingOutcome::Blocked && !set_pending(slot, pending) {
         // The slot vanished while blocked; nothing can wait for it anymore.
@@ -222,9 +222,9 @@ fn complete_msg_recv(
     table: &mut ProcessTable,
     slot: usize,
     frame: *mut InterruptFrame,
-    args: (i32, u64, u64, i64, i32),
+    args: (i32, u64, u64, i64, crate::sysvipc::MessageReceiveFlags),
 ) -> PendingOutcome {
-    let (msqid, msgp, msgsz, msgtyp, msgflg) = args;
+    let (queue, msgp, msgsz, selector, flags) = args;
     if pending_deliverable(table, slot) {
         complete_slot_result(table, slot, frame, Err(KernelError::Interrupted));
         set_slot_state(table, slot, TaskState::Running);
@@ -243,13 +243,13 @@ fn complete_msg_recv(
             )
         },
     );
-    match crate::sysvipc::try_msg_recv(msqid, msgp, msgsz, msgtyp, msgflg, root, caller) {
-        Ok(Some(length)) => {
+    match crate::sysvipc::try_message_receive(queue, msgp, msgsz, selector, flags, root, caller) {
+        Ok(crate::sysvipc::MessageReceiveOutcome::Received(length)) => {
             complete_slot_result(table, slot, frame, Ok(length as u64));
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
-        Ok(None) => {
+        Ok(crate::sysvipc::MessageReceiveOutcome::WouldBlock) => {
             set_slot_state(table, slot, TaskState::Blocked);
             PendingOutcome::Blocked
         }
@@ -265,8 +265,8 @@ fn complete_semop(
     table: &mut ProcessTable,
     slot: usize,
     frame: *mut InterruptFrame,
-    semid: i32,
-    ops: &[crate::sysvipc::Sembuf],
+    set: i32,
+    ops: &[crate::sysvipc::SemaphoreOp],
 ) -> PendingOutcome {
     if pending_deliverable(table, slot) {
         complete_slot_result(table, slot, frame, Err(KernelError::Interrupted));
@@ -278,14 +278,14 @@ fn complete_semop(
         .get(slot)
         .and_then(|slot| slot.as_ref())
         .map_or(0, |process| i32::try_from(process.tgid).unwrap_or(i32::MAX));
-    match crate::sysvipc::try_semop(semid, ops, pid) {
-        Ok(()) => {
-            super::wake_sem_waiters_locked(table, semid);
+    match crate::sysvipc::try_semaphore_ops(set, ops, pid) {
+        Ok(crate::sysvipc::SemaphoreOpOutcome::Applied) => {
+            super::wake_sem_waiters_locked(table, set);
             complete_slot_result(table, slot, frame, Ok(0));
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
-        Err(KernelError::WouldBlock) => {
+        Ok(crate::sysvipc::SemaphoreOpOutcome::WouldBlock) => {
             set_slot_state(table, slot, TaskState::Blocked);
             PendingOutcome::Blocked
         }
@@ -1055,10 +1055,10 @@ fn complete_net_accept(
                 set_slot_state(table, slot, TaskState::Running);
                 return PendingOutcome::Ready;
             }
-            let nofile = crate::process::table::rlimit_cur_for_table(
+            let nofile = crate::process::table::resource_limit_for_table(
                 table,
                 slot,
-                crate::process::RLIMIT_NOFILE as usize,
+                crate::process::Resource::NoFile,
             );
             match crate::fd::fd_tcp_accepted_with_limit(slot, accepted, cloexec, nofile) {
                 Ok(fd) => {
@@ -1248,7 +1248,7 @@ fn complete_epoll(
     let fd_slot = crate::process::table::resource_slot_for(table, slot);
     let ready = crate::fd::epoll_collect(fd_slot, state, maxevents);
     if !ready.is_empty() {
-        match crate::poll_support::write_epoll_events_for(root, events_ptr, maxevents, &ready) {
+        match crate::poll_support::write_ready_events_for(root, events_ptr, maxevents, &ready) {
             Ok(count) => {
                 complete_slot_result(table, slot, frame, Ok(count as u64));
                 set_slot_state(table, slot, TaskState::Running);

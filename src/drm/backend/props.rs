@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    DRM_MODE_OBJECT_ANY, DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_ENCODER,
-    DRM_MODE_OBJECT_PLANE, DrmClipRect, DrmError, MOCK_CONNECTOR_ID, MOCK_CRTC_ID, MOCK_ENCODER_ID,
+    BlobData, ClipRect, DirtyFlags, DisplayMode, DrmError, MOCK_CONNECTOR_ID, MOCK_CRTC_ID,
+    MOCK_ENCODER_ID, ObjectType,
 };
 
 use crate::drm::props::{
@@ -38,30 +38,30 @@ impl DrmBackend {
     pub fn object_properties(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
     ) -> Result<Vec<(u32, u64)>, DrmError> {
         let state = self.state.lock();
         match obj_type {
-            DRM_MODE_OBJECT_CRTC => {
+            ObjectType::Crtc => {
                 if obj_id != MOCK_CRTC_ID {
                     return Err(DrmError::NotFound);
                 }
                 Ok(crtc_property_values(&state))
             }
-            DRM_MODE_OBJECT_CONNECTOR => {
+            ObjectType::Connector => {
                 if obj_id != MOCK_CONNECTOR_ID {
                     return Err(DrmError::NotFound);
                 }
                 Ok(connector_property_values(&state))
             }
-            DRM_MODE_OBJECT_PLANE => plane_property_values(&state, obj_id),
-            DRM_MODE_OBJECT_ENCODER => {
+            ObjectType::Plane => plane_property_values(&state, obj_id),
+            ObjectType::Encoder => {
                 if obj_id != MOCK_ENCODER_ID {
                     return Err(DrmError::NotFound);
                 }
                 Ok(Vec::new())
             }
-            DRM_MODE_OBJECT_ANY => {
+            ObjectType::Any => {
                 // libdrm clients (Aquamarine's getDRMProp) query properties
                 // without naming the object type. Resolve the id across all
                 // object families. The legacy fixtures reuse id 1 for CRTC,
@@ -92,7 +92,9 @@ impl DrmBackend {
                     Err(DrmError::NotFound)
                 }
             }
-            _ => Err(DrmError::InvalidArgument),
+            ObjectType::Mode | ObjectType::Property | ObjectType::Fb | ObjectType::Blob => {
+                Err(DrmError::InvalidArgument)
+            }
         }
     }
 
@@ -115,6 +117,15 @@ impl DrmBackend {
 
     /// Create a user-visible property blob with one user reference.
     pub fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError> {
+        self.create_blob_data(BlobData::Raw(data))
+    }
+
+    /// Create a neutral mode property blob with one user reference.
+    pub fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError> {
+        self.create_blob_data(BlobData::Mode(mode))
+    }
+
+    fn create_blob_data(&self, data: BlobData) -> Result<u32, DrmError> {
         let mut state = self.state.lock();
         let id = state.allocate_blob().ok_or(DrmError::NoSpace)?;
         state.blobs.insert(id, BlobEntry { data, refs: 1 });
@@ -135,7 +146,7 @@ impl DrmBackend {
     }
 
     /// Copy a property blob's data.
-    pub fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+    pub fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError> {
         let state = self.state.lock();
         let blob = state.blobs.get(&blob_id).ok_or(DrmError::NotFound)?;
         Ok(blob.data.clone())
@@ -146,7 +157,7 @@ impl DrmBackend {
     pub fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError> {
@@ -160,14 +171,19 @@ impl DrmBackend {
             .map(|_| ())
     }
 
-    /// `DRM_IOCTL_MODE_DIRTYFB`: validate and accept a damage notification.
+    /// Validate and accept a damage notification.
     ///
     /// Dumb buffers are CPU-coherent and the virtio-gpu transfer is issued by
     /// page flip/atomic flushes, so there is no cached shadow to refresh; the
     /// request is validated and completes without further work.
-    pub fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
-        if flags & !kernel_gfx::drm::DRM_MODE_FB_DIRTY_FLAGS != 0
-            || clips.len() > kernel_gfx::drm::DRM_MODE_FB_DIRTY_MAX_CLIPS as usize
+    pub fn dirty_fb(
+        &self,
+        fb_id: u32,
+        flags: DirtyFlags,
+        clips: &[ClipRect],
+    ) -> Result<(), DrmError> {
+        if flags.raw() & !DirtyFlags::ALL.raw() != 0
+            || clips.len() > kernel_gfx::drm::MAX_DIRTY_CLIPS as usize
         {
             return Err(DrmError::InvalidArgument);
         }
@@ -206,7 +222,7 @@ fn connector_property_values(state: &BackendState) -> Vec<(u32, u64)> {
     let mut out = Vec::with_capacity(connector_properties().len());
     for id in connector_properties() {
         let value = match *id {
-            PROP_DPMS => u64::from(state.connector_dpms),
+            PROP_DPMS => state.connector_dpms.as_u64(),
             PROP_CRTC_ID => crtc_id,
             PROP_EDID => u64::from(state.edid_blob),
             _ => 0,
@@ -255,10 +271,15 @@ fn push_unique(out: &mut Vec<(u32, u64)>, entries: Vec<(u32, u64)>) {
 /// Allocate an internal mode blob with a single device-state reference.
 pub fn install_mode_blob(
     state: &mut super::state::BackendState,
-    mode: &kernel_gfx::drm::DrmModeModeInfo,
+    mode: &DisplayMode,
 ) -> Result<u32, DrmError> {
     let id = state.allocate_blob().ok_or(DrmError::NoSpace)?;
-    let data = crate::drm::props::encode_mode_info(mode);
-    state.blobs.insert(id, BlobEntry { data, refs: 0 });
+    state.blobs.insert(
+        id,
+        BlobEntry {
+            data: BlobData::Mode(*mode),
+            refs: 0,
+        },
+    );
     Ok(id)
 }

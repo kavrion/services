@@ -1,28 +1,75 @@
-//! Command line, cgroup membership and thread-group tracking helpers.
+//! Command line, executable and hierarchy-group metadata helpers.
 
-use super::*;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kernel_core::sync::SpinLock;
+use kernel_core::task::TaskState;
+
+use crate::process;
+
+use super::support::record_thread_group;
+
+/// Maximum stored argument vector, including the trailing NUL.
+pub const CMDLINE_MAX: usize = 256;
+/// Maximum stored executable path, without a trailing NUL.
+pub const EXE_MAX: usize = 256;
+/// Command entries kept for recently executed PIDs.
+pub const COMMAND_SLOTS: usize = 256;
+const _: () = assert!(COMMAND_SLOTS >= 128);
+/// Maximum tracked process-to-group assignments.
+const GROUP_SLOTS: usize = 128;
+
+#[derive(Clone, Copy)]
+pub(super) struct Command {
+    pub(super) pid: u64,
+    pub(super) stamp: u64,
+    pub(super) argv_len: usize,
+    pub(super) exe_len: usize,
+    pub(super) argv: [u8; CMDLINE_MAX],
+    pub(super) exe: [u8; EXE_MAX],
+}
+
+impl Command {
+    pub(super) const EMPTY: Self = Self {
+        pid: 0,
+        stamp: 0,
+        argv_len: 0,
+        exe_len: 0,
+        argv: [0; CMDLINE_MAX],
+        exe: [0; EXE_MAX],
+    };
+}
+
+/// Snapshot of the argv/exe metadata cached for one PID.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessCommand {
+    /// NUL-separated argument vector, including the trailing NUL.
+    pub argv: Vec<u8>,
+    /// Executable path without a trailing NUL.
+    pub exe: Vec<u8>,
+}
+
+static COMMANDS: SpinLock<[Command; COMMAND_SLOTS]> =
+    SpinLock::new([Command::EMPTY; COMMAND_SLOTS]);
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+/// Process-to-group path table backing synthetic process views.
+static PROCESS_GROUPS: SpinLock<Vec<(u64, String)>> = SpinLock::new(Vec::new());
 
 /// Record a successful `execve` argument vector for the running process.
-///
-/// Arguments are joined with NUL bytes and truncated to [`CMDLINE_MAX`];
-/// `/proc/<pid>/cmdline` reads the stored bytes verbatim.
 pub fn set_current_cmdline(argv: &[String]) {
     let mut bytes = [0u8; CMDLINE_MAX];
     let len = encode_cmdline(argv, &mut bytes);
-    update_command(crate::process::current_pid(), Some(&bytes[..len]), None);
+    update_command(process::current_pid(), Some(&bytes[..len]), None);
 }
 
-/// Record a successful `execve` path for `/proc/<pid>/exe`.
+/// Record a successful `execve` path for the running process.
 pub fn set_current_exe(path: &str) {
-    update_command(crate::process::current_pid(), None, Some(path.as_bytes()));
+    update_command(process::current_pid(), None, Some(path.as_bytes()));
 }
 
-/// Record that `pid` belongs to the cgroup at hierarchy-relative `path`.
-///
-/// Called from the cgroup2 driver when a PID is written to `cgroup.procs` or
-/// `cgroup.threads`. Dead entries are pruned before inserting so the table
-/// stays bounded by the process-table size; the path is normalized to begin
-/// with `/`.
+/// Record that `pid` belongs to the hierarchy group at `path`.
 pub fn set_process_cgroup(pid: u64, path: &str) {
     let normalized = if path.starts_with('/') {
         String::from(path)
@@ -31,7 +78,7 @@ pub fn set_process_cgroup(pid: u64, path: &str) {
         text.push_str(path);
         text
     };
-    let mut table = PROCESS_CGROUPS.lock();
+    let mut table = PROCESS_GROUPS.lock();
     table.retain(|(tracked, _)| {
         *tracked == pid
             || process::process_info(*tracked)
@@ -41,28 +88,26 @@ pub fn set_process_cgroup(pid: u64, path: &str) {
         entry.1 = normalized;
         return;
     }
-    if table.len() >= CGROUP_SLOTS {
+    if table.len() >= GROUP_SLOTS {
         table.remove(0);
     }
     table.push((pid, normalized));
 }
 
-/// Drop every tracked cgroup assignment (used when the hierarchy unmounts).
+/// Drop every tracked hierarchy group assignment.
 pub fn clear_process_cgroups() {
-    PROCESS_CGROUPS.lock().clear();
+    PROCESS_GROUPS.lock().clear();
 }
 
-/// Hierarchy-relative cgroup path of `pid`, or `/` when unknown.
+/// Hierarchy-relative group path of `pid`, or `/` when unknown.
 ///
-/// Membership follows `fork`/`clone` in Linux, so a PID without an explicit
-/// `cgroup.procs` write inherits its parent's recorded path. That keeps
-/// `/proc/<pid>/cgroup` correct for children such as login shells spawned by
-/// a session leader.
+/// Membership follows `fork`/`clone`: a PID without an explicit assignment
+/// inherits its parent's recorded path.
 pub fn process_cgroup_path(pid: u64) -> String {
     const MAX_DEPTH: usize = 64;
     let mut current = pid;
     for _ in 0..MAX_DEPTH {
-        if let Some(path) = PROCESS_CGROUPS
+        if let Some(path) = PROCESS_GROUPS
             .lock()
             .iter()
             .find(|(tracked, _)| *tracked == current)
@@ -82,10 +127,10 @@ pub fn process_cgroup_path(pid: u64) -> String {
 }
 
 /// Clear command entries whose PID is no longer live.
-///
-/// An all-empty snapshot means the process table is not initialized yet (early
-/// boot or host tests); entries seeded in that window are kept.
-pub fn prune_dead(commands: &mut [Command; COMMAND_SLOTS], snapshot: &[Option<ProcessInfo>]) {
+pub(super) fn prune_dead(
+    commands: &mut [Command; COMMAND_SLOTS],
+    snapshot: &[Option<process::ProcessInfo>],
+) {
     if snapshot.iter().all(Option::is_none) {
         return;
     }
@@ -102,9 +147,7 @@ pub fn prune_dead(commands: &mut [Command; COMMAND_SLOTS], snapshot: &[Option<Pr
     }
 }
 
-/// Slot that should hold `pid`: its existing entry, a free entry, or the
-/// oldest entry when the table is full.
-pub fn command_index(commands: &mut [Command; COMMAND_SLOTS], pid: u64) -> usize {
+fn command_index(commands: &mut [Command; COMMAND_SLOTS], pid: u64) -> usize {
     commands
         .iter()
         .position(|command| command.pid == pid)
@@ -118,7 +161,7 @@ pub fn command_index(commands: &mut [Command; COMMAND_SLOTS], pid: u64) -> usize
         })
 }
 
-pub fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
+pub(super) fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
     let snapshot = process::process_snapshot();
     let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
     let mut commands = COMMANDS.lock();
@@ -141,11 +184,6 @@ pub fn update_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
 }
 
 /// Copy the parent command entry (argv and executable path) to a new child.
-///
-/// `fork` and `CLONE_THREAD` children inherit the parent's `/proc/<pid>/exe`
-/// before any `execve`; without this a freshly forked child reports `ENOENT`
-/// on `/proc/self/exe`. Dead entries are pruned first so live parents are not
-/// evicted by stale PIDs.
 pub fn inherit_command(parent_pid: u64, child_pid: u64) {
     if parent_pid == 0 || child_pid == 0 || parent_pid == child_pid {
         return;
@@ -171,9 +209,6 @@ pub fn inherit_command(parent_pid: u64, child_pid: u64) {
     child.exe = parent.exe;
     commands[index] = child;
     drop(commands);
-    // `CLONE_THREAD` copies the leader's parent PID, whereas `fork` sets the
-    // child's parent to the calling PID. Use that to record thread-group
-    // membership for `/proc/<pid>/task` even without changing ProcessInfo.
     if let (Some(parent), Some(child)) = (
         process::process_info(parent_pid),
         process::process_info(child_pid),
@@ -181,17 +216,11 @@ pub fn inherit_command(parent_pid: u64, child_pid: u64) {
         && child.ppid == parent.ppid
     {
         let tgid = process::current_tgid();
-        let mut groups = THREAD_GROUPS.lock();
-        if !groups.iter().any(|(tid, _)| *tid == child_pid) {
-            if groups.len() >= 256 {
-                groups.remove(0);
-            }
-            groups.push((child_pid, tgid));
-        }
+        record_thread_group(child_pid, tgid);
     }
 }
 
-pub fn command_for(pid: u64) -> Option<Command> {
+fn command_for(pid: u64) -> Option<Command> {
     COMMANDS
         .lock()
         .iter()
@@ -199,6 +228,24 @@ pub fn command_for(pid: u64) -> Option<Command> {
         .copied()
 }
 
+/// Record argv and executable snapshots for an explicit PID.
+///
+/// `execve` uses [`set_current_cmdline`]/[`set_current_exe`]; this helper is
+/// used by early-boot fixtures and host tests with a synthetic process table.
+pub fn record_process_command(pid: u64, argv: Option<&[u8]>, exe: Option<&[u8]>) {
+    update_command(pid, argv, exe);
+}
+
+/// Snapshot of the cached argv and executable path for `pid`.
+pub fn process_command(pid: u64) -> Option<ProcessCommand> {
+    let command = command_for(pid)?;
+    Some(ProcessCommand {
+        argv: command.argv[..command.argv_len].to_vec(),
+        exe: command.exe[..command.exe_len].to_vec(),
+    })
+}
+
+/// Join `argv` with NUL bytes, bounded to `out`.
 pub fn encode_cmdline(argv: &[String], out: &mut [u8]) -> usize {
     let mut len = 0;
     for arg in argv {
@@ -218,7 +265,7 @@ pub fn encode_cmdline(argv: &[String], out: &mut [u8]) -> usize {
     len
 }
 
-pub fn copy_into(destination: &mut [u8], source: &[u8]) -> usize {
+fn copy_into(destination: &mut [u8], source: &[u8]) -> usize {
     let len = destination.len().min(source.len());
     destination[..len].copy_from_slice(&source[..len]);
     len

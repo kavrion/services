@@ -2,7 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
-use kavrion_abi::caps::KILL as CAP_KILL;
+use kavrion_abi::caps::KILL as KILL_CAP;
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
@@ -128,7 +128,7 @@ pub fn take_pending_signal_in(table: &mut ProcessTable, slot: usize, mask: u64) 
 /// Alternate signal stack configured for the running process.
 ///
 /// Returns `EAGAIN` before the process table exists or when the current slot
-/// is empty. A slot that never called `sigaltstack` reports `SS_DISABLE`.
+/// is empty. A slot that never configured an alternate stack reports disabled.
 pub fn current_altstack() -> KernelResult<AltStack> {
     let table = PROCESSES.lock();
     current_process(&table)
@@ -409,8 +409,7 @@ impl SignalTarget {
 /// Resolve a `kill`/`tkill` PID argument to a destination.
 ///
 /// `pid > 0` names a process, `pid == 0` the caller's process group and
-/// `pid < 0` the group `-pid` (Linux semantics without the `kill(-1)` special
-/// case).
+/// `pid < 0` the group `-pid` (without the `kill(-1)` broadcast special case).
 fn signal_target(table: &ProcessTable, pid: i64) -> Option<SignalTarget> {
     if pid > 0 {
         Some(SignalTarget::Pid(pid as u64))
@@ -496,7 +495,7 @@ fn can_signal(sender: Option<SignalSender>, target: &Process, signal: u64) -> bo
         || sender.cred.euid == target_cred.uid
         || sender.cred.uid == target_cred.suid
         || sender.cred.uid == target_cred.uid
-        || sender.cred.has_cap_effective(CAP_KILL)
+        || sender.cred.has_cap_effective(KILL_CAP)
     {
         return true;
     }

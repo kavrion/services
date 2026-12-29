@@ -4,7 +4,7 @@
 //! descriptor. It is armed by `timerfd_settime` on the `CLOCK_REALTIME`,
 //! `CLOCK_MONOTONIC` or `CLOCK_BOOTTIME` clock; a read returns the accumulated
 //! expiration count as a little-endian `u64` and resets it. `poll`/`epoll`
-//! report `POLLIN` as soon as at least one expiration is pending.
+//! report read readiness as soon as at least one expiration is pending.
 //!
 //! The timer never busy-waits: a blocking read or a `poll`/`epoll` wait stores
 //! the deadline derived from the calibrated monotonic clock, and the existing
@@ -339,7 +339,7 @@ const _: () = assert!(size_of::<Timespec>() == 16);
 mod tests {
     use super::*;
     use crate::fd::{
-        EPOLL_CTL_ADD, POLLIN, POLLOUT, epoll_collect, fd_close, fd_close_all, fd_dup,
+        EpollOp, Interest, Readiness, epoll_collect, fd_close, fd_close_all, fd_dup,
         fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_init, fd_poll, fd_read,
         fd_set_status_flags, fd_status_flags,
     };
@@ -456,21 +456,27 @@ mod tests {
             .settime(TimerfdSetFlags::default(), spec(0, 150), spec(0, 100))
             .unwrap();
 
-        assert_eq!(fd_poll(SLOT, fd, POLLIN | POLLOUT), 0);
+        assert_eq!(
+            fd_poll(SLOT, fd, Readiness::READABLE | Readiness::WRITABLE),
+            Readiness::NONE
+        );
         clock.advance(100);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
         clock.advance(60);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), POLLIN);
-        assert_eq!(fd_poll(SLOT, fd, POLLOUT), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::READABLE);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::WRITABLE), Readiness::NONE);
         let epfd = fd_epoll_create(SLOT, false).unwrap();
         let state = fd_epoll_state(SLOT, epfd).unwrap();
-        fd_epoll_ctl(SLOT, epfd, EPOLL_CTL_ADD, fd, POLLIN as u32, 0x71).unwrap();
+        fd_epoll_ctl(SLOT, epfd, EpollOp::Add, fd, Interest::READABLE, 0x71).unwrap();
         // The programmed deadline already elapsed at t=160 ms, so the next
         // wake tick is the current one.
         assert_eq!(epoll_next_deadline(SLOT, &state), Some(0));
-        assert_eq!(epoll_collect(SLOT, &state, 4), [(POLLIN as u32, 0x71)]);
+        assert_eq!(
+            epoll_collect(SLOT, &state, 4),
+            [(Readiness::READABLE, 0x71)]
+        );
         assert_eq!(read_count(fd), 1);
-        assert_eq!(fd_poll(SLOT, fd, POLLIN), 0);
+        assert_eq!(fd_poll(SLOT, fd, Readiness::READABLE), Readiness::NONE);
 
         clock.advance(300);
         assert_eq!(read_count(fd), 3);

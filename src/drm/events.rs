@@ -1,18 +1,47 @@
-//! Per-open DRM event queue (flip completion and vblank events).
+//! Per-open DRM event queue (flip completion, vblank and CRTC sequence).
 //!
-//! Linux delivers DRM events to userland through `read()` on the DRM file
-//! descriptor, where every event is a complete `struct drm_event` record and
-//! `poll(POLLIN)` wakes when one is queued. The queue is bounded and never
-//! blocks: a full queue drops the new event and counts the drop.
+//! Events are stored in the neutral [`DrmEvent`] model. The `abi-linux`
+//! personality installs an [`DrmEventCodec`] that renders each event into the
+//! Linux 32-byte event record; without a codec `read()` is not supported.
 
-use kernel_gfx::drm::{DRM_EVENT_VBLANK_BYTES, DrmEventVblank};
+use kernel_core::sync::SpinLock;
+use kernel_core::{KernelError, KernelResult};
+use kernel_gfx::drm::DrmEvent;
 
-/// Maximum queued events per open DRM file (32 bytes each).
+/// Maximum queued events per open DRM file.
 pub const EVENT_QUEUE_CAPACITY: usize = 32;
+
+/// Wire codec installed by the ABI personality for DRM `read()`.
+#[derive(Clone, Copy)]
+pub struct DrmEventCodec {
+    pub event_size: usize,
+    pub encode: fn(&DrmEvent, &mut [u8]) -> bool,
+}
+
+static EVENT_CODEC: SpinLock<Option<DrmEventCodec>> = SpinLock::new(None);
+
+/// Install the ABI DRM event codec.
+pub fn set_event_codec(codec: DrmEventCodec) {
+    *EVENT_CODEC.lock() = Some(codec);
+}
+
+/// Clear the installed DRM event codec (host tests).
+pub fn clear_event_codec() {
+    *EVENT_CODEC.lock() = None;
+}
+
+/// Whether a DRM event codec is installed.
+pub fn event_codec_installed() -> bool {
+    EVENT_CODEC.lock().is_some()
+}
+
+pub(crate) fn event_codec() -> Option<DrmEventCodec> {
+    *EVENT_CODEC.lock()
+}
 
 /// Bounded flip/vblank event ring.
 pub struct EventQueue {
-    slots: [DrmEventVblank; EVENT_QUEUE_CAPACITY],
+    slots: [DrmEvent; EVENT_QUEUE_CAPACITY],
     head: usize,
     len: usize,
     dropped: u64,
@@ -27,9 +56,7 @@ impl Default for EventQueue {
 impl EventQueue {
     pub const fn new() -> Self {
         Self {
-            slots: [DrmEventVblank {
-                type_: 0,
-                length: 0,
+            slots: [DrmEvent::Vblank {
                 user_data: 0,
                 tv_sec: 0,
                 tv_usec: 0,
@@ -57,7 +84,7 @@ impl EventQueue {
     }
 
     /// Queue one event; drops the newest event when the ring is full.
-    pub fn push(&mut self, event: DrmEventVblank) -> bool {
+    pub fn push(&mut self, event: DrmEvent) -> bool {
         if self.len >= EVENT_QUEUE_CAPACITY {
             self.dropped = self.dropped.saturating_add(1);
             return false;
@@ -69,7 +96,7 @@ impl EventQueue {
     }
 
     /// Pop one event for encoding into a user buffer.
-    pub fn pop(&mut self) -> Option<DrmEventVblank> {
+    pub fn pop(&mut self) -> Option<DrmEvent> {
         if self.len == 0 {
             return None;
         }
@@ -80,18 +107,15 @@ impl EventQueue {
     }
 }
 
-/// Build a flip/vblank event record with a 32-byte payload length.
+/// Build a vblank event.
 pub const fn vblank_event(
-    type_: u32,
     user_data: u64,
     tv_sec: u32,
     tv_usec: u32,
     sequence: u32,
     crtc_id: u32,
-) -> DrmEventVblank {
-    DrmEventVblank {
-        type_,
-        length: DRM_EVENT_VBLANK_BYTES as u32,
+) -> DrmEvent {
+    DrmEvent::Vblank {
         user_data,
         tv_sec,
         tv_usec,
@@ -100,37 +124,30 @@ pub const fn vblank_event(
     }
 }
 
-/// Build a `CRTC_SEQUENCE` event using the 32-byte vblank slot layout.
-///
-/// On the wire the tail fields are a 64-bit `time_ns` followed by a 64-bit
-/// `sequence`; writing them as little-endian 32-bit halves through the vblank
-/// layout produces exactly the `drm_event_crtc_sequence` byte order.
-pub const fn crtc_sequence_event(user_data: u64, time_ns: i64, sequence: u64) -> DrmEventVblank {
-    let time = time_ns as u64;
-    DrmEventVblank {
-        type_: kernel_gfx::drm::DRM_EVENT_CRTC_SEQUENCE,
-        length: DRM_EVENT_VBLANK_BYTES as u32,
+/// Build a flip-complete event.
+pub const fn flip_complete_event(
+    user_data: u64,
+    tv_sec: u32,
+    tv_usec: u32,
+    sequence: u32,
+    crtc_id: u32,
+) -> DrmEvent {
+    DrmEvent::FlipComplete {
         user_data,
-        tv_sec: (time & 0xffff_ffff) as u32,
-        tv_usec: (time >> 32) as u32,
-        sequence: (sequence & 0xffff_ffff) as u32,
-        crtc_id: (sequence >> 32) as u32,
+        tv_sec,
+        tv_usec,
+        sequence,
+        crtc_id,
     }
 }
 
-/// Encode one event into the 32-byte x86_64 `struct drm_event_vblank` layout.
-pub fn encode_event(event: &DrmEventVblank, out: &mut [u8]) -> bool {
-    if out.len() < DRM_EVENT_VBLANK_BYTES {
-        return false;
+/// Build a CRTC sequence event.
+pub const fn crtc_sequence_event(user_data: u64, time_ns: i64, sequence: u64) -> DrmEvent {
+    DrmEvent::CrtcSequence {
+        user_data,
+        time_ns,
+        sequence,
     }
-    out[0..4].copy_from_slice(&event.type_.to_le_bytes());
-    out[4..8].copy_from_slice(&event.length.to_le_bytes());
-    out[8..16].copy_from_slice(&event.user_data.to_le_bytes());
-    out[16..20].copy_from_slice(&event.tv_sec.to_le_bytes());
-    out[20..24].copy_from_slice(&event.tv_usec.to_le_bytes());
-    out[24..28].copy_from_slice(&event.sequence.to_le_bytes());
-    out[28..32].copy_from_slice(&event.crtc_id.to_le_bytes());
-    true
 }
 
 /// Convert monotonic nanoseconds into event timestamp fields.
@@ -143,97 +160,100 @@ pub fn monotonic_timestamp_u32(nanos: u64) -> (u32, u32) {
     )
 }
 
-/// Copy as many complete events as fit in `buffer`; returns bytes written.
+/// Copy as many complete encoded events as fit in `buffer`; returns bytes
+/// written (0 when no codec is installed, no event is queued or the buffer is
+/// too small).
 pub fn read_events(queue: &mut EventQueue, buffer: &mut [u8]) -> usize {
+    let Some(codec) = event_codec() else {
+        return 0;
+    };
+    if codec.event_size == 0 {
+        return 0;
+    }
     let mut offset = 0usize;
-    while buffer.len().saturating_sub(offset) >= DRM_EVENT_VBLANK_BYTES {
+    while buffer.len().saturating_sub(offset) >= codec.event_size {
         let Some(event) = queue.pop() else {
             break;
         };
-        if !encode_event(&event, &mut buffer[offset..offset + DRM_EVENT_VBLANK_BYTES]) {
+        if !(codec.encode)(&event, &mut buffer[offset..offset + codec.event_size]) {
             break;
         }
-        offset += DRM_EVENT_VBLANK_BYTES;
+        offset += codec.event_size;
     }
     offset
+}
+
+pub(crate) fn event_size_or_error() -> KernelResult<usize> {
+    let codec = event_codec().ok_or(KernelError::NotSupported)?;
+    if codec.event_size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(codec.event_size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_gfx::drm::{DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK};
+
+    fn encode_test(event: &DrmEvent, out: &mut [u8]) -> bool {
+        if out.len() < 4 {
+            return false;
+        }
+        let tag: u32 = match event {
+            DrmEvent::Vblank { .. } => 1,
+            DrmEvent::FlipComplete { .. } => 2,
+            DrmEvent::CrtcSequence { .. } => 3,
+        };
+        out[..4].copy_from_slice(&tag.to_le_bytes());
+        true
+    }
 
     #[test]
     fn queue_is_fifo_and_bounded() {
         let mut queue = EventQueue::new();
         assert!(queue.is_empty());
         for index in 0..EVENT_QUEUE_CAPACITY {
-            assert!(queue.push(vblank_event(
-                DRM_EVENT_FLIP_COMPLETE,
-                index as u64,
-                1,
-                2,
-                index as u32,
-                1
-            )));
+            assert!(queue.push(flip_complete_event(index as u64, 1, 2, index as u32, 1)));
         }
         assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY);
-        assert!(!queue.push(vblank_event(DRM_EVENT_VBLANK, 99, 0, 0, 0, 1)));
+        assert!(!queue.push(vblank_event(99, 0, 0, 0, 1)));
         assert_eq!(queue.dropped(), 1);
         let first = queue.pop().unwrap();
-        assert_eq!(first.user_data, 0);
+        assert_eq!(
+            first,
+            DrmEvent::FlipComplete {
+                user_data: 0,
+                tv_sec: 1,
+                tv_usec: 2,
+                sequence: 0,
+                crtc_id: 1,
+            }
+        );
         assert_eq!(queue.len(), EVENT_QUEUE_CAPACITY - 1);
     }
 
     #[test]
-    fn encode_event_matches_drm_event_vblank_layout() {
-        let event = vblank_event(DRM_EVENT_FLIP_COMPLETE, 0x1122_3344_5566_7788, 7, 8, 9, 1);
-        let mut bytes = [0u8; DRM_EVENT_VBLANK_BYTES];
-        assert!(encode_event(&event, &mut bytes));
-        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 32);
-        assert_eq!(
-            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            0x1122_3344_5566_7788
-        );
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 7);
-        assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 8);
-        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 9);
-        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 1);
-        assert!(!encode_event(&event, &mut [0u8; 31]));
-    }
-
-    #[test]
-    fn read_events_returns_only_complete_records() {
+    fn read_events_uses_the_installed_codec() {
+        clear_event_codec();
         let mut queue = EventQueue::new();
-        queue.push(vblank_event(DRM_EVENT_VBLANK, 1, 0, 0, 1, 1));
-        queue.push(vblank_event(DRM_EVENT_FLIP_COMPLETE, 2, 0, 0, 2, 1));
-        let mut buffer = [0u8; 40];
-        assert_eq!(read_events(&mut queue, &mut buffer), 32);
-        assert_eq!(queue.len(), 1);
-        let mut small = [0u8; 16];
+        queue.push(vblank_event(1, 0, 0, 1, 1));
+        let mut buffer = [0u8; 16];
+        assert_eq!(read_events(&mut queue, &mut buffer), 0);
+        set_event_codec(DrmEventCodec {
+            event_size: 4,
+            encode: encode_test,
+        });
+        assert_eq!(read_events(&mut queue, &mut buffer), 4);
+        assert_eq!(u32::from_le_bytes(buffer[0..4].try_into().unwrap()), 1);
+        queue.push(flip_complete_event(2, 0, 0, 2, 1));
+        queue.push(vblank_event(3, 0, 0, 3, 1));
+        assert_eq!(read_events(&mut queue, &mut buffer), 8);
+        assert_eq!(u32::from_le_bytes(buffer[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(buffer[4..8].try_into().unwrap()), 1);
+        let mut small = [0u8; 2];
+        queue.push(vblank_event(3, 0, 0, 3, 1));
         assert_eq!(read_events(&mut queue, &mut small), 0);
-        let mut full = [0u8; 64];
-        assert_eq!(read_events(&mut queue, &mut full), 32);
-        assert_eq!(read_events(&mut queue, &mut full), 0);
-    }
-
-    #[test]
-    fn crtc_sequence_event_encodes_two_64_bit_fields() {
-        let event = crtc_sequence_event(0x55, 0x0000_0001_0000_0002, 0x0000_0003_0000_0004);
-        let mut bytes = [0u8; DRM_EVENT_VBLANK_BYTES];
-        assert!(encode_event(&event, &mut bytes));
-        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 3);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 32);
-        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 0x55);
-        assert_eq!(
-            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            0x0000_0001_0000_0002
-        );
-        assert_eq!(
-            u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
-            0x0000_0003_0000_0004
-        );
+        clear_event_codec();
     }
 
     #[test]

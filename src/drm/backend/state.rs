@@ -9,8 +9,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    DRM_MAX_DUMB_HANDLES, DRM_MAX_DUMB_HEIGHT, DRM_MAX_DUMB_WIDTH, DRM_MAX_FRAMEBUFFERS,
-    DRM_MODE_DPMS_ON, DrmError, DrmModeModeInfo, DumbBuffer, ScanoutInfo, dumb_pitch,
+    BlobData, DisplayFormat, DisplayMode, Dpms, DrmError, DumbBuffer, MAX_DUMB_HANDLES,
+    MAX_DUMB_HEIGHT, MAX_DUMB_WIDTH, MAX_FRAMEBUFFERS, ScanoutInfo, dumb_pitch,
 };
 
 use super::super::memory::DumbMemory;
@@ -42,13 +42,13 @@ pub struct FbEntry {
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
-    pub format: u32,
+    pub format: DisplayFormat,
     pub handle: u32,
 }
 
 /// One property blob (mode blob or user-created property blob).
 pub struct BlobEntry {
-    pub data: Vec<u8>,
+    pub data: BlobData,
     /// Reference count: user handle plus current KMS state references.
     pub refs: u32,
 }
@@ -76,7 +76,7 @@ pub struct SyncobjEntry {
 }
 
 pub struct BackendState {
-    pub mode: DrmModeModeInfo,
+    pub mode: DisplayMode,
     pub dumbs: BTreeMap<u32, DumbEntry>,
     pub fbs: BTreeMap<u32, FbEntry>,
     pub scanout: ScanoutInfo,
@@ -87,7 +87,7 @@ pub struct BackendState {
     pub vblank_sequence: u64,
     /// Owner file id of the current DRM master, if any.
     pub master: Option<u64>,
-    pub connector_dpms: u32,
+    pub connector_dpms: Dpms,
     pub plane: PlaneState,
     pub cursor: PlaneState,
     pub blobs: BTreeMap<u32, BlobEntry>,
@@ -111,7 +111,7 @@ pub struct BackendState {
 
 impl BackendState {
     pub fn new() -> Self {
-        let mode = DrmModeModeInfo::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_REFRESH_HZ);
+        let mode = DisplayMode::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_REFRESH_HZ);
         let mut state = Self {
             mode,
             dumbs: BTreeMap::new(),
@@ -123,7 +123,7 @@ impl BackendState {
             page_flip_fence: 0,
             vblank_sequence: 0,
             master: None,
-            connector_dpms: DRM_MODE_DPMS_ON,
+            connector_dpms: Dpms::On,
             plane: PlaneState::default(),
             cursor: PlaneState::default(),
             blobs: BTreeMap::new(),
@@ -141,20 +141,20 @@ impl BackendState {
             legacy_gamma: Vec::new(),
         };
         state.in_formats_blob = state
-            .install_internal_blob(crate::drm::props::in_formats_blob())
+            .install_internal_blob(BlobData::InFormats(crate::drm::props::in_formats()))
             .unwrap_or(0);
         state.edid_blob = state
-            .install_internal_blob(crate::drm::props::synth_edid(
+            .install_internal_blob(BlobData::Raw(crate::drm::props::synth_edid(
                 DEFAULT_WIDTH,
                 DEFAULT_HEIGHT,
                 DEFAULT_REFRESH_HZ,
-            ))
+            )))
             .unwrap_or(0);
         state
     }
 
     /// Install an immutable internal blob with one persistent reference.
-    pub fn install_internal_blob(&mut self, data: Vec<u8>) -> Option<u32> {
+    pub fn install_internal_blob(&mut self, data: BlobData) -> Option<u32> {
         let id = self.allocate_blob()?;
         self.blobs.insert(id, BlobEntry { data, refs: 1 });
         Some(id)
@@ -207,7 +207,7 @@ impl BackendState {
         let refresh = self.mode.vrefresh.max(1);
         let data = crate::drm::props::synth_edid(width, height, refresh);
         if let Some(blob) = self.blobs.get_mut(&self.edid_blob) {
-            blob.data = data;
+            blob.data = BlobData::Raw(data);
         }
     }
 
@@ -224,7 +224,7 @@ impl BackendState {
     }
 
     pub fn allocate_handle(&mut self) -> Option<u32> {
-        for _ in 0..=DRM_MAX_DUMB_HANDLES {
+        for _ in 0..=MAX_DUMB_HANDLES {
             let handle = self.next_handle.max(1);
             self.next_handle = handle.checked_add(1).unwrap_or(1);
             if !self.dumbs.contains_key(&handle) {
@@ -235,7 +235,7 @@ impl BackendState {
     }
 
     pub fn allocate_fb(&mut self) -> Option<u32> {
-        for _ in 0..=DRM_MAX_FRAMEBUFFERS {
+        for _ in 0..=MAX_FRAMEBUFFERS {
             let id = self.next_fb.max(1);
             self.next_fb = id.checked_add(1).unwrap_or(1);
             if !self.fbs.contains_key(&id) {
@@ -274,7 +274,7 @@ impl BackendState {
         pitch: u32,
         handle: u32,
     ) -> Result<(), DrmError> {
-        if width == 0 || height == 0 || width > DRM_MAX_DUMB_WIDTH || height > DRM_MAX_DUMB_HEIGHT {
+        if width == 0 || height == 0 || width > MAX_DUMB_WIDTH || height > MAX_DUMB_HEIGHT {
             return Err(DrmError::InvalidArgument);
         }
         let dumb = self.dumbs.get(&handle).ok_or(DrmError::NotFound)?;
@@ -292,10 +292,10 @@ impl BackendState {
         width: u32,
         height: u32,
         pitch: u32,
-        format: u32,
+        format: DisplayFormat,
         handle: u32,
     ) -> Result<u32, DrmError> {
-        if self.fbs.len() >= DRM_MAX_FRAMEBUFFERS {
+        if self.fbs.len() >= MAX_FRAMEBUFFERS {
             return Err(DrmError::NoSpace);
         }
         let id = self.allocate_fb().ok_or(DrmError::NoSpace)?;

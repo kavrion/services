@@ -10,21 +10,23 @@
 //!
 //! The stack itself owns retransmission, RTT/RTO timers, out-of-order
 //! reassembly, peer-window tracking, congestion control, keepalive and
-//! `TIME_WAIT`; this layer applies socket options (`SO_KEEPALIVE`/`TCP_KEEP*`,
-//! `SO_SNDBUF`/`SO_RCVBUF`, `IP_TOS`, `SO_BINDTODEVICE`, timeout hints) and
-//! maps asynchronous errors to `SO_ERROR`/I/O results.
+//! `TIME_WAIT`; this layer applies socket options (keepalive,
+//! the send buffer/the receive buffer, IPv4 TOS, device binding, timeout hints) and
+//! maps asynchronous errors to socket error/I/O results.
 
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
+use kernel_net::ShutdownHow;
+
 use super::{
-    ARP_POLL_LIMIT, Ipv4Addr, NetStack, STACK, SockOptValue, SockOptions, TCP_MAX_BACKLOG,
-    TcpAccepted, TcpState, TimestampState, arp_pending, bind_device_allows, is_up, local_ip,
-    next_hop, poll, recv_deadline, tcp_clear_keepalive, tcp_error, tcp_set_keepalive,
+    ARP_POLL_LIMIT, Ipv4Addr, NetStack, STACK, SockOptions, SocketOption, SocketOptionValue,
+    TCP_MAX_BACKLOG, TcpAccepted, TcpState, TimestampState, arp_pending, bind_device_allows, is_up,
+    local_ip, next_hop, poll, recv_deadline, tcp_clear_keepalive, tcp_error, tcp_set_keepalive,
     tcp_set_recv_buffer, tcp_set_send_buffer, tcp_set_tos, tcp_take_error, with_stack,
 };
 
-/// Default connect wait budget when `SO_SNDTIMEO` is zero.
+/// Default connect wait budget when the send timeout is zero.
 const TCP_CONNECT_TIMEOUT_MS: u64 = 5_000;
 /// Busy-poll iteration guard for the connect handshake loop.
 const TCP_CONNECT_POLL_LIMIT: u32 = 2_000_000;
@@ -85,7 +87,7 @@ pub fn tcp_recv(port: u16, buf: &mut [u8]) -> KernelResult<Option<usize>> {
     with_stack(|stack| stack.tcp_recv(port, buf))
 }
 
-/// Copia datos TCP encolados sin consumirlos (`MSG_PEEK`).
+/// Copia datos TCP encolados sin consumirlos (peek).
 pub fn tcp_peek(port: u16, buf: &mut [u8]) -> KernelResult<Option<usize>> {
     with_stack(|stack| stack.tcp_peek(port, buf))
 }
@@ -106,7 +108,7 @@ pub fn tcp_readable(port: u16) -> bool {
         .is_some_and(|stack| stack.tcp_readable(port))
 }
 
-/// Generación monótona de actividad RX para `EPOLLET`.
+/// Generación monótona de actividad RX para entrega edge-triggered.
 pub fn tcp_activity(port: u16) -> Option<u64> {
     STACK
         .lock()
@@ -177,7 +179,7 @@ struct TcpStateCell {
     local_port: Option<u16>,
     /// The socket sits in the `kernel-net` passive table.
     listening: bool,
-    /// `accept4`'s `SOCK_NONBLOCK`: stored on the accepted descriptor.
+    /// `accept4`'s non-blocking: stored on the accepted descriptor.
     nonblock: bool,
 }
 
@@ -260,7 +262,7 @@ impl TcpSocket {
     ///
     /// El handshake lo conduce la pila con retransmisión del SYN y RTO real;
     /// este bucle acotado drena la pila hasta `Established`, `Closed` o el
-    /// timeout de `SO_SNDTIMEO` (5 s por defecto) y devuelve el error real
+    /// timeout de the send timeout (5 s por defecto) y devuelve el error real
     /// (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`, ...).
     pub fn connect(&self, dst: (Ipv4Addr, u16)) -> KernelResult<()> {
         if !is_up() {
@@ -396,8 +398,8 @@ impl TcpSocket {
     /// Envía datos por una conexión establecida.
     ///
     /// Acepta hasta el hueco de la cola de envío (128 KiB por defecto o
-    /// `SO_SNDBUF`) y devuelve los bytes aceptados. Un ARP pendiente se espera
-    /// de forma acotada; si la cola está llena y hay `SO_SNDTIMEO`, espera
+    /// the send buffer) y devuelve los bytes aceptados. Un ARP pendiente se espera
+    /// de forma acotada; si la cola está llena y hay the send timeout, espera
     /// hasta ese plazo antes de devolver `EAGAIN`.
     pub fn send(&self, data: &[u8]) -> KernelResult<usize> {
         if !is_up() {
@@ -450,7 +452,7 @@ impl TcpSocket {
         self.read_inner(buf, false)
     }
 
-    /// Read honoring `MSG_DONTWAIT` (never waits for `SO_RCVTIMEO`).
+    /// Read honoring non-blocking receive (never waits for the receive timeout).
     pub fn read_nonblock(&self, buf: &mut [u8]) -> KernelResult<usize> {
         self.read_inner(buf, true)
     }
@@ -503,12 +505,12 @@ impl TcpSocket {
         }
     }
 
-    /// Copia datos de la cola RX sin consumirlos (`MSG_PEEK`).
+    /// Copia datos de la cola RX sin consumirlos (peek).
     pub fn peek(&self, buf: &mut [u8]) -> KernelResult<usize> {
         self.peek_inner(buf, false)
     }
 
-    /// Peek honoring `MSG_DONTWAIT` (never waits for `SO_RCVTIMEO`).
+    /// Peek honoring non-blocking receive (never waits for the receive timeout).
     pub fn peek_nonblock(&self, buf: &mut [u8]) -> KernelResult<usize> {
         self.peek_inner(buf, true)
     }
@@ -549,13 +551,13 @@ impl TcpSocket {
         }
     }
 
-    /// Generación de actividad RX de la conexión para `EPOLLET`.
+    /// Generación de actividad RX de la conexión para entrega edge-triggered.
     pub fn edge_activity(&self) -> Option<u64> {
         let port = self.state.lock().port?;
         tcp_activity(port)
     }
 
-    /// Readiness de lectura (`POLLIN`), incluido el EOF tras FIN/RST.
+    /// Readiness de lectura, incluido el EOF tras FIN/RST.
     pub fn readable(&self) -> bool {
         if !is_up() {
             return false;
@@ -569,7 +571,7 @@ impl TcpSocket {
         tcp_readable(port)
     }
 
-    /// Readiness de escritura (`POLLOUT`), con hueco en la cola de envío.
+    /// Readiness de escritura, con hueco en la cola de envío.
     pub fn writable(&self) -> bool {
         if !is_up() {
             return false;
@@ -599,28 +601,28 @@ impl TcpSocket {
         self.state.lock().listening
     }
 
-    /// Stored `O_NONBLOCK`/`SOCK_NONBLOCK` state shared by descriptor aliases.
+    /// Stored non-blocking flag/non-blocking state shared by descriptor aliases.
     pub fn nonblock(&self) -> bool {
         self.state.lock().nonblock
     }
 
-    /// Update the `O_NONBLOCK` status flag of this open socket description.
+    /// Update the non-blocking flag status flag of this open socket description.
     pub fn set_nonblock(&self, nonblock: bool) {
         self.state.lock().nonblock = nonblock;
     }
 
-    /// Store one `setsockopt` value and push applicable options to the stack.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> KernelResult<()> {
-        self.options.lock().set(level, optname, value, true)?;
+    /// Store one typed option and push applicable options to the stack.
+    pub fn set_option(&self, option: SocketOption, value: SocketOptionValue) -> KernelResult<()> {
+        self.options.lock().set(option, value, true)?;
         if let Some(port) = self.state.lock().port {
             self.sync_options(port);
         }
         Ok(())
     }
 
-    /// Answer one stored `getsockopt` value on this TCP socket.
-    pub fn get_option(&self, level: u64, optname: u64) -> KernelResult<SockOptValue> {
-        self.options.lock().get(level, optname, true)
+    /// Answer one stored typed option on this TCP socket.
+    pub fn get_option(&self, option: SocketOption) -> KernelResult<SocketOptionValue> {
+        self.options.lock().get(option, true)
     }
 
     /// Receive timestamp configuration for `recvmsg(2)`.
@@ -628,7 +630,7 @@ impl TcpSocket {
         self.options.lock().timestamp_state()
     }
 
-    /// Take and clear the asynchronous socket error for `SO_ERROR`.
+    /// Take and clear the asynchronous socket error for socket error.
     pub fn take_error(&self) -> Option<KernelError> {
         let port = self.state.lock().port?;
         tcp_take_error(port)
@@ -649,12 +651,9 @@ impl TcpSocket {
         tcp_close(port)
     }
 
-    /// `shutdown(2)`: `SHUT_WR`/`SHUT_RDWR` cierran; `SHUT_RD` no hace nada.
-    pub fn shutdown(&self, how: u64) -> KernelResult<()> {
-        if how > 2 {
-            return Err(KernelError::InvalidArgument);
-        }
-        if how != 0 {
+    /// Shutdown a stream: write/both directions close, read is a no-op.
+    pub fn shutdown(&self, how: ShutdownHow) -> KernelResult<()> {
+        if !matches!(how, ShutdownHow::Read) {
             self.close()?;
         }
         Ok(())

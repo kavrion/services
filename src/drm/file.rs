@@ -19,14 +19,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
-use kernel_fs::char::{CharDevice, DeviceMapping};
+use kernel_fs::char::{CharDevice, DeviceMapping, Readiness};
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DRM_EVENT_VBLANK_BYTES, DriverVersion, DrmError, DrmModeModeInfo,
+    CapValue, Capability, ConnectorInfo, CrtcState, DisplayMode, DriverVersion, DrmError,
     EncoderInfo, ResourceInfo, SetCrtcRequest,
 };
 
 use super::backend::DrmBackendOps;
-use super::events::{EventQueue, read_events};
+use super::events::{EventQueue, event_size_or_error, read_events};
 
 mod handles;
 mod modeset;
@@ -59,7 +59,7 @@ struct ClientState {
     universal_planes: bool,
     atomic: bool,
     aspect_ratio: bool,
-    name: [u8; kernel_gfx::drm::DRM_CLIENT_NAME_MAX_LEN],
+    name: [u8; kernel_gfx::drm::CLIENT_NAME_MAX],
     name_len: usize,
 }
 
@@ -69,7 +69,7 @@ impl Default for ClientState {
             universal_planes: false,
             atomic: false,
             aspect_ratio: false,
-            name: [0u8; kernel_gfx::drm::DRM_CLIENT_NAME_MAX_LEN],
+            name: [0u8; kernel_gfx::drm::CLIENT_NAME_MAX],
             name_len: 0,
         }
     }
@@ -178,7 +178,7 @@ impl DrmFile {
         self.backend.version()
     }
 
-    pub fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    pub fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         self.backend.get_cap(capability)
     }
 
@@ -275,13 +275,14 @@ impl DrmFile {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         self.backend.get_connector(connector_id, encoders, modes)
     }
 
     pub fn read_events(&self, buffer: &mut [u8]) -> KernelResult<usize> {
-        if buffer.len() < DRM_EVENT_VBLANK_BYTES {
+        let event_size = event_size_or_error()?;
+        if buffer.len() < event_size {
             return Err(KernelError::InvalidArgument);
         }
         let mut queue = self.events.lock();
@@ -292,12 +293,25 @@ impl DrmFile {
         Ok(written)
     }
 
-    pub fn poll_events(&self, events: i16) -> i16 {
-        const POLLIN: i16 = 0x0001;
-        if events & POLLIN != 0 && !self.events.lock().is_empty() {
-            POLLIN
+    /// Pop neutral events from the per-file queue (host tests and diagnostics).
+    pub fn take_events(&self, out: &mut [kernel_gfx::drm::DrmEvent]) -> usize {
+        let mut queue = self.events.lock();
+        let mut count = 0;
+        while count < out.len() {
+            let Some(event) = queue.pop() else {
+                break;
+            };
+            out[count] = event;
+            count += 1;
+        }
+        count
+    }
+
+    pub fn poll_events(&self, request: Readiness) -> Readiness {
+        if request.contains(Readiness::READABLE) && !self.events.lock().is_empty() {
+            Readiness::READABLE
         } else {
-            0
+            Readiness::NONE
         }
     }
 
@@ -377,15 +391,16 @@ impl DeviceMapping for DumbMapping {
 
 impl CharDevice for DrmFile {
     fn ioctl(&self, request: u32, arg: u64) -> KernelResult<i64> {
-        super::ioctl::dispatch(self, request, arg)
+        let hook = super::ioctl_hook().ok_or(KernelError::NotATerminal)?;
+        hook(self, request, arg)
     }
 
     fn read(&self, _offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
         self.read_events(buffer)
     }
 
-    fn poll(&self, events: i16) -> i16 {
-        self.poll_events(events)
+    fn poll(&self, request: Readiness) -> Readiness {
+        self.poll_events(request)
     }
 
     fn mmap(&self, offset: u64, length: u64) -> KernelResult<Option<Arc<dyn DeviceMapping>>> {

@@ -2,11 +2,11 @@
 //!
 //! [`kernel_net::stack`] owns the ICMP socket table and the echo/checksum
 //! handling; this wrapper adds the descriptor contract: lazy stack handle,
-//! automatic ping-id allocation, `SO_RCVTIMEO`-agnostic blocking through
-//! `Pending::NetRead`, connected-peer filtering and the stored `SOL_SOCKET`
+//! automatic ping-id allocation, the receive timeout-agnostic blocking through
+//! `Pending::NetRead`, connected-peer filtering and the stored socket option
 //! options.
 //!
-//! Unprivileged `SOCK_DGRAM` ping sockets are allowed for groups inside the
+//! Unprivileged datagram ping sockets are allowed for groups inside the
 //! kernel's `ping_group_range`. The range defaults to `0..=2^31-1`, matching
 //! the value Arch's systemd `50-default.conf` writes to
 //! `/proc/sys/net/ipv4/ping_group_range`. The procfs sysctl updates the range
@@ -21,8 +21,8 @@ use kernel_net::Ipv4Addr;
 use kernel_net::stack::IcmpKind;
 
 use super::{
-    SockOptValue, SockOptions, icmp_bind, icmp_close, icmp_open, icmp_readable, icmp_recv, is_up,
-    local_ip, send_icmp_with_arp_retry,
+    SockOptions, SocketOption, SocketOptionValue, icmp_bind, icmp_close, icmp_open, icmp_readable,
+    icmp_recv, is_up, local_ip, send_icmp_with_arp_retry,
 };
 
 /// Largest GID accepted by `net.ipv4.ping_group_range` (positive `gid_t`).
@@ -90,7 +90,7 @@ struct IcmpState {
     nonblock: bool,
 }
 
-/// Descriptor-facing ICMP socket (`SOCK_DGRAM` ping or `SOCK_RAW`).
+/// Descriptor-facing ICMP socket (datagram ping or raw).
 pub struct IcmpSocket {
     kind: IcmpKind,
     state: SpinLock<IcmpState>,
@@ -115,7 +115,7 @@ impl IcmpSocket {
         }
     }
 
-    /// `SOCK_DGRAM` ping or `SOCK_RAW` semantics.
+    /// datagram ping or raw semantics.
     pub fn kind(&self) -> IcmpKind {
         self.kind
     }
@@ -125,7 +125,7 @@ impl IcmpSocket {
         self.state.lock().nonblock
     }
 
-    /// Store `O_NONBLOCK`/`SOCK_NONBLOCK`.
+    /// Store non-blocking flag/non-blocking.
     pub fn set_nonblock(&self, nonblock: bool) {
         self.state.lock().nonblock = nonblock;
     }
@@ -288,14 +288,14 @@ impl IcmpSocket {
         is_up()
     }
 
-    /// Store one `setsockopt` value.
-    pub fn set_option(&self, level: u64, optname: u64, value: SockOptValue) -> KernelResult<()> {
-        self.options.lock().set(level, optname, value, false)
+    /// Store one typed option.
+    pub fn set_option(&self, option: SocketOption, value: SocketOptionValue) -> KernelResult<()> {
+        self.options.lock().set(option, value, false)
     }
 
-    /// Answer one `getsockopt` value.
-    pub fn get_option(&self, level: u64, optname: u64) -> KernelResult<SockOptValue> {
-        self.options.lock().get(level, optname, false)
+    /// Answer one stored typed option.
+    pub fn get_option(&self, option: SocketOption) -> KernelResult<SocketOptionValue> {
+        self.options.lock().get(option, false)
     }
 
     /// Receive timestamp configuration for `recvmsg(2)`.

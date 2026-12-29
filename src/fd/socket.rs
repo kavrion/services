@@ -24,7 +24,7 @@ pub fn fd_socket_install(slot: usize, socket: NetSocket, cloexec: bool) -> Kerne
     fd_insert(slot, FdObject::Socket(Arc::new(socket)), cloexec)
 }
 
-/// Install a socket with a pre-read `RLIMIT_NOFILE` limit (completion path).
+/// Install a socket with a pre-read descriptor limit (completion path).
 pub fn fd_tcp_accepted_with_limit(
     slot: usize,
     accepted: impl Into<AcceptedSocket>,

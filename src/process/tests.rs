@@ -83,7 +83,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: ProcessExitS
         altstack: AltStack::disabled(),
         umask: DEFAULT_UMASK,
         cred: Credentials::root(),
-        limits: DEFAULT_RLIMITS,
+        limits: DEFAULT_LIMITS,
         robust_list: RobustList::EMPTY,
         exit_status,
     }
@@ -661,7 +661,7 @@ fn cwd_defaults_to_root_and_rejects_invalid_paths() {
 }
 
 #[test]
-fn cwd_accepts_linux_path_max_and_max_length_components() {
+fn cwd_accepts_max_length_paths_and_components() {
     let mut cwd = Cwd::root();
     let component = "a".repeat(255);
     let mut path = String::new();
@@ -990,7 +990,7 @@ fn parent_auto_reap_honours_explicit_sig_ign_and_nocldwait() {
         0,
         CHILD,
         SigAction {
-            flags: crate::signals::action::NO_CLD_WAIT,
+            flags: crate::signals::action::NO_CHILD_WAIT,
             ..SigAction::default()
         },
     );
@@ -1715,10 +1715,8 @@ fn process_tables_fit_the_documented_static_footprint() {
 }
 
 #[test]
-fn rlimits_are_stored_validated_and_visible_to_enforcement_hooks() {
+fn resource_limits_are_stored_validated_and_visible_to_enforcement_hooks() {
     use core::sync::atomic::Ordering;
-
-    use kavrion_abi::types::Rlimit;
 
     let _guard = super::test_support::TABLE_TEST_LOCK.lock();
     super::test_support::clear();
@@ -1726,41 +1724,45 @@ fn rlimits_are_stored_validated_and_visible_to_enforcement_hooks() {
     super::test_support::install(0, 1, TaskState::Running);
 
     assert_eq!(
-        current_rlimit(RLIMIT_NOFILE).unwrap().rlim_cur,
+        current_resource_limit(Resource::NoFile).unwrap().current,
         crate::fd::FD_MAX as u64
     );
-    assert_eq!(current_rlimit(RLIMIT_AS).unwrap().rlim_cur, u64::MAX);
     assert_eq!(
-        current_rlimit(RLIMIT_STACK).unwrap().rlim_cur,
+        current_resource_limit(Resource::AddressSpace)
+            .unwrap()
+            .current,
+        u64::MAX
+    );
+    assert_eq!(
+        current_resource_limit(Resource::Stack).unwrap().current,
         8 * 1024 * 1024
     );
     assert_eq!(
-        current_rlimit(16).unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    assert_eq!(
-        set_current_rlimit(
-            RLIMIT_NOFILE,
-            Rlimit {
-                rlim_cur: 256,
-                rlim_max: 128,
+        set_current_resource_limit(
+            Resource::NoFile,
+            ResourceLimit {
+                current: 256,
+                maximum: 128,
             }
         )
         .unwrap_err(),
         KernelError::InvalidArgument
     );
 
-    let previous = set_current_rlimit(
-        RLIMIT_NOFILE,
-        Rlimit {
-            rlim_cur: 128,
-            rlim_max: crate::fd::FD_MAX as u64,
+    let previous = set_current_resource_limit(
+        Resource::NoFile,
+        ResourceLimit {
+            current: 128,
+            maximum: crate::fd::FD_MAX as u64,
         },
     )
     .unwrap();
-    assert_eq!(previous.rlim_cur, crate::fd::FD_MAX as u64);
-    assert_eq!(current_rlimit(RLIMIT_NOFILE).unwrap().rlim_cur, 128);
-    assert_eq!(rlimit_cur_for_slot(0, RLIMIT_NOFILE as usize), 128);
+    assert_eq!(previous.current, crate::fd::FD_MAX as u64);
+    assert_eq!(
+        current_resource_limit(Resource::NoFile).unwrap().current,
+        128
+    );
+    assert_eq!(resource_limit_for_slot(0, Resource::NoFile), 128);
 
     // A non-root process cannot raise the hard limit without SYS_RESOURCE.
     let mut creds = Credentials::root();
@@ -1769,11 +1771,11 @@ fn rlimits_are_stored_validated_and_visible_to_enforcement_hooks() {
     creds.caps = CapabilitySets::empty();
     super::test_support::set_credentials(0, creds);
     assert_eq!(
-        set_current_rlimit(
-            RLIMIT_NOFILE,
-            Rlimit {
-                rlim_cur: 128,
-                rlim_max: crate::fd::FD_MAX as u64 + 1,
+        set_current_resource_limit(
+            Resource::NoFile,
+            ResourceLimit {
+                current: 128,
+                maximum: crate::fd::FD_MAX as u64 + 1,
             }
         )
         .unwrap_err(),

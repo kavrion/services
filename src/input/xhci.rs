@@ -30,8 +30,9 @@ use kernel_drivers::xhci::{
     fill_key_bitmap, probe_layout,
 };
 
-use super::{EV_BITS_BYTES, InputInfo};
+use super::{EVENT_BITS_BYTES, InputInfo};
 use crate::mmio_mapper::ActivePageTablesMapper;
+use kernel_gfx::input::EventType;
 
 /// PCI command register offset.
 const PCI_COMMAND: u16 = 0x04;
@@ -98,7 +99,7 @@ pub struct XhciProbe {
     pub bar: PhysAddr,
 }
 
-/// Fast path data for `EVIOCGID`.
+/// Fast path device-id data.
 pub struct XhciIds {
     pub bustype: u16,
     pub vendor: u16,
@@ -152,8 +153,9 @@ fn input_info(ids: XhciIds) -> InputInfo {
     fill_key_bitmap(&mut key_bits);
     info.key_bits[..KEY_BITS_BYTES].copy_from_slice(&key_bits);
     info.key_bits_len = KEY_BITS_BYTES;
-    info.ev_bits[0] = 0x01 | 0x02; // EV_SYN | EV_KEY
-    info.ev_bits_len = EV_BITS_BYTES;
+    super::evdev::set_bit(&mut info.ev_bits, EventType::Syn.as_u16());
+    super::evdev::set_bit(&mut info.ev_bits, EventType::Key.as_u16());
+    info.ev_bits_len = EVENT_BITS_BYTES;
     info.ids = kernel_drivers::virtio_input::VirtioInputDevIds {
         bustype: ids.bustype,
         vendor: ids.vendor,

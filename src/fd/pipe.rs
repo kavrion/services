@@ -153,7 +153,7 @@ impl Pipe {
     /// `(readable, hangup)` readiness of the read side.
     ///
     /// A non-empty buffer is readable; an empty buffer whose writers are all
-    /// gone is a readable EOF (`read` returns 0) and reports `POLLHUP`.
+    /// gone is a readable EOF (`read` returns 0) and reports hangup.
     pub fn poll_read(&self) -> (bool, bool) {
         let state = self.state.lock();
         (
@@ -165,7 +165,7 @@ impl Pipe {
     /// `(writable, error)` readiness of the write side.
     ///
     /// Free space with a live reader is writable. Without readers the write
-    /// fails with `EPIPE`, so callers see `POLLERR|POLLHUP` instead.
+    /// fails with `EPIPE`, so callers see error plus hangup instead.
     pub fn poll_write(&self) -> (bool, bool) {
         let state = self.state.lock();
         (

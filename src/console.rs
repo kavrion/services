@@ -1,95 +1,49 @@
 //! Early kernel console and the shared terminal state.
 //!
 //! The serial line is the only terminal: every console descriptor and the
-//! devtmpfs `console`/`tty` nodes report the same [`Termios`] and [`WinSize`].
-//! Job control only needs the foreground process group, which `TIOCSPGRP` and
-//! `TIOCGPGRP` update and read.
+//! devtmpfs `console`/`tty` nodes report the same neutral [`TerminalConfig`]
+//! and [`WindowSize`]. The Linux `termios`/`winsize` encoding and numeric
+//! ioctl values live in the `abi-linux` personality.
 
 pub mod klog;
+#[cfg(test)]
+mod pty_tests;
+pub mod terminal;
 
-use kavrion_abi::types::{Termios, WinSize};
+pub use terminal::{
+    ControlChar, ControlChars, FlushQueue, InputFlags, LocalFlags, OutputFlags, TerminalConfig,
+    WindowSize,
+};
+
 use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 
-/// `ICRNL`: map CR to NL on input.
-pub const ICRNL: u32 = 0x100;
-/// `OPOST`: post-process output.
-pub const OPOST: u32 = 0x1;
-/// `ISIG`: enable INTR/QUIT/SUSP/TSTP terminal events.
-pub const ISIG: u32 = 0x1;
-/// `ICANON`: canonical (line-oriented) input.
-pub const ICANON: u32 = 0x2;
-/// `ECHO`: echo input characters.
-pub const ECHO: u32 = 0x8;
-/// `ECHOE`: echo erase as backspace-space-backspace.
-pub const ECHOE: u32 = 0x10;
-/// `ECHOK`: echo KILL.
-pub const ECHOK: u32 = 0x20;
-/// `TOSTOP`: notify the foreground group when a background process writes.
-pub const TOSTOP: u32 = 0x100;
-/// `IEXTEN`: enable implementation-defined input processing.
-pub const IEXTEN: u32 = 0x8000;
-/// `B38400`: nominal line speed.
-pub const B38400: u32 = 0x0f;
-/// `c_cc` index of `VTIME` on Linux x86_64.
-pub const VTIME: usize = 5;
-/// `c_cc` index of `VMIN` on Linux x86_64.
-pub const VMIN: usize = 6;
-
-/// `TCFLSH` queue selector: discard pending input.
-pub const TCIFLUSH: u64 = 0;
-/// `TCFLSH` queue selector: discard pending output.
-pub const TCOFLUSH: u64 = 1;
-/// `TCFLSH` queue selector: discard both queues.
-pub const TCIOFLUSH: u64 = 2;
-
-/// `VINTR` byte (`Ctrl-C`).
-pub const VINTR: u8 = 0x03;
-/// `VQUIT` byte (`Ctrl-\`).
-pub const VQUIT: u8 = 0x1c;
-/// `VSUSP` byte (`Ctrl-Z`).
-pub const VSUSP: u8 = 0x1a;
-
 /// Map one terminal input byte to the internal event it generates.
 ///
-/// `ISIG` in `c_lflag` enables the translation; the default serial terminal
-/// uses the traditional control bytes because its `c_cc` starts zeroed.
-/// `Ctrl-Z` yields the terminal stop event, which parks the foreground group
-/// until a continue event.
-pub fn isig_signal(termios: &Termios, byte: u8) -> Option<u64> {
-    if termios.c_lflag & ISIG == 0 {
+/// `local.signals` enables the translation. `Ctrl-Z` yields the terminal stop
+/// event, which parks the foreground group until a continue event.
+pub fn isig_signal(config: &TerminalConfig, byte: u8) -> Option<u64> {
+    if !config.local.signals || byte == 0 {
         return None;
     }
-    match byte {
-        VINTR => Some(crate::signals::INTERRUPT),
-        VQUIT => Some(crate::signals::QUIT),
-        VSUSP => Some(crate::signals::TSTP),
-        _ => None,
+    if byte == config.control.interrupt {
+        Some(crate::signals::INTERRUPT)
+    } else if byte == config.control.quit {
+        Some(crate::signals::QUIT)
+    } else if byte == config.control.suspend {
+        Some(crate::signals::TSTP)
+    } else {
+        None
     }
 }
 
-/// Default terminal attributes of the serial console.
-pub const fn default_termios() -> Termios {
-    let mut termios = Termios {
-        c_iflag: ICRNL,
-        c_oflag: OPOST,
-        c_cflag: 0,
-        c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
-        c_line: 0,
-        c_cc: [0; 19],
-    };
-    termios.c_cc[VMIN] = 1;
-    termios.c_cc[VTIME] = 0;
-    termios
+/// Default terminal configuration of the serial console.
+pub const fn default_terminal_config() -> TerminalConfig {
+    TerminalConfig::console_default()
 }
 
-/// Default window size reported by `TIOCGWINSZ`.
-pub const DEFAULT_WINSIZE: WinSize = WinSize {
-    ws_row: 24,
-    ws_col: 80,
-    ws_xpixel: 0,
-    ws_ypixel: 0,
-};
+/// Default window size reported by the console.
+pub const DEFAULT_WINDOW_SIZE: WindowSize = WindowSize::DEFAULT;
 
 /// Foreground process group of PID 1's session at boot.
 pub const INITIAL_CONSOLE_PGRP: i32 = 1;
@@ -97,8 +51,8 @@ pub const INITIAL_CONSOLE_PGRP: i32 = 1;
 pub const INITIAL_CONSOLE_SID: i32 = 1;
 
 struct ConsoleState {
-    termios: Termios,
-    winsize: WinSize,
+    config: TerminalConfig,
+    window_size: WindowSize,
     pgrp: i32,
     sid: i32,
     vt_active: u16,
@@ -110,8 +64,8 @@ struct ConsoleState {
 impl ConsoleState {
     const fn new() -> Self {
         Self {
-            termios: default_termios(),
-            winsize: DEFAULT_WINSIZE,
+            config: default_terminal_config(),
+            window_size: DEFAULT_WINDOW_SIZE,
             pgrp: INITIAL_CONSOLE_PGRP,
             sid: INITIAL_CONSOLE_SID,
             vt_active: 1,
@@ -210,37 +164,38 @@ pub fn clear_keyboard_input() {
     queue.len = 0;
 }
 
-/// Current terminal attributes of the console.
-pub fn console_termios() -> Termios {
-    CONSOLE_STATE.lock().termios
+/// Current terminal configuration of the console.
+pub fn console_config() -> TerminalConfig {
+    CONSOLE_STATE.lock().config
 }
 
-/// Replace the terminal attributes of the console.
-pub fn set_console_termios(termios: Termios) {
-    CONSOLE_STATE.lock().termios = termios;
+/// Replace the terminal configuration of the console.
+pub fn set_console_config(config: TerminalConfig) {
+    CONSOLE_STATE.lock().config = config;
 }
 
 /// Current window size of the console.
-pub fn console_winsize() -> WinSize {
-    CONSOLE_STATE.lock().winsize
+pub fn console_window_size() -> WindowSize {
+    CONSOLE_STATE.lock().window_size
 }
 
 /// Replace the window size of the console.
-pub fn set_console_winsize(winsize: WinSize) {
-    CONSOLE_STATE.lock().winsize = winsize;
+pub fn set_console_window_size(window_size: WindowSize) {
+    CONSOLE_STATE.lock().window_size = window_size;
 }
 
 /// Publish the framebuffer text grid as the console window size.
 ///
-/// Terminals such as the installer TUI query `TIOCGWINSZ` to lay out their
-/// screen; without this they would keep assuming the 24x80 serial default.
+/// Terminals such as the installer TUI query the console geometry to lay out
+/// their screen; without this they would keep assuming the 24x80 serial
+/// default.
 pub fn set_console_framebuffer_size(columns: u32, rows: u32, width: u32, height: u32) {
     let clamp = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
-    CONSOLE_STATE.lock().winsize = WinSize {
-        ws_row: clamp(rows),
-        ws_col: clamp(columns),
-        ws_xpixel: clamp(width),
-        ws_ypixel: clamp(height),
+    CONSOLE_STATE.lock().window_size = WindowSize {
+        rows: clamp(rows),
+        cols: clamp(columns),
+        width_pixels: clamp(width),
+        height_pixels: clamp(height),
     };
 }
 
@@ -263,7 +218,7 @@ pub fn console_sid() -> i32 {
 ///
 /// Unlike a PTY pair the serial console is a singleton shared by the boot
 /// aliases (`/dev/console`, `/dev/ttyS0`, `/dev/tty` fallback), so the latest
-/// `TIOCSCTTY` updates both values directly.
+/// The controlling-terminal update replaces both values directly.
 pub fn set_console_controlling_terminal(pgrp: i32, sid: i32) {
     let mut state = CONSOLE_STATE.lock();
     state.pgrp = pgrp;
@@ -472,35 +427,43 @@ mod tests {
         let _guard = crate::vfs::TEST_LOCK.lock();
         reset_console_state();
 
-        let termios = console_termios();
-        assert_eq!(termios.c_iflag, ICRNL);
-        assert_eq!(termios.c_oflag, OPOST);
-        assert_eq!(
-            termios.c_lflag,
-            ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
-        );
-        assert_eq!(termios.c_cc[VMIN], 1);
-        assert_eq!(termios.c_cc[VTIME], 0);
-        assert_eq!(console_winsize(), DEFAULT_WINSIZE);
+        let config = console_config();
+        assert!(config.input.cr_to_nl);
+        assert!(config.output.postprocess);
+        assert!(!config.output.nl_to_cr_nl);
+        assert!(config.local.signals);
+        assert!(config.local.canonical);
+        assert!(config.local.echo);
+        assert!(config.local.echo_erase);
+        assert!(config.local.echo_kill);
+        assert!(config.local.extended);
+        assert_eq!(config.control.min, 1);
+        assert_eq!(config.control.time, 0);
+        assert_eq!(console_window_size(), DEFAULT_WINDOW_SIZE);
         assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
         assert_eq!(console_sid(), INITIAL_CONSOLE_SID);
-        assert_eq!((TCIFLUSH, TCOFLUSH, TCIOFLUSH), (0, 1, 2));
     }
 
     #[test]
     fn isig_maps_control_bytes_only_when_enabled() {
-        let mut termios = default_termios();
+        let mut config = default_terminal_config();
         assert_eq!(
-            isig_signal(&termios, VINTR),
+            isig_signal(&config, config.control.interrupt),
             Some(crate::signals::INTERRUPT)
         );
-        assert_eq!(isig_signal(&termios, VQUIT), Some(crate::signals::QUIT));
-        assert_eq!(isig_signal(&termios, VSUSP), Some(crate::signals::TSTP));
-        assert_eq!(isig_signal(&termios, b'a'), None);
+        assert_eq!(
+            isig_signal(&config, config.control.quit),
+            Some(crate::signals::QUIT)
+        );
+        assert_eq!(
+            isig_signal(&config, config.control.suspend),
+            Some(crate::signals::TSTP)
+        );
+        assert_eq!(isig_signal(&config, b'a'), None);
+        assert_eq!(isig_signal(&config, 0), None);
 
-        termios.c_lflag &= !ISIG;
-        assert_eq!(isig_signal(&termios, VINTR), None);
-        assert_eq!((VINTR, VQUIT, VSUSP), (0x03, 0x1c, 0x1a));
+        config.local.signals = false;
+        assert_eq!(isig_signal(&config, config.control.interrupt), None);
     }
 
     #[test]
@@ -559,19 +522,19 @@ mod tests {
         let _guard = crate::vfs::TEST_LOCK.lock();
         reset_console_state();
 
-        let mut termios = console_termios();
-        termios.c_lflag &= !ECHO;
-        set_console_termios(termios);
-        assert_eq!(console_termios().c_lflag & ECHO, 0);
+        let mut config = console_config();
+        config.local.echo = false;
+        set_console_config(config);
+        assert!(!console_config().local.echo);
 
-        let winsize = WinSize {
-            ws_row: 50,
-            ws_col: 132,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+        let window_size = WindowSize {
+            rows: 50,
+            cols: 132,
+            width_pixels: 0,
+            height_pixels: 0,
         };
-        set_console_winsize(winsize);
-        assert_eq!(console_winsize(), winsize);
+        set_console_window_size(window_size);
+        assert_eq!(console_window_size(), window_size);
 
         set_console_pgrp(7);
         assert_eq!(console_pgrp(), 7);
@@ -584,7 +547,7 @@ mod tests {
         assert_eq!(console_sid(), 0);
 
         reset_console_state();
-        assert_eq!(console_termios(), default_termios());
+        assert_eq!(console_config(), default_terminal_config());
         assert_eq!(console_pgrp(), INITIAL_CONSOLE_PGRP);
         assert_eq!(console_sid(), INITIAL_CONSOLE_SID);
     }

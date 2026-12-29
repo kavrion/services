@@ -18,15 +18,8 @@ use crate::vfs::namespace::{mount_snapshot_current, with_vfs_read};
 use crate::vfs::permissions::current_fs_credentials;
 use crate::vfs::state::Metadata;
 
-/// Encode `(major, minor)` in the Linux `dev_t` layout used by `st_rdev`.
-fn encode_rdev(major: u32, minor: u32) -> u64 {
-    let low_minor = u64::from(minor & 0xff);
-    let major_bits = u64::from(major & 0xfff) << 8;
-    let high_minor = u64::from(minor & !0xff) << 12;
-    major_bits | low_minor | high_minor
-}
-
-/// `dev_t` for a device node path inside devtmpfs, when it names one.
+/// Packed device identifier for a device node path inside devtmpfs, when it
+/// names one.
 fn devfs_rdev(path: &str) -> u64 {
     let Some(position) = path.rfind("/dev/") else {
         return 0;
@@ -45,7 +38,9 @@ fn devfs_rdev(path: &str) -> u64 {
     } else {
         kernel_fs::devfs::block_device_numbers(relative)
     };
-    numbers.map_or(0, |(major, minor)| encode_rdev(major, minor))
+    numbers.map_or(0, |(major, minor)| {
+        kernel_fs::vfs::device_number(major, minor)
+    })
 }
 
 /// Fill `rdev` for a descriptor opened through a devtmpfs device node.
@@ -414,8 +409,8 @@ pub fn readlink(path: &str) -> KernelResult<Vec<u8>> {
 
 /// Read the target of an inode that must be a symbolic link.
 ///
-/// Shared by path-based `readlink(2)` and `readlinkat(fd, "", ...)` on an
-/// `O_PATH|O_NOFOLLOW` descriptor.
+/// Shared by path-based link reads and descriptor-based link reads on a
+/// descriptor opened without following the final link.
 pub fn readlink_inode(inode: &dyn Inode) -> KernelResult<Vec<u8>> {
     if inode.file_type() != FileType::Symlink {
         return Err(KernelError::InvalidArgument);

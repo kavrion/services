@@ -15,14 +15,14 @@
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DriverVersion, DrmClipRect, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
-    EncoderInfo, MOCK_CRTC_ID, PageFlip, ResourceInfo, SetCrtcRequest,
+    BlobData, CapValue, Capability, ClipRect, ConnectorInfo, CrtcState, DirtyFlags, DisplayFormat,
+    DisplayMode, Dpms, DriverVersion, DrmError, DumbBuffer, EncoderInfo, FramebufferDesc,
+    FramebufferDesc2, MOCK_CRTC_ID, ObjectType, PageFlip, PlaneRequest, ResourceInfo,
+    SetCrtcRequest, VblankReply, VblankRequest,
 };
 
 use super::super::props::PRIMARY_PLANE_ID;
 use super::{AtomicProp, AtomicResult, BackendKind, DrmBackend, DrmBackendOps, PlaneInfo};
-use kernel_gfx::drm::DRM_MODE_DPMS_OFF;
 
 /// DRM backend that scans out through the firmware GOP framebuffer.
 pub struct SimpleFramebufferBackend {
@@ -43,19 +43,21 @@ impl SimpleFramebufferBackend {
         if !crtc.is_enabled() || crtc.fb_id == 0 || crtc.mode.is_none() {
             return Ok(());
         }
-        if self.inner.connector_dpms() == DRM_MODE_DPMS_OFF {
+        if self.inner.connector_dpms() == Dpms::Off {
             let _ = crate::gfx::fbcon::blank();
             return Ok(());
         }
         let fb_id = crtc.fb_id;
-        self.inner
-            .with_fb_bytes(fb_id, |bytes, width, height, pitch, _format| {
+        self.inner.with_fb_bytes(
+            fb_id,
+            |bytes, width, height, pitch, _format: DisplayFormat| {
                 let _ = crate::gfx::fbcon::blit_rect(bytes, pitch, height, 0, 0, width, height);
-            })?;
+            },
+        )?;
         Ok(())
     }
 
-    fn refresh_clips(&self, fb_id: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+    fn refresh_clips(&self, fb_id: u32, clips: &[ClipRect]) -> Result<(), DrmError> {
         if clips.is_empty() {
             return self.refresh_scanout();
         }
@@ -67,14 +69,16 @@ impl SimpleFramebufferBackend {
             if x2 <= x || y2 <= y {
                 continue;
             }
-            self.inner
-                .with_fb_bytes(fb_id, |bytes, width, height, pitch, _format| {
+            self.inner.with_fb_bytes(
+                fb_id,
+                |bytes, width, height, pitch, _format: DisplayFormat| {
                     let w = x2.min(width).saturating_sub(x);
                     let h = y2.min(height).saturating_sub(y);
                     if w != 0 && h != 0 {
                         let _ = crate::gfx::fbcon::blit_rect(bytes, pitch, height, x, y, w, h);
                     }
-                })?;
+                },
+            )?;
         }
         Ok(())
     }
@@ -89,7 +93,7 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.version()
     }
 
-    fn get_cap(&self, capability: u64) -> Result<u64, DrmError> {
+    fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError> {
         self.inner.get_cap(capability)
     }
 
@@ -113,7 +117,7 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.revoke_master();
     }
 
-    fn connector_dpms(&self) -> u32 {
+    fn connector_dpms(&self) -> Dpms {
         self.inner.connector_dpms()
     }
 
@@ -163,7 +167,7 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError> {
         self.inner.get_connector(connector_id, encoders, modes)
     }
@@ -180,19 +184,19 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.destroy_dumb(handle)
     }
 
-    fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError> {
+    fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError> {
         self.inner.add_fb2(request)
     }
 
-    fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError> {
+    fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError> {
         self.inner.get_fb2(fb_id)
     }
 
-    fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError> {
+    fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError> {
         self.inner.add_fb(request)
     }
 
-    fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError> {
+    fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError> {
         self.inner.get_fb(fb_id)
     }
 
@@ -213,7 +217,7 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.refresh_scanout()
     }
 
-    fn wait_vblank(&self, request: DrmWaitVblankRequest) -> Result<DrmWaitVblankReply, DrmError> {
+    fn wait_vblank(&self, request: VblankRequest) -> Result<VblankReply, DrmError> {
         self.inner.wait_vblank(request)
     }
 
@@ -249,7 +253,11 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.gem_release(handle)
     }
 
-    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError> {
+    fn object_properties(
+        &self,
+        obj_id: u32,
+        obj_type: ObjectType,
+    ) -> Result<Vec<(u32, u64)>, DrmError> {
         self.inner.object_properties(obj_id, obj_type)
     }
 
@@ -261,18 +269,22 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.create_blob(data)
     }
 
+    fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError> {
+        self.inner.create_mode_blob(mode)
+    }
+
     fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError> {
         self.inner.destroy_blob(blob_id)
     }
 
-    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError> {
+    fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError> {
         self.inner.get_blob(blob_id)
     }
 
     fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError> {
@@ -281,12 +293,12 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.refresh_scanout()
     }
 
-    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError> {
+    fn dirty_fb(&self, fb_id: u32, flags: DirtyFlags, clips: &[ClipRect]) -> Result<(), DrmError> {
         self.inner.dirty_fb(fb_id, flags, clips)?;
         self.refresh_clips(fb_id, clips)
     }
 
-    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError> {
+    fn set_plane(&self, request: &PlaneRequest) -> Result<(), DrmError> {
         self.inner.set_plane(request)?;
         if request.plane_id == PRIMARY_PLANE_ID {
             self.refresh_scanout()?;

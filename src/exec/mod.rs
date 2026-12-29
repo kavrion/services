@@ -4,22 +4,19 @@
 //! logical root and cwd before calling [`execve`]. Regular, non-empty VFS
 //! files are used directly; the empty initramfs placeholders in the tmpfs fall
 //! back to the read-only cpio archive, preserving the early-boot applet links.
-//! The `PT_INTERP` path is resolved a second time inside the current root, so
-//! a dynamic binary executed after `chroot /mnt` maps
-//! `/mnt/lib64/ld-linux-x86-64.so.2`.
 //!
-//! Static PIE images (`ET_DYN` without `PT_INTERP`) use the same bias-aware
-//! loader as dynamic mains: the image is placed at a page-aligned load bias,
-//! every `PT_LOAD` is mapped W^X, the full auxiliary vector is built with
-//! `AT_PHDR`/`AT_ENTRY` describing the main image and `AT_BASE = 0`, and
-//! execution enters `bias + e_entry` so the glibc static-PIE startup can
-//! self-relocate. `ET_EXEC` images without an interpreter keep the legacy
-//! fixed low-window loader; `ET_DYN` images with `PT_INTERP` keep the dynamic
-//! interpreter path.
+//! The service layer is format-neutral: the active ABI personality registers
+//! an [`image::ImageFormat`] that parses its executable format and an
+//! [`stack::AuxvProfile`] that supplies the initial-stack auxiliary vector.
+//! Interpreter paths are resolved a second time inside the current logical
+//! root, so a biased image executed after `chroot /mnt` finds its interpreter
+//! under `/mnt`. Images requesting a bias (position-independent mains and
+//! any image with an interpreter) use the high-window materializer; fixed
+//! images without an interpreter keep the low-window loader.
 //!
 //! The new image is loaded into a fresh empty address space that shares only
 //! the kernel mappings of the running root; no old user page is copied. Only
-//! after the ELF image and the SysV initial stack load successfully is the
+//! after the image and the generic initial stack load successfully is the
 //! process root updated and CR3 switched. A failed load releases the fresh
 //! root and leaves the old image untouched.
 
@@ -27,32 +24,85 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kavrion_abi::flags::OpenFlags;
-use kavrion_abi::types::{Mode, Off, seek};
 use kernel_core::arch::x86_64::syscall::{current_frame, reset_frame_for_exec};
+use kernel_core::mem::PAGE_SIZE;
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder};
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::mount::MountFlags;
-use kernel_fs::vfs::{File, FileType};
 use kernel_libs::cpio::CpioArchive;
-use kernel_libs::elf::{EHDR_SIZE, ET_DYN, Elf64Header, ElfError, PHDR_SIZE, ProgramHeader};
+use kernel_libs::elf::ElfError;
 
-use crate::dynamic::{self, AuxvValues, InterpPlan, MainPlan};
-use crate::process::{ExecImage, FileCapability};
+use crate::dynamic::{self, InterpPlan, MainPlan};
+use crate::exec::image::ImageInfo;
+use crate::exec::stack::AuxvInput;
+use crate::process::{ExecImage, read_file_privilege};
 use crate::user::{self, LoadedUser};
+
+mod file;
+pub mod image;
+pub mod stack;
+
+use file::{read_interpreter, read_vfs_executable};
+pub use image::set_image_format_hook;
+pub use stack::set_auxv_profile_hook;
 
 /// Maximum number of initramfs symlinks followed by one `execve`.
 const MAX_EXEC_SYMLINKS: usize = 8;
-/// Upper bound for a VFS executable read into the kernel heap.
+
+/// Hook that interprets an ABI-specific script header before image loading.
 ///
-/// Matches the 256 MiB high main-image window; larger files only need their
-/// loadable ELF prefix up to this bound (debug sections after the segments
-/// are never read).
-const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum nesting of `#!` script interpreters, matching Linux binfmt_script.
-const MAX_SCRIPT_DEPTH: u8 = 4;
-/// Maximum shebang line bytes considered (Linux BINPRM_BUF_SIZE is 256).
-const MAX_SHEBANG_BYTES: usize = 256;
+/// The service calls the hook for every candidate executable image. Returning
+/// `Ok(None)` means the bytes are not a script for that ABI; returning
+/// `Ok(Some((interpreter, argv)))` asks the service to retry the exec with the
+/// interpreter image and the rewritten argument vector. `depth` is the current
+/// interpreter nesting depth, starting at zero.
+pub type ScriptInvocationHook =
+    fn(&[u8], &str, &str, &[String], u8) -> KernelResult<Option<(String, Vec<String>)>>;
+
+static SCRIPT_INVOCATION_HOOK: SpinLock<Option<ScriptInvocationHook>> = SpinLock::new(None);
+
+/// Register the ABI script-format hook.
+///
+/// The active ABI personality installs it at boot or lazily before the first
+/// exec call. Without a hook every image proceeds directly to the image
+/// loader, so a native personality never depends on another ABI's script
+/// format.
+pub fn set_script_invocation_hook(hook: ScriptInvocationHook) {
+    *SCRIPT_INVOCATION_HOOK.lock() = Some(hook);
+}
+
+/// Whether an ABI script-format hook is currently installed.
+pub fn script_invocation_hook_registered() -> bool {
+    SCRIPT_INVOCATION_HOOK.lock().is_some()
+}
+
+/// Clear the registered script-format hook (host tests and teardown).
+pub fn clear_script_invocation_hook() {
+    *SCRIPT_INVOCATION_HOOK.lock() = None;
+}
+
+/// Whether every exec-time ABI hook (script, image format and auxv profile)
+/// is installed.
+pub fn exec_hooks_registered() -> bool {
+    script_invocation_hook_registered()
+        && image::image_format_hook_registered()
+        && stack::auxv_profile_hook_registered()
+}
+
+fn script_invocation(
+    data: &[u8],
+    script_global: &str,
+    fs_root: &str,
+    argv: &[String],
+    depth: u8,
+) -> KernelResult<Option<(String, Vec<String>)>> {
+    let hook = *SCRIPT_INVOCATION_HOOK.lock();
+    match hook {
+        Some(hook) => hook(data, script_global, fs_root, argv, depth),
+        None => Ok(None),
+    }
+}
 
 /// Execute `path` with `argv` and `envp`, replacing the current image.
 ///
@@ -63,7 +113,7 @@ const MAX_SHEBANG_BYTES: usize = 256;
 /// empty tmpfs placeholders that mirror the cpio applets keep working.
 /// `ENOENT` is returned for a missing entry, `EACCES`/`ENOEXEC` for a
 /// non-regular entry, `E2BIG` when the initial stack does not fit, and
-/// `ENOEXEC` when the ELF cannot be loaded. All error paths keep the old
+/// `ENOEXEC` when the image cannot be loaded. All error paths keep the old
 /// address space active.
 pub fn execve(path: &str, argv: &[String], envp: &[String]) -> KernelResult<()> {
     execve_with_meta(path, argv, envp).map(|_| ())
@@ -112,12 +162,11 @@ fn execve_with_meta_depth(
     };
     let vfs_selected = vfs_image.as_deref().is_some_and(|data| !data.is_empty());
     let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
-    if data.starts_with(b"#!") {
-        if depth >= MAX_SCRIPT_DEPTH {
-            return Err(KernelError::SymlinkLoop);
-        }
-        let (interpreter_global, new_argv) = script_invocation(data, path, fs_root.as_str(), argv)?;
-        return execve_with_meta_depth(&interpreter_global, &new_argv, envp, depth + 1);
+    if let Some((interpreter_global, new_argv)) =
+        script_invocation(data, path, fs_root.as_str(), argv, depth)?
+    {
+        let next_depth = depth.checked_add(1).ok_or(KernelError::SymlinkLoop)?;
+        return execve_with_meta_depth(&interpreter_global, &new_argv, envp, next_depth);
     }
     let credential_source = if vfs_selected {
         load_exec_image(path)?
@@ -125,32 +174,27 @@ fn execve_with_meta_depth(
         ExecImage::default()
     };
 
-    let header = Elf64Header::parse(data).map_err(|_| enoexec())?;
-    let interpreter_path = dynamic::interpreter_path(&header, data).ok_or_else(enoexec)?;
+    let main_info = image::parse_image_required(data)?;
 
     // The interpreter image and the biased stack are prepared before cloning
     // the address space, so every size/format error leaves the old image
     // untouched and no VFS or heap allocation runs while frames are locked.
-    let interpreter = match interpreter_path {
-        Some(path) => Some(load_interpreter(&path)?),
+    let interpreter = match main_info.interpreter.as_deref() {
+        Some(path) => Some(load_interpreter(path)?),
         None => None,
     };
-    let main_plan = if needs_bias_loader(&header, interpreter.is_some()) {
-        Some(dynamic::plan_main(&header, data).ok_or_else(enoexec)?)
+    let main_plan = if needs_bias_loader(&main_info, interpreter.is_some()) {
+        Some(dynamic::plan_main_image(&main_info).ok_or_else(enoexec)?)
     } else {
         None
     };
     let high_stack = match main_plan.as_ref() {
         Some(plan) => {
-            let auxv = auxv_for(plan, interpreter.as_ref().map(|(_, plan)| plan));
+            let auxv = auxv_for(plan, interpreter.as_ref().map(|(_, _, plan)| plan));
             // Validate the size before allocating the stack buffer.
             dynamic::stack_size(argv, envp, path).ok_or(KernelError::ArgumentListTooLong)?;
-            let _legacy_random = dynamic::random_bytes as fn() -> [u8; 16];
             let random = crate::crypto::random::at_random();
-            Some(
-                dynamic::build_stack(argv, envp, path, &auxv, &random)
-                    .map_err(|error| map_elf_error(error, KernelError::ArgumentListTooLong))?,
-            )
+            Some(dynamic::build_stack(argv, envp, path, &auxv, &random)?)
         }
         None => None,
     };
@@ -182,12 +226,11 @@ fn execve_with_meta_depth(
             (Some(main), Some(stack)) => {
                 let interp = interpreter
                     .as_ref()
-                    .map(|(image, plan)| (image.as_slice(), plan));
-                dynamic::load(&mut builder, data, main, interp, stack)
-                    .map_err(|error| map_elf_error(error, KernelError::ExecFormatError))
+                    .map(|(image, info, plan)| (image.as_slice(), info, plan));
+                dynamic::load(&mut builder, data, &main_info, main, interp, stack)
+                    .map_err(|error| map_loader_error(error, KernelError::ExecFormatError))
             }
-            _ => user::load_elf(&mut builder, data, argv, envp)
-                .map_err(|error| map_elf_error(error, KernelError::ExecFormatError)),
+            _ => user::load_elf_info(&mut builder, data, &main_info, argv, envp),
         }
     }) {
         Ok(loaded) => loaded,
@@ -197,9 +240,10 @@ fn execve_with_meta_depth(
         }
     };
 
-    // Linux terminates sibling threads on exec and lets a non-leader caller
-    // take the group-leader slot and its shared resources. Do this before the
-    // old address space is detached so no slot keeps a stale root.
+    // Exec replaces the process image with a single thread: sibling threads
+    // end and a non-leader caller takes over the group-leader slot and its
+    // shared resources. Do this before the old address space is detached so no
+    // slot keeps a stale root.
     if let Err(error) = crate::process::prepare_exec_threads() {
         crate::init::destroy_address_space(new_root);
         return Err(error);
@@ -224,8 +268,8 @@ fn execve_with_meta_depth(
         if let Some(main) = main_plan.as_ref() {
             let interp = interpreter
                 .as_ref()
-                .map(|(image, plan)| (image.as_slice(), plan));
-            dynamic::register_vmas(slot, data, main, interp);
+                .map(|(image, info, plan)| (image.as_slice(), info, plan));
+            dynamic::register_vmas(slot, &main_info, main, interp);
         }
     }
     drop(mem_guard);
@@ -269,16 +313,13 @@ fn execve_with_meta_depth(
     Ok(credential_source)
 }
 
-/// Collect capability and setuid/setgid metadata of the VFS executable.
+/// Collect neutral privilege and setuid/setgid metadata of the VFS executable.
 pub fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
     let inode = crate::vfs::inode_at(path)?;
     let mode = inode.mode().get();
-    let file_caps = match crate::vfs::read_capability_inode(inode.as_ref(), Some(path)) {
-        Some(bytes) => Some(FileCapability::parse(&bytes)?),
-        None => None,
-    };
+    let file_privilege = read_file_privilege(inode.as_ref(), Some(path))?;
     Ok(ExecImage {
-        file_caps,
+        file_privilege,
         setuid: mode & 0o4000 != 0,
         setgid: mode & 0o2000 != 0,
         uid: inode.uid(),
@@ -287,28 +328,31 @@ pub fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
     })
 }
 
-/// Whether `elf` needs the bias-aware loader instead of the fixed low loader.
+/// Whether an image needs the bias-aware loader instead of the fixed low
+/// loader.
 ///
-/// `ET_EXEC` without an interpreter keeps the legacy `user::load_elf` path.
-/// Every `ET_DYN` image (dynamic PIE with `PT_INTERP` or static PIE without
-/// it) and any image carrying an interpreter uses `dynamic` so the load bias,
-/// W^X segment permissions and full auxv are applied.
-fn needs_bias_loader(header: &Elf64Header, has_interpreter: bool) -> bool {
-    has_interpreter || header.e_type == ET_DYN
+/// A fixed image without an interpreter keeps the low-window loader. Every
+/// position-independent image and any image carrying an interpreter uses the
+/// bias-aware materializer so load bias, W^X permissions and the image facts
+/// for the auxv profile are applied.
+fn needs_bias_loader(info: &ImageInfo, has_interpreter: bool) -> bool {
+    has_interpreter || info.kind == image::ImageKind::PositionIndependent
 }
 
-/// Build the auxiliary-vector values for a biased main image.
+/// Build the neutral auxiliary-vector input for a biased main image.
 ///
-/// `AT_PHDR` and `AT_ENTRY` always describe the main image at its final load
-/// bias. `AT_BASE` is the interpreter bias for a dynamic executable and zero
-/// for a static PIE (no interpreter); glibc static-PIE startup uses the main
-/// `AT_PHDR`/`AT_ENTRY` and computes its own relocation bias.
-fn auxv_for(plan: &MainPlan, interpreter: Option<&InterpPlan>) -> AuxvValues {
-    AuxvValues {
+/// `phdr` and `entry` describe the main image at its final load bias; `base`
+/// is the interpreter bias for an image with an interpreter and zero for a
+/// position-independent image without one.
+fn auxv_for(plan: &MainPlan, interpreter: Option<&InterpPlan>) -> AuxvInput {
+    AuxvInput {
+        page_size: PAGE_SIZE as u64,
         phdr: plan.phdr,
         phnum: plan.phnum,
         base: interpreter.map_or(0, |interp| interp.bias),
         entry: plan.entry,
+        execfn: 0,
+        random: 0,
     }
 }
 
@@ -388,96 +432,14 @@ fn normalize_path(path: &str) -> Option<&str> {
     }
 }
 
-/// Parse a `#!` script header and build the interpreter invocation.
-///
-/// Returns the interpreter's global VFS path and the Linux argv layout:
-/// `[interpreter, optional_arg?, script, original argv[1..]...]`.
-fn script_invocation(
-    data: &[u8],
-    script_global: &str,
-    fs_root: &str,
-    argv: &[String],
-) -> KernelResult<(String, Vec<String>)> {
-    if data.len() < 2 || &data[..2] != b"#!" {
-        return Err(enoexec());
-    }
-    let scan = &data[2..data.len().min(2 + MAX_SHEBANG_BYTES)];
-    let line_len = scan
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .unwrap_or(scan.len());
-    let mut line = &scan[..line_len];
-    if let Some(stripped) = line.strip_suffix(b"\r") {
-        line = stripped;
-    }
-    let mut index = 0usize;
-    while index < line.len() && matches!(line[index], b' ' | b'\t') {
-        index += 1;
-    }
-    let start = index;
-    while index < line.len() && !matches!(line[index], b' ' | b'\t') {
-        index += 1;
-    }
-    if index == start || line[start] != b'/' {
-        return Err(enoexec());
-    }
-    let interpreter = ascii_field(&line[start..index])?;
-    let interpreter_name = ascii_field(&line[start..index])?;
-    while index < line.len() && matches!(line[index], b' ' | b'\t') {
-        index += 1;
-    }
-    let optional = (index < line.len())
-        .then(|| ascii_field(&line[index..]))
-        .transpose()?;
-    let interpreter_global = if fs_root == "/" {
-        interpreter
-    } else {
-        let mut global = String::new();
-        global
-            .try_reserve_exact(fs_root.len() + interpreter.len())
-            .map_err(|_| KernelError::NoMemory)?;
-        global.push_str(fs_root.trim_end_matches('/'));
-        global.push_str(&interpreter);
-        global
-    };
-    let script_logical = crate::vfs::root_relative_global(fs_root, script_global)?;
-    let extra = usize::from(optional.is_some()) + 1 + argv.len().saturating_sub(1);
-    let mut new_argv = Vec::new();
-    new_argv
-        .try_reserve_exact(1 + extra)
-        .map_err(|_| KernelError::NoMemory)?;
-    new_argv.push(interpreter_name);
-    if let Some(optional) = optional {
-        new_argv.push(optional);
-    }
-    new_argv.push(script_logical);
-    for arg in argv.iter().skip(1) {
-        let mut copied = String::new();
-        copied
-            .try_reserve_exact(arg.len())
-            .map_err(|_| KernelError::NoMemory)?;
-        copied.push_str(arg);
-        new_argv.push(copied);
-    }
-    Ok((interpreter_global, new_argv))
-}
-
-fn ascii_field(bytes: &[u8]) -> KernelResult<String> {
-    let text = core::str::from_utf8(bytes).map_err(|_| enoexec())?;
-    let mut out = String::new();
-    out.try_reserve_exact(text.len())
-        .map_err(|_| KernelError::NoMemory)?;
-    out.push_str(text);
-    Ok(out)
-}
-
 /// Map every malformed-image or interpreter error to `ENOEXEC`.
 fn enoexec() -> KernelError {
     KernelError::ExecFormatError
 }
 
-/// Keep allocation failures as `ENOMEM` and collapse image errors to `fallback`.
-fn map_elf_error(error: ElfError, fallback: KernelError) -> KernelError {
+/// Keep allocation failures as `ENOMEM` and collapse loader errors to
+/// `fallback`.
+fn map_loader_error(error: ElfError, fallback: KernelError) -> KernelError {
     match error {
         ElfError::NoMemory => KernelError::NoMemory,
         _ => fallback,
@@ -486,13 +448,12 @@ fn map_elf_error(error: ElfError, fallback: KernelError) -> KernelError {
 
 /// Read the interpreter through the VFS and validate its dynamic placement.
 ///
-/// `path` is the absolute path stored in `PT_INTERP` (for example
-/// `/lib64/ld-linux-x86-64.so.2`). It is resolved inside the current logical
-/// root with the process cwd, so after `chroot /mnt` the loader is read from
-/// `/mnt/lib64/ld-linux-x86-64.so.2`. The whole file is copied into a kernel
-/// buffer before the address space is cloned or any frame is mapped, as
-/// required by the dynamic loader path.
-fn load_interpreter(path: &str) -> KernelResult<(Vec<u8>, InterpPlan)> {
+/// `path` is the absolute path reported by the registered image format. It is
+/// resolved inside the current logical root with the process cwd, so after
+/// `chroot /mnt` the interpreter is read under `/mnt`. The whole file is
+/// copied into a kernel buffer before the address space is cloned or any
+/// frame is mapped, as required by the interpreter path.
+fn load_interpreter(path: &str) -> KernelResult<(Vec<u8>, ImageInfo, InterpPlan)> {
     let root = crate::process::current_fs_root();
     let cwd = crate::process::current_cwd();
     load_interpreter_in_root(root.as_str(), cwd.as_str(), path)
@@ -503,15 +464,15 @@ fn load_interpreter_in_root(
     root: &str,
     cwd: &str,
     path: &str,
-) -> KernelResult<(Vec<u8>, InterpPlan)> {
+) -> KernelResult<(Vec<u8>, ImageInfo, InterpPlan)> {
     let global = crate::vfs::resolve_root_path(root, cwd, path, true)?;
     if crate::vfs::mount_flags_for_path(&global).contains(MountFlags::NOEXEC) {
         return Err(KernelError::PermissionDenied);
     }
     let image = read_interpreter(&global)?;
-    let header = Elf64Header::parse(&image).map_err(|_| enoexec())?;
-    let plan = dynamic::plan_interp(&header, &image).ok_or_else(enoexec)?;
-    Ok((image, plan))
+    let info = image::parse_image_required(&image)?;
+    let plan = dynamic::plan_interp_image(&info).ok_or_else(enoexec)?;
+    Ok((image, info, plan))
 }
 
 /// Select the image to load: a non-empty VFS file wins, otherwise cpio.
@@ -530,138 +491,6 @@ fn select_executable_image<'a>(
         .ok_or(KernelError::NotFound)
 }
 
-/// Read the regular executable selected by `sys_execve` from the VFS.
-///
-/// The path is already resolved inside the current root. Missing, empty and
-/// non-regular entries are errors so [`execve`] can fall back to the cpio
-/// archive; the empty initramfs placeholders rely on that fallback.
-fn read_vfs_executable(path: &str) -> KernelResult<Vec<u8>> {
-    read_executable_with_limit(path, MAX_EXECUTABLE_BYTES)
-}
-
-/// Read an executable honouring `max_bytes` for the loaded ELF image.
-///
-/// Files up to `max_bytes` are read whole. Larger files (for example a binary
-/// shipped with unstripped `.debug_*` sections after the loadable segments)
-/// are read only up to the highest ELF program-header file range, as long as
-/// that loaded prefix fits the limit. The loader never reads section headers
-/// or debug data, so skipping the tail keeps userland binaries with debug
-/// information executable without inflating the kernel heap or rejecting them.
-fn read_executable_with_limit(path: &str, max_bytes: u64) -> KernelResult<Vec<u8>> {
-    let mut file = crate::vfs::open_file(path, OpenFlags::RDONLY, Mode::new(0))?;
-    if file.inode_ref().file_type() != FileType::File {
-        return Err(enoexec());
-    }
-    let full_size = file.inode_ref().size();
-    if full_size == 0 {
-        return Err(enoexec());
-    }
-    if full_size <= max_bytes {
-        let size = usize::try_from(full_size).map_err(|_| enoexec())?;
-        return read_exact_at(&mut file, 0, size);
-    }
-    read_elf_prefix(&mut file, full_size, max_bytes)
-}
-
-/// Read `len` bytes from `offset`, failing with `ENOEXEC` on a short file.
-fn read_exact_at(
-    file: &mut kernel_fs::vfs::InodeFile,
-    offset: u64,
-    len: usize,
-) -> KernelResult<Vec<u8>> {
-    let offset = i64::try_from(offset).map_err(|_| KernelError::Overflow)?;
-    file.seek(Off::new(offset), seek::SET)?;
-    let mut image: Vec<u8> = Vec::new();
-    image
-        .try_reserve_exact(len)
-        .map_err(|_| KernelError::NoMemory)?;
-    image.resize(len, 0);
-    let mut filled = 0;
-    while filled < len {
-        let count = file.read(&mut image[filled..])?;
-        if count == 0 {
-            return Err(enoexec());
-        }
-        filled += count;
-    }
-    Ok(image)
-}
-
-/// Read the ELF header, program headers and the highest segment file range.
-///
-/// Rejects truncated or malformed images with `ENOEXEC` and keeps the
-/// `max_bytes` bound on the prefix that will actually be loaded.
-fn read_elf_prefix(
-    file: &mut kernel_fs::vfs::InodeFile,
-    file_size: u64,
-    max_bytes: u64,
-) -> KernelResult<Vec<u8>> {
-    let mut raw_header = [0u8; EHDR_SIZE];
-    let offset = i64::try_from(0u64).map_err(|_| KernelError::Overflow)?;
-    file.seek(Off::new(offset), seek::SET)?;
-    let mut filled = 0;
-    while filled < EHDR_SIZE {
-        let count = file.read(&mut raw_header[filled..])?;
-        if count == 0 {
-            return Err(enoexec());
-        }
-        filled += count;
-    }
-    let header = Elf64Header::parse(&raw_header).map_err(|_| enoexec())?;
-    header.validate().map_err(|_| enoexec())?;
-    let count = usize::from(header.e_phnum);
-    let table_size = u64::from(header.e_phnum)
-        .checked_mul(PHDR_SIZE as u64)
-        .ok_or_else(enoexec)?;
-    let table_end = header.e_phoff.checked_add(table_size).ok_or_else(enoexec)?;
-    if table_end > file_size || table_end > max_bytes {
-        return Err(enoexec());
-    }
-    let table_size = usize::try_from(table_size).map_err(|_| enoexec())?;
-    let table = read_exact_at(file, header.e_phoff, table_size)?;
-    let mut needed = table_end.max(EHDR_SIZE as u64);
-    for index in 0..count {
-        let at = index.checked_mul(PHDR_SIZE).ok_or_else(enoexec)?;
-        let segment = ProgramHeader::parse_at(&table, at).map_err(|_| enoexec())?;
-        if segment.p_filesz == 0 {
-            continue;
-        }
-        let end = segment
-            .p_offset
-            .checked_add(segment.p_filesz)
-            .ok_or_else(enoexec)?;
-        if end > file_size || end > max_bytes {
-            return Err(enoexec());
-        }
-        needed = needed.max(end);
-    }
-    let needed = usize::try_from(needed).map_err(|_| enoexec())?;
-    read_exact_at(file, 0, needed)
-}
-
-/// Read a complete regular file into a heap buffer.
-///
-/// The size comes from the inode and the read loop requires a full file, so a
-/// truncated or device-backed entry is rejected instead of loading partial
-/// bytes.
-fn read_regular_file(path: &str, max_bytes: u64) -> KernelResult<Vec<u8>> {
-    let mut file = crate::vfs::open_file(path, OpenFlags::RDONLY, Mode::new(0))?;
-    if file.inode_ref().file_type() != FileType::File {
-        return Err(enoexec());
-    }
-    let size = file.inode_ref().size();
-    if size == 0 || size > max_bytes {
-        return Err(enoexec());
-    }
-    let size = usize::try_from(size).map_err(|_| enoexec())?;
-    read_exact_at(&mut file, 0, size)
-}
-
-/// Read a complete regular interpreter into a heap buffer.
-fn read_interpreter(path: &str) -> KernelResult<Vec<u8>> {
-    read_regular_file(path, dynamic::MAX_INTERP_BYTES)
-}
-
 fn halt() -> ! {
     loop {
         kernel_core::cpu::halt();
@@ -672,7 +501,7 @@ fn halt() -> ! {
 mod loader_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod mapping_tests;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

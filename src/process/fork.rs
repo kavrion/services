@@ -144,7 +144,7 @@ fn fork_common(stack: Option<u64>, new_uts: bool) -> KernelResult<u64> {
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
         let merged_limits = super::table::merge_limits(&leader.limits, &inherited_limits);
-        let nproc = merged_limits[super::table::RLIMIT_NPROC as usize].rlim_cur;
+        let nproc = merged_limits[super::limits::Resource::NProcesses.index()].current;
         if nproc != u64::MAX {
             let uid = parent.cred.uid;
             let live = table
@@ -387,7 +387,7 @@ pub fn clone_thread(
             .and_then(|slot| slot.as_ref())
             .ok_or(KernelError::WouldBlock)?;
         let merged_limits = super::table::merge_limits(&leader.limits, &inherited_limits);
-        let nproc = merged_limits[super::table::RLIMIT_NPROC as usize].rlim_cur;
+        let nproc = merged_limits[super::limits::Resource::NProcesses.index()].current;
         if nproc != u64::MAX {
             let uid = parent.cred.uid;
             let live = table

@@ -20,7 +20,8 @@ use kernel_core::{KernelError, KernelResult};
 
 use crate::user::{USER_HIGH_MMAP_FLOOR, USER_HIGH_MMAP_TOP};
 
-use super::super::table::{RLIMIT_AS, rlimit_cur_for_slot};
+use super::super::limits::Resource;
+use super::super::table::resource_limit_for_slot;
 use super::super::vma::{Vma, VmaKind, VmaTable};
 use super::cow::{COW_PAGE, COW_WRITE};
 use super::{MEM_LOCK, PAGE, mapping_target, page_flags, unmap_user_range_cow, with_table};
@@ -629,7 +630,7 @@ fn dontunmap(index: usize, root: Frame, req: &Request, source: Vma) -> KernelRes
 }
 
 fn mremap_request(index: usize, root: Frame, req: Request) -> KernelResult<u64> {
-    let address_limit = rlimit_cur_for_slot(index, RLIMIT_AS as usize);
+    let address_limit = resource_limit_for_slot(index, Resource::AddressSpace);
     if address_limit != u64::MAX && req.new_len > req.old_len {
         let current = with_table(index, |vmas| {
             vmas.as_slice()

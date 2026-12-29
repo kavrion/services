@@ -192,7 +192,7 @@ fn poll_console_throttled() -> bool {
 /// `sched_yield`: charge one yield quantum to the running process.
 ///
 /// Advancing the vruntime before the syscall-exit hook picks the next task
-/// lets a parent polling with `wait4(WNOHANG)` hand the CPU to a child that
+/// lets a parent polling with a non-blocking wait hand the CPU to a child that
 /// inherited the same vruntime at `fork`. Returns 0, the syscall result, and is
 /// a no-op before the process table exists.
 pub fn yield_current() -> i64 {

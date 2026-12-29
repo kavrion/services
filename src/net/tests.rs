@@ -63,7 +63,7 @@ fn tcp_socket_without_stack_reports_enetdown_and_no_peer() {
         socket.read(&mut [0u8; 1]).unwrap_err(),
         KernelError::NetworkDown
     );
-    assert_eq!(socket.shutdown(0), Ok(()));
+    assert_eq!(socket.shutdown(ShutdownHow::Read), Ok(()));
     assert_eq!(
         socket.bind(Ipv4Addr::new(192, 0, 2, 1), 0).unwrap_err(),
         KernelError::AddressNotAvailable

@@ -1,10 +1,10 @@
 //! Thread-group cleanup for `execve`.
 //!
-//! Linux terminates every other thread of the group on a successful `execve`
-//! and lets a non-leader caller take over the group leader identity and its
-//! shared resources. The kernel's descriptors, VMAs, signal actions and
-//! namespaces are keyed by the leader slot, so a non-leader caller is moved
-//! into that slot instead of migrating each table.
+//! A successful `execve` terminates every other thread of the group and lets
+//! a non-leader caller take over the group leader identity and its shared
+//! resources. The kernel's descriptors, VMAs, signal actions and namespaces
+//! are keyed by the leader slot, so a non-leader caller is moved into that
+//! slot instead of migrating each table.
 
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};

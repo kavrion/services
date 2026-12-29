@@ -1,17 +1,18 @@
 //! Monotonic tick calibration, real interval timers and clock conversions.
 //!
-//! The scheduler counts LAPIC IRQs as ticks. Real `ITIMER_REAL` timers live in
-//! a bounded per-PID table keyed by monotonic nanoseconds; deadlines are
-//! converted to absolute tick deadlines with the calibrated period. POSIX
-//! per-process timers share the same expiration hook in [`posix`].
+//! The scheduler counts LAPIC IRQs as ticks. Real wall-clock interval timers
+//! live in a bounded per-PID table keyed by monotonic nanoseconds; deadlines
+//! are converted to absolute tick deadlines with the calibrated period. POSIX
+//! per-process timers share the same expiration hook in [`posix`]. All public
+//! state is neutral nanoseconds or `Timespec`; user-layout marshalling lives in
+//! the active ABI personality.
 
-use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use kavrion_abi::types::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
-    Itimerval, NSEC_PER_SEC, Timespec, Timeval, USEC_PER_SEC,
+    NSEC_PER_SEC, Timespec,
 };
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::timer;
@@ -32,11 +33,9 @@ static NANOS_PER_TICK: AtomicU64 = AtomicU64::new(0);
 /// Ticks used by the one-shot LAPIC tick calibration.
 #[cfg(not(any(test, feature = "test-support")))]
 const CALIBRATION_TICKS: u64 = 32;
-/// Number of per-PID `ITIMER_REAL` slots kept by the lightweight timer table.
+/// Number of per-PID real-timer slots kept by the lightweight timer table.
 pub const ALARM_SLOTS: usize = 16;
-/// `ITIMER_REAL`: wall-clock timer delivered as the alarm event.
-const ITIMER_REAL: u64 = 0;
-/// One armed `ITIMER_REAL` timer.
+/// One armed real wall-clock interval timer.
 #[derive(Clone, Copy)]
 pub struct RealTimer {
     pub pid: u64,
@@ -191,7 +190,7 @@ pub fn take_expired_real_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
     count
 }
 
-/// PIDs whose `ITIMER_REAL` expired at the current monotonic time.
+/// PIDs whose real interval timer expired at the current monotonic time.
 ///
 /// Also expires POSIX timers. Called from the timer hook without holding
 /// `PROCESSES`.
@@ -268,31 +267,6 @@ pub fn nanos_to_timespec(nanos: u64) -> Timespec {
     }
 }
 
-/// Validate a `timeval` and convert it to nanoseconds.
-pub fn timeval_to_nanos(value: Timeval) -> KernelResult<u64> {
-    if value.tv_sec < 0 || !(0..USEC_PER_SEC).contains(&value.tv_usec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let seconds = u64::try_from(value.tv_sec).map_err(|_| KernelError::InvalidArgument)?;
-    let micros = u64::try_from(value.tv_usec).map_err(|_| KernelError::InvalidArgument)?;
-    seconds
-        .checked_mul(NANOS_PER_SEC)
-        .and_then(|base| {
-            micros
-                .checked_mul(1_000)
-                .and_then(|us| base.checked_add(us))
-        })
-        .ok_or(KernelError::InvalidArgument)
-}
-
-/// Convert nanoseconds to a `timeval` (microsecond resolution).
-pub fn nanos_to_timeval(nanos: u64) -> Timeval {
-    Timeval {
-        tv_sec: i64::try_from(nanos / NANOS_PER_SEC).unwrap_or(i64::MAX),
-        tv_usec: ((nanos % NANOS_PER_SEC) / 1_000) as i64,
-    }
-}
-
 /// Current monotonic uptime truncated to whole seconds.
 pub fn monotonic_seconds() -> i64 {
     i64::try_from(monotonic_nanos() / NANOS_PER_SEC).unwrap_or(i64::MAX)
@@ -333,79 +307,6 @@ pub fn clock_resolution_ns(clockid: i32, tsc_hz: Option<u64>) -> Option<i64> {
     })
 }
 
-/// Current PID used as the real-timer table key.
-fn timer_pid() -> u64 {
-    crate::process::current_pid()
-}
-
-fn write_struct<T>(ptr: u64, value: T) -> KernelResult<()> {
-    crate::user_mem::write_user(ptr, value)
-}
-
-/// `getitimer(which, curr)`: report the remaining `ITIMER_REAL` time.
-pub fn sys_getitimer(which: u64, ptr: u64) -> KernelResult<()> {
-    if which != ITIMER_REAL {
-        return Err(KernelError::InvalidArgument);
-    }
-    let now_ns = monotonic_nanos();
-    let (remaining, interval) = real_timer_state(timer_pid(), now_ns).unwrap_or((0, 0));
-    write_struct(
-        ptr,
-        Itimerval {
-            it_interval: nanos_to_timeval(interval),
-            it_value: nanos_to_timeval(remaining),
-        },
-    )
-}
-
-/// `setitimer(which, new, old)`: arm, rearm or disarm `ITIMER_REAL`.
-pub fn sys_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> KernelResult<()> {
-    if which != ITIMER_REAL {
-        return Err(KernelError::InvalidArgument);
-    }
-    if new_ptr == 0 {
-        return Err(KernelError::Fault);
-    }
-    let request = crate::user_mem::read_user::<Itimerval>(new_ptr)?;
-    let value_ns = timeval_to_nanos(request.it_value)?;
-    let interval_ns = timeval_to_nanos(request.it_interval)?;
-    if old_ptr != 0 && crate::user_mem::user_slice_mut(old_ptr, size_of::<Itimerval>()).is_none() {
-        return Err(KernelError::Fault);
-    }
-    if value_ns != 0 {
-        let _ = calibrate_nanos_per_tick();
-    }
-    let pid = timer_pid();
-    let now_ns = monotonic_nanos();
-    let (old_remaining, old_interval) = real_timer_state(pid, now_ns).unwrap_or((0, 0));
-    set_real_timer(pid, now_ns, value_ns, interval_ns);
-    if old_ptr != 0 {
-        write_struct(
-            old_ptr,
-            Itimerval {
-                it_interval: nanos_to_timeval(old_interval),
-                it_value: nanos_to_timeval(old_remaining),
-            },
-        )?;
-    }
-    Ok(())
-}
-
-/// `alarm(seconds)`: set the one-shot `ITIMER_REAL` and return previous seconds.
-pub fn sys_alarm(seconds: u64) -> KernelResult<i64> {
-    let seconds = u64::from(seconds as u32);
-    let pid = timer_pid();
-    let now_ns = monotonic_nanos();
-    let previous = real_timer_state(pid, now_ns)
-        .map(|(remaining, _)| remaining.div_ceil(NANOS_PER_SEC))
-        .unwrap_or(0);
-    if seconds != 0 {
-        let _ = calibrate_nanos_per_tick();
-    }
-    set_real_timer(pid, now_ns, seconds.saturating_mul(NANOS_PER_SEC), 0);
-    Ok(i64::try_from(previous).unwrap_or(i64::MAX))
-}
-
 /// Nanoseconds of `clockid` at monotonic `now_ns`.
 pub fn clock_now_nanos(kind: ClockKind, now_ns: u64) -> u64 {
     match kind {
@@ -427,7 +328,7 @@ pub fn absolute_deadline(now_ns: u64, now_clock_ns: u64, target_ns: u64) -> Opti
     Some(now_ns.saturating_add(target_ns - now_clock_ns))
 }
 
-/// Re-export POSIX timer syscalls for the ABI adapter.
+/// Re-export neutral POSIX timer operations for the ABI adapter.
 pub use posix::{
-    sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime,
+    TimerUpdate, create_timer, delete_timer, set_timer_time, timer_overrun, timer_time,
 };

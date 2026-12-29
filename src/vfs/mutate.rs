@@ -69,14 +69,14 @@ pub fn unlink(path: &str) -> KernelResult<()> {
     Ok(())
 }
 
-/// Create an `S_IFSOCK` inode for an `AF_UNIX` pathname `bind(2)`.
+/// Create a socket inode for a pathname socket bind.
 ///
 /// `path` is the canonical global VFS path already resolved against the
 /// caller's root and cwd by the syscall layer. The node uses `0777 & ~umask`
-/// permissions (Linux socket creation applies the process umask), is owned by
-/// the caller's filesystem IDs and returns `EADDRINUSE` when an entry already
-/// exists or `ENOENT`/`ENOTDIR` for an invalid parent. The parent write/search
-/// checks run through the regular `mknod` path.
+/// permissions, is owned by the caller's filesystem IDs and reports
+/// `AddressInUse` when an entry already exists or `NotFound`/`NotADirectory`
+/// for an invalid parent. The parent write/search checks run through the
+/// regular node creation path.
 pub fn create_socket_node(path: &str) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
@@ -303,14 +303,8 @@ pub fn chmod(path: &str, mode: Mode) -> KernelResult<()> {
 }
 
 /// Change permission bits without following a final symlink.
-///
-/// Linux has no `lchmod`: `fchmodat2(AT_SYMLINK_NOFOLLOW)` on a symbolic
-/// link fails with `EOPNOTSUPP`, while regular entries are updated normally.
 pub fn chmod_nofollow(path: &str, mode: Mode) -> KernelResult<()> {
     let inode = target_for_mutation_nofollow(path)?;
-    if inode.file_type() == FileType::Symlink {
-        return Err(KernelError::OperationNotSupported);
-    }
     permissions::check_chmod(inode.as_ref())?;
     inode.set_mode(mode)?;
     crate::fd::notify_attrib(path);
@@ -328,8 +322,8 @@ pub fn chown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
     Ok(())
 }
 
-/// Change ownership without following a final symlink (`lchown`).
-pub fn lchown(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
+/// Change ownership without following a final symlink.
+pub fn chown_nofollow(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
     let inode = target_for_mutation_nofollow(path)?;
     let new_uid = (uid != inode.uid()).then_some(uid);
     let new_gid = (gid != inode.gid()).then_some(gid);
@@ -347,7 +341,7 @@ pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -
     Ok(())
 }
 
-/// Update timestamps without following a final symlink (`AT_SYMLINK_NOFOLLOW`).
+/// Update timestamps without following a final symlink.
 pub fn set_times_nofollow(
     path: &str,
     atime: Option<Timespec>,
@@ -359,7 +353,7 @@ pub fn set_times_nofollow(
     Ok(())
 }
 
-/// Check `access(2)` mode bits on `path`.
+/// Check access mode bits on `path`.
 ///
 /// Resolution follows symlinks and checks directory search permission with the
 /// running process credentials, then applies the POSIX mode bits.
@@ -382,7 +376,7 @@ pub fn access_path_mode(path: &str, mode: Mode) -> KernelResult<()> {
     permissions::check_access_with(inode.as_ref(), mode.get() & 0o7, &creds)
 }
 
-/// Check `access(2)` mode bits without following a final symlink.
+/// Check access mode bits without following a final symlink.
 pub fn access_path_mode_nofollow(path: &str, mode: Mode) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
@@ -411,7 +405,7 @@ pub fn truncate_path(path: &str, size: u64) -> KernelResult<()> {
     Ok(())
 }
 
-/// Check `access(2)` on an open descriptor with `AT_EMPTY_PATH`.
+/// Check access mode bits on an open descriptor.
 pub fn access_fd_mode(fd: u64, mode: Mode) -> KernelResult<()> {
     let slot = crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
@@ -470,7 +464,7 @@ pub fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<Inode
             let file = InodeFile::open(inode, flags)?;
             // A freshly created file is already empty; calling `truncate(0)`
             // here would emit an extra metadata mutation and barrier for the
-            // common `O_CREAT|O_TRUNC` open.
+            // common create-with-truncate open.
             crate::fd::notify_create(&absolute, false);
             Ok(file)
         }

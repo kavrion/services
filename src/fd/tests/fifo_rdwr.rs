@@ -8,9 +8,9 @@ use kernel_core::KernelError;
 use kernel_fs::vfs::{S_IFIFO, S_IFMT};
 
 use crate::fd::{
-    EPOLL_CTL_ADD, PIPE_CAPACITY, POLLHUP, POLLIN, POLLOUT, epoll_collect, fd_access, fd_close,
-    fd_close_all, fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_getdents, fd_init, fd_is_tty,
-    fd_lseek, fd_open, fd_pipe_read, fd_pipe_write, fd_poll, fd_read, fd_set_status_flags, fd_stat,
+    EpollOp, Interest, PIPE_CAPACITY, Readiness, epoll_collect, fd_access, fd_close, fd_close_all,
+    fd_epoll_create, fd_epoll_ctl, fd_epoll_state, fd_getdents, fd_init, fd_is_tty, fd_lseek,
+    fd_open, fd_pipe_read, fd_pipe_write, fd_poll, fd_read, fd_set_status_flags, fd_stat,
     fd_status_flags, fd_write,
 };
 
@@ -66,10 +66,16 @@ fn fifo_rdwr_open_reads_writes_and_keeps_both_directions_alive() {
         fd_read(PARENT, fd, &mut buffer).unwrap_err(),
         KernelError::WouldBlock
     );
-    assert_eq!(fd_poll(PARENT, fd, POLLIN), 0);
-    assert_eq!(fd_poll(PARENT, fd, POLLOUT), POLLOUT);
+    assert_eq!(fd_poll(PARENT, fd, Readiness::READABLE), Readiness::NONE);
+    assert_eq!(
+        fd_poll(PARENT, fd, Readiness::WRITABLE),
+        Readiness::WRITABLE
+    );
     assert_eq!(fd_write(PARENT, fd, b"hello").unwrap(), 5);
-    assert_eq!(fd_poll(PARENT, fd, POLLIN), POLLIN);
+    assert_eq!(
+        fd_poll(PARENT, fd, Readiness::READABLE),
+        Readiness::READABLE
+    );
     assert_eq!(fd_read(PARENT, fd, &mut buffer).unwrap(), 5);
     assert_eq!(&buffer[..5], b"hello");
     assert_eq!(
@@ -94,7 +100,7 @@ fn fifo_rdwr_open_reads_writes_and_keeps_both_directions_alive() {
         fd_write(PARENT, fd, b"x").unwrap_err(),
         KernelError::WouldBlock
     );
-    assert_eq!(fd_poll(PARENT, fd, POLLOUT), 0);
+    assert_eq!(fd_poll(PARENT, fd, Readiness::WRITABLE), Readiness::NONE);
     let mut drain = [0u8; PIPE_CAPACITY];
     assert_eq!(fd_read(PARENT, fd, &mut drain).unwrap(), PIPE_CAPACITY);
     assert_eq!(fd_write(PARENT, fd, b"x").unwrap(), 1);
@@ -148,9 +154,15 @@ fn fifo_rdwr_coexists_with_reader_and_writer_and_delivers_eof_and_epipe() {
         fd_read(PARENT, reader, &mut buffer).unwrap_err(),
         KernelError::WouldBlock
     );
-    assert_eq!(fd_poll(PARENT, reader, POLLIN), 0);
+    assert_eq!(
+        fd_poll(PARENT, reader, Readiness::READABLE),
+        Readiness::NONE
+    );
     assert_eq!(fd_write(PARENT, dual, b"xy").unwrap(), 2);
-    assert_eq!(fd_poll(PARENT, reader, POLLIN), POLLIN);
+    assert_eq!(
+        fd_poll(PARENT, reader, Readiness::READABLE),
+        Readiness::READABLE
+    );
     assert_eq!(fd_read(PARENT, reader, &mut buffer).unwrap(), 2);
     assert_eq!(&buffer[..2], b"xy");
 
@@ -161,9 +173,15 @@ fn fifo_rdwr_coexists_with_reader_and_writer_and_delivers_eof_and_epipe() {
         Mode::new(0),
     )
     .unwrap();
-    assert_eq!(fd_poll(PARENT, dual, POLLOUT), POLLOUT);
+    assert_eq!(
+        fd_poll(PARENT, dual, Readiness::WRITABLE),
+        Readiness::WRITABLE
+    );
     assert_eq!(fd_write(PARENT, writer, b"zw").unwrap(), 2);
-    assert_eq!(fd_poll(PARENT, dual, POLLIN), POLLIN);
+    assert_eq!(
+        fd_poll(PARENT, dual, Readiness::READABLE),
+        Readiness::READABLE
+    );
     assert_eq!(fd_read(PARENT, dual, &mut buffer).unwrap(), 2);
     assert_eq!(&buffer[..2], b"zw");
 
@@ -178,10 +196,13 @@ fn fifo_rdwr_coexists_with_reader_and_writer_and_delivers_eof_and_epipe() {
     assert_eq!(fd_read(PARENT, reader, &mut buffer).unwrap(), 1);
     assert_eq!(&buffer[..1], b"q");
 
-    // Once the dual closes, the external reader observes EOF and POLLHUP.
+    // Once the dual closes, the external reader observes EOF and Readiness::HANGUP.
     fd_close(PARENT, dual).unwrap();
     assert_eq!(fd_read(PARENT, reader, &mut buffer).unwrap(), 0);
-    assert_eq!(fd_poll(PARENT, reader, POLLIN), POLLIN | POLLHUP);
+    assert_eq!(
+        fd_poll(PARENT, reader, Readiness::READABLE),
+        Readiness::READABLE | Readiness::HANGUP
+    );
     fd_close(PARENT, reader).unwrap();
 
     // Conversely, a dual descriptor keeps a reader alive for a writer; when
@@ -228,10 +249,13 @@ fn fifo_rdwr_reports_epoll_readiness_and_close_releases_the_pipe() {
     .unwrap();
     let epfd = fd_epoll_create(PARENT, false).unwrap();
     let state = fd_epoll_state(PARENT, epfd).unwrap();
-    fd_epoll_ctl(PARENT, epfd, EPOLL_CTL_ADD, dual, POLLIN as u32, 0x55).unwrap();
+    fd_epoll_ctl(PARENT, epfd, EpollOp::Add, dual, Interest::READABLE, 0x55).unwrap();
     assert!(epoll_collect(PARENT, &state, 8).is_empty());
     fd_write(PARENT, dual, b"k").unwrap();
-    assert_eq!(epoll_collect(PARENT, &state, 8), [(POLLIN as u32, 0x55)]);
+    assert_eq!(
+        epoll_collect(PARENT, &state, 8),
+        [(Readiness::READABLE, 0x55)]
+    );
     let mut buffer = [0u8; 1];
     assert_eq!(fd_read(PARENT, dual, &mut buffer).unwrap(), 1);
     assert!(epoll_collect(PARENT, &state, 8).is_empty());

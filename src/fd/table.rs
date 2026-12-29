@@ -36,7 +36,7 @@ use super::timerfd::Timerfd;
 /// large socket/eventfd sets. 4096 leaves room for those workloads while the
 /// per-process table stays heap-backed and allocated lazily
 /// (`FD_MAX * size_of::<Option<FdSlot>>()` = 64 KiB each); the per-process
-/// `RLIMIT_NOFILE` can lower the effective limit below this hard maximum.
+/// per-process descriptor limit can lower the effective limit below this hard maximum.
 pub const FD_MAX: usize = 4096;
 
 const _: () = assert!(FD_MAX > 512);
@@ -75,8 +75,8 @@ pub struct FileObject {
     pub seals: u32,
     /// `O_NONBLOCK` status flag stored on the open file description.
     pub nonblock: bool,
-    /// Last mount-table generation observed when polled (mountinfo fd).
-    pub mountinfo_seen: u64,
+    /// Opaque per-open state stored for a special poll provider.
+    pub special_poll_state: u64,
 }
 
 impl FileObject {
@@ -109,6 +109,7 @@ impl FileObject {
         access: u32,
         path_only: bool,
     ) -> Self {
+        let special_poll_state = super::poll::special_poll_open_state(path.as_deref());
         Self {
             file,
             path,
@@ -119,7 +120,7 @@ impl FileObject {
             allow_sealing: false,
             seals: 0,
             nonblock: false,
-            mountinfo_seen: crate::vfs::mount_generation(),
+            special_poll_state,
         }
     }
 
@@ -441,12 +442,12 @@ pub fn fd_slot_token(slot: usize, fd: u64) -> Option<u32> {
 pub fn fd_insert(slot: usize, object: FdObject, cloexec: bool) -> KernelResult<u64> {
     // Read the per-process soft limit before taking the descriptor-table lock
     // so the lock order remains PROCESSES -> FD_TABLES.
-    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let nofile = crate::process::resource_limit_for_slot(slot, crate::process::Resource::NoFile);
     fd_insert_with_nofile(slot, object, cloexec, nofile)
 }
 
 /// Install an already-shared descriptor object in the lowest free slot of
-/// `slot`, respecting the process soft `RLIMIT_NOFILE`.
+/// `slot`, respecting the process soft descriptor limit.
 ///
 /// `SCM_RIGHTS` delivery uses this to install the sender's shared object
 /// reference directly without duplicating a user-visible descriptor in the
@@ -456,7 +457,7 @@ pub fn fd_install_shared(
     object: Arc<SpinLock<FdObject>>,
     cloexec: bool,
 ) -> KernelResult<u64> {
-    let nofile = crate::process::rlimit_cur_for_slot(slot, 7);
+    let nofile = crate::process::resource_limit_for_slot(slot, crate::process::Resource::NoFile);
     let cap = usize::try_from(nofile.min(FD_MAX as u64)).unwrap_or(0);
     let mut tables = FD_TABLES.lock();
     let table = table_mut(&mut tables, slot)?;
@@ -471,7 +472,7 @@ pub fn fd_install_shared(
     Ok(index as u64)
 }
 
-/// Install `object` with an explicit per-process `RLIMIT_NOFILE` soft limit.
+/// Install `object` with an explicit per-process descriptor soft limit.
 ///
 /// Used by pending-operation completion while `PROCESSES` is already held.
 pub fn fd_insert_with_nofile(

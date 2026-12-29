@@ -19,13 +19,21 @@ fn ops(backend: &Arc<DrmBackend>) -> Arc<dyn DrmBackendOps> {
 fn caps_ids_and_resources_match_the_mock_contract() {
     let device = backend();
     assert_eq!(device.version(), DriverVersion::KAVRION);
-    assert_eq!(device.get_cap(DRM_CAP_DUMB_BUFFER), Ok(1));
-    assert_eq!(device.get_cap(DRM_CAP_DUMB_PREFERRED_DEPTH), Ok(24));
     assert_eq!(
-        device.get_cap(DRM_CAP_PRIME),
-        Ok(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)
+        device.get_cap(Capability::DumbBuffer),
+        Ok(CapValue::Bool(true))
     );
-    assert_eq!(device.get_cap(u64::MAX), Err(DrmError::InvalidArgument));
+    assert_eq!(
+        device.get_cap(Capability::DumbPreferredDepth),
+        Ok(CapValue::Count(24))
+    );
+    assert_eq!(
+        device.get_cap(Capability::Prime),
+        Ok(CapValue::Prime {
+            import: true,
+            export: true,
+        })
+    );
 
     let mut fbs = [0u32; 2];
     let mut crtcs = [0u32; 2];
@@ -57,7 +65,7 @@ fn dumb_creation_validates_geometry_and_tracks_the_budget() {
         Err(DrmError::InvalidArgument)
     );
     assert_eq!(
-        device.create_dumb(DumbBuffer::new(DRM_MAX_DUMB_WIDTH + 1, 16, 32)),
+        device.create_dumb(DumbBuffer::new(MAX_DUMB_WIDTH + 1, 16, 32)),
         Err(DrmError::InvalidArgument)
     );
 
@@ -106,13 +114,13 @@ fn mapping_lifecycle_blocks_destroy_until_released() {
 fn framebuffer_lifecycle_and_scanout_flip() {
     let device = backend();
     let dumb = device.create_dumb(DumbBuffer::new(256, 128, 32)).unwrap();
-    let mut add = DrmModeFbCmd2 {
+    let mut add = FramebufferDesc2 {
         width: 256,
         height: 128,
-        pixel_format: DRM_FORMAT_XRGB8888,
+        pixel_format: DisplayFormat::Xrgb8888,
         handles: [dumb.handle, 0, 0, 0],
         pitches: [dumb.pitch, 0, 0, 0],
-        ..DrmModeFbCmd2::default()
+        ..FramebufferDesc2::default()
     };
     add.handles[0] = dumb.handle + 1;
     assert_eq!(device.add_fb2(add), Err(DrmError::NotFound));
@@ -143,7 +151,10 @@ fn drm_device_adapter_matches_the_inherent_backend() {
 
     let mut device = DrmBackend::new();
     assert_eq!(DrmDevice::version(&device), DriverVersion::KAVRION);
-    assert_eq!(DrmDevice::get_cap(&device, DRM_CAP_DUMB_BUFFER), Ok(1));
+    assert_eq!(
+        DrmDevice::get_cap(&device, Capability::DumbBuffer),
+        Ok(CapValue::Bool(true))
+    );
     let dumb = DrmDevice::create_dumb(&mut device, DumbBuffer::new(16, 16, 32)).unwrap();
     assert_eq!(
         DrmDevice::map_dumb(&mut device, dumb.handle),

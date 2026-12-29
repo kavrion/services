@@ -1,9 +1,10 @@
 //! Backend seam for `/dev/dri/card0` and `/dev/dri/renderD128`.
 //!
-//! `DrmFile` and the ioctl layer only depend on this trait. The memory
-//! backend implements it over shared dummy scanout state; the virtio-gpu
-//! backend reuses the memory bookkeeping for handles, framebuffers, properties,
-//! blobs and atomic checks while adding the device resource commands.
+//! `DrmFile` and the ABI translation layer only depend on this trait. The
+//! memory backend implements it over shared dummy scanout state; the
+//! virtio-gpu backend reuses the memory bookkeeping for handles, framebuffers,
+//! properties, blobs and atomic checks while adding the device resource
+//! commands.
 //!
 //! Every method takes `&self`: implementations serialize their own state with
 //! a `SpinLock`, matching the descriptor layer's shared-open-file model.
@@ -11,9 +12,9 @@
 use alloc::vec::Vec;
 
 use kernel_gfx::drm::{
-    ConnectorInfo, CrtcState, DriverVersion, DrmClipRect, DrmError, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeModeInfo, DrmModeSetPlane, DrmWaitVblankReply, DrmWaitVblankRequest, DumbBuffer,
-    EncoderInfo, PageFlip, ResourceInfo, SetCrtcRequest,
+    BlobData, CapValue, Capability, ClipRect, ConnectorInfo, CrtcState, DisplayMode, Dpms,
+    DriverVersion, DrmError, DumbBuffer, EncoderInfo, FramebufferDesc, FramebufferDesc2,
+    ObjectType, PageFlip, PlaneRequest, ResourceInfo, SetCrtcRequest, VblankReply, VblankRequest,
 };
 
 use super::atomic::{AtomicProp, AtomicResult};
@@ -46,7 +47,7 @@ pub trait DrmBackendOps: Send + Sync {
     fn kind(&self) -> BackendKind;
 
     fn version(&self) -> DriverVersion;
-    fn get_cap(&self, capability: u64) -> Result<u64, DrmError>;
+    fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError>;
     fn unique_id(&self) -> &'static str;
 
     fn acquire_master(&self, owner: u64) -> Result<(), DrmError>;
@@ -54,8 +55,8 @@ pub trait DrmBackendOps: Send + Sync {
     fn is_master(&self, owner: u64) -> bool;
     /// Drop the current master without owner validation (VT switch).
     fn revoke_master(&self);
-    /// Connector DPMS state (`DRM_MODE_DPMS_*`).
-    fn connector_dpms(&self) -> u32;
+    /// Connector DPMS state.
+    fn connector_dpms(&self) -> Dpms;
     /// Synthesized EDID blob of the connector.
     fn connector_edid(&self) -> Result<Vec<u8>, DrmError>;
     /// Legacy CRTC gamma ramp (256 RGB u16 triples).
@@ -80,22 +81,22 @@ pub trait DrmBackendOps: Send + Sync {
         &self,
         connector_id: u32,
         encoders: &mut [u32],
-        modes: &mut [DrmModeModeInfo],
+        modes: &mut [DisplayMode],
     ) -> Result<ConnectorInfo, DrmError>;
 
     fn create_dumb(&self, request: DumbBuffer) -> Result<DumbBuffer, DrmError>;
     fn map_offset(&self, handle: u32) -> Result<u64, DrmError>;
     fn destroy_dumb(&self, handle: u32) -> Result<(), DrmError>;
 
-    fn add_fb2(&self, request: DrmModeFbCmd2) -> Result<u32, DrmError>;
-    fn get_fb2(&self, fb_id: u32) -> Result<DrmModeFbCmd2, DrmError>;
-    fn add_fb(&self, request: DrmModeFbCmd) -> Result<u32, DrmError>;
-    fn get_fb(&self, fb_id: u32) -> Result<DrmModeFbCmd, DrmError>;
+    fn add_fb2(&self, request: FramebufferDesc2) -> Result<u32, DrmError>;
+    fn get_fb2(&self, fb_id: u32) -> Result<FramebufferDesc2, DrmError>;
+    fn add_fb(&self, request: FramebufferDesc) -> Result<u32, DrmError>;
+    fn get_fb(&self, fb_id: u32) -> Result<FramebufferDesc, DrmError>;
     fn remove_fb(&self, fb_id: u32) -> Result<(), DrmError>;
 
     fn set_crtc(&self, request: &SetCrtcRequest<'_>) -> Result<(), DrmError>;
     fn page_flip(&self, flip: PageFlip) -> Result<(), DrmError>;
-    fn wait_vblank(&self, request: DrmWaitVblankRequest) -> Result<DrmWaitVblankReply, DrmError>;
+    fn wait_vblank(&self, request: VblankRequest) -> Result<VblankReply, DrmError>;
 
     /// Acquire `pages` device pages for one VMA.
     ///
@@ -119,28 +120,39 @@ pub trait DrmBackendOps: Send + Sync {
     fn gem_release(&self, handle: u32) -> Result<bool, DrmError>;
 
     /// Live `(prop_id, value)` pairs attached to a KMS object.
-    fn object_properties(&self, obj_id: u32, obj_type: u32) -> Result<Vec<(u32, u64)>, DrmError>;
+    fn object_properties(
+        &self,
+        obj_id: u32,
+        obj_type: ObjectType,
+    ) -> Result<Vec<(u32, u64)>, DrmError>;
     /// Metadata for the primary plane.
     fn plane_info(&self, plane_id: u32) -> Result<PlaneInfo, DrmError>;
-    /// Create a property blob with one user reference.
+    /// Create a raw property blob with one user reference.
     fn create_blob(&self, data: Vec<u8>) -> Result<u32, DrmError>;
+    /// Create a neutral mode property blob with one user reference.
+    fn create_mode_blob(&self, mode: DisplayMode) -> Result<u32, DrmError>;
     /// Drop one user reference to a property blob.
     fn destroy_blob(&self, blob_id: u32) -> Result<(), DrmError>;
     /// Copy blob data.
-    fn get_blob(&self, blob_id: u32) -> Result<Vec<u8>, DrmError>;
+    fn get_blob(&self, blob_id: u32) -> Result<BlobData, DrmError>;
     /// Apply one legacy object property coherently.
     fn set_object_property(
         &self,
         obj_id: u32,
-        obj_type: u32,
+        obj_type: ObjectType,
         prop_id: u32,
         value: u64,
     ) -> Result<(), DrmError>;
     /// Validate/accept a dirty-framebuffer notification with optional clip
-    /// rectangles (`DIRTYFB` partial damage).
-    fn dirty_fb(&self, fb_id: u32, flags: u32, clips: &[DrmClipRect]) -> Result<(), DrmError>;
-    /// Legacy `MODE_SETPLANE`.
-    fn set_plane(&self, request: &DrmModeSetPlane) -> Result<(), DrmError>;
+    /// rectangles.
+    fn dirty_fb(
+        &self,
+        fb_id: u32,
+        flags: kernel_gfx::drm::DirtyFlags,
+        clips: &[ClipRect],
+    ) -> Result<(), DrmError>;
+    /// Legacy plane update.
+    fn set_plane(&self, request: &PlaneRequest) -> Result<(), DrmError>;
     /// Validate and optionally apply an atomic property list.
     fn atomic_commit(
         &self,
