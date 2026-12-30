@@ -84,9 +84,12 @@
   rtnetlink y `linux_errno`) vive en `abi-linux/src/dispatch/net/`. Las
   direcciones pendientes de sockets se escriben mediante
   `PendingPeerAddress`/`PendingAddressWriter` (`process/pending/complete.rs`),
-  con codec Linux en `abi-linux/src/dispatch/net.rs`; `ping_group_range` sigue
-  en `net/icmp_socket.rs` como deuda documentada.
-- `input/`, `drm/`, `gfx/`: entrada neutral (evdev/PS2/xHCI, `InputDeviceOps`,
+  con codec Linux en `abi-linux/src/dispatch/net.rs`; `ping_group_range` se
+  movió a `abi-linux/src/dispatch/net/ping_group_range.rs` (services conserva
+  el estado neutral).
+- `input/`, `drm/`, `gfx/`: entrada neutral (`input/model.rs` con
+  `InputDeviceInfo`/`InputEvent`/capacidades y `input/probe.rs`, PS/2/xHCI;
+  `input/evdev.rs` se eliminó; `InputDeviceOps`,
   `InputEventCodec`/`InputIoctlHook`, `EventType`/`InputEvent` de `kernel-gfx`),
   DRM/KMS neutral (backends, props, eventos, `DrmIoctlHook`/`DrmEventCodec`,
   hooks de lifecycle/VT y números de nodo configurables) y framebuffer; la
@@ -99,7 +102,16 @@
   `drivers::firmware` es neutral sin raíces y la política Linux está en
   `abi-linux/src/dispatch/io/input/firmware.rs`.
 - `page_cache/`, `loop_device.rs`, `virtio_blk/`, `nvme.rs`, `ahci.rs`:
-  almacenamiento y caché de páginas.
+  almacenamiento y caché de páginas; `mmio_mapper.rs` es un wrapper fino que
+  reexporta el mapper del TCB (`kernel_core::mmio_mapper`) y registra el hook
+  de frames en `kernel_main`.
+- `iommu.rs`: dominios VT-d estrictos por dispositivo; conserva las unidades,
+  drena faults con throttling desde el timer, registra RMRR/ATSR y expone
+  `restrict_device_dma_areas`; e1000e/NVMe/xHCI lo invocan antes de habilitar
+  bus mastering. `user_mem.rs` expone `UserRead`/`UserWrite` con
+  `commit()` explícito y validación de jerarquía; `dynamic`/`exec` aplican ASLR
+  en PIE/intérprete/stack; `process/mm/memory.rs` y
+  `process/mm/file_access_tests.rs` concentran la memoria VMA y sus pruebas.
 - `acpi.rs`, `pci.rs`, `iommu.rs`, `smp.rs`, `tpm.rs`, `mmio_mapper.rs`,
   `virtio_blk/`, `virtio_modern.rs`, `virtio_gpu/`, `virtio_net/`, `e1000e.rs`:
   drivers e integración virtualizada.
@@ -155,8 +167,8 @@
   `security_uapi/`, `linux_views/`, `dispatch/`, `structs.rs`). La deuda
   restante honesta está en `tecnica.md`: modelo POSIX de proceso
   (`process/{session,tty,fork}.rs`), DAC chmod/chown y nombres de opciones
-  tmpfs (`vfs/permissions.rs`, `fd/mount.rs`), rutas/sysfs DRM, `evdev` como
-  nombre interno de metadatos, `ping_group_range`, comentarios `CLONE_NEWUTS`,
+  tmpfs (`vfs/permissions.rs`, `fd/mount.rs`), rutas/sysfs DRM, comentarios
+  `CLONE_NEWUTS`,
   catálogo de test (`vfs/state/test_support.rs`), `abi-linux.toml signed=false`,
   `TASK_SPAWN`/handles IPC/VM shared/timers wait-queue pendientes, reloj/timers
   KNA con polling/yield y ARM/aarch64/microkernel.

@@ -27,9 +27,25 @@ cargo test -p kernel-services --all-targets --offline -- --test-threads=1
 cargo fmt -p kernel-services -p kavrion-abi
 ```
 
-Suite de host: **703 tests** de librería. El formato de este crate se valida
+Suite de host: **773 tests** de librería en verde (+2 ignorados). El formato de este crate se valida
 con `cargo fmt -p kernel-services -p kavrion-abi` y el workspace completo con
 `cargo fmt --check`.
+
+## Actualización 2026-12-30
+
+- `mmio_mapper.rs` reexporta el mapper de `kernel-core` y registra su hook de
+  frames; el `unsafe impl MmioMapper` ya no vive en services.
+- `input/model.rs` sustituye al eliminado `input/evdev.rs` con metadatos y
+  capacidades neutrales; `process/mm/memory.rs` y
+  `process/mm/file_access_tests.rs` concentran memoria VMA y pruebas.
+- `iommu.rs` implementa DMA estricto por dispositivo (e1000e/NVMe/xHCI),
+  context tables por bus, fault polling desde el timer y log RMRR/ATSR.
+- `user_mem.rs` usa `UserRead`/`UserWrite` con commit explícito; `dynamic`/
+  `exec`/`user` aplican ASLR de PIE/intérprete/stack; optimizaciones medidas
+  de scheduler/timers/límites/red/VFS/overlay/SquashFS/free-list.
+- `ping_group_range` se movió a `abi-linux`; se corrigieron `fd_reopen` +
+  `O_EMPTYPATH`, `execveat`, inotify/utimensat/mount por `/proc/self/fd/N` y la
+  resolución de xattrs/stat por proc-fd (`systemd-tmpfiles --create` rc=0).
 
 ## Hooks ABI neutrales
 
@@ -160,10 +176,9 @@ esa uAPI, sus tablas y codecs viven en `abi-linux`. Deuda honesta restante:
 - Rutas de nodo DRM `dri/card0`/`dri/renderD128` y formateo sysfs de
   conectores/DPMS en `drm/mod.rs`/`drm/sysfs_hooks.rs`; números de nodo,
   master/auth y revocación por VT ya están en `abi-linux`.
-- `input/evdev.rs` mantiene el nombre interno `evdev` y metadatos/capacidades
-  neutrales; no quedan layouts ni ioctls Linux en services.
-- Política/sysctl `ping_group_range` en `net/icmp_socket.rs` y catálogo de
-  nodos Linux de host en `vfs/state/test_support.rs` solo bajo
+- `input/model.rs` contiene el modelo/capacidades neutrales (sin layouts ni ioctls Linux); `input/evdev.rs` se eliminó.
+- `ping_group_range` vive en `abi-linux/src/dispatch/net/ping_group_range.rs`;
+  el catálogo de nodos Linux de host en `vfs/state/test_support.rs` solo bajo
   `cfg(test)`/`test-support`; producción usa catálogo vacío y recibe el de
   `abi-linux`.
 - `kernel-net` conserva el modelo neutral de inventario/rutas

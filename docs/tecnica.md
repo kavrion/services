@@ -179,8 +179,7 @@ activa (`abi_linux::dispatch::install_kernel_hooks()` en el perfil compat):
   `install_kernel_hooks()`. La uAPI Linux (`input_event`, `EVIOC*`, `EV_*`,
   `drm_*`, `DRM_IOCTL_*`, codecs y conversiones) vive en
   `abi-linux/src/dispatch/io/{input,drm}/`. El keymap ASCII/terminal se movió
-  de `kernel-gfx` a `console/keymap.rs` con tests; `input/evdev.rs` es solo
-  metadatos/capacidades neutrales. `drivers::firmware` tiene default neutral
+  de `kernel-gfx` a `console/keymap.rs` con tests; `input/model.rs` contiene el modelo/capacidades neutrales y `input/evdev.rs` fue eliminado. `drivers::firmware` tiene default neutral
   sin raíces y `abi-linux/src/dispatch/io/input/firmware.rs` instala la
   política Linux `/lib/firmware`/updates/sysfs; HID→evdev Linux está en
   `abi-linux/src/dispatch/io/input/hid.rs`. Siguen en services las rutas
@@ -382,9 +381,9 @@ hooks. `wake_msg_waiters`/`wake_sem_waiters` siguen en `process/pending.rs`.
   - Rutas/sysfs DRM: `drm/mod.rs` mantiene las rutas de nodo `dri/card0`/
     `dri/renderD128` y `drm/sysfs_hooks.rs` el formateo de conectores/DPMS;
     números, master/auth y VT ya están en `abi-linux`.
-  - `input/evdev.rs` mantiene el nombre interno `evdev` y metadatos de
-    capacidades (modelo neutral); no quedan layouts/ioctls Linux en services.
-  - `net/icmp_socket.rs` conserva la política/sysctl `ping_group_range`;
+  - `input/model.rs` contiene el modelo neutral de entrada y capacidades;
+    `input/evdev.rs` fue eliminado y no quedan layouts/ioctls Linux en services.
+  - `ping_group_range` vive en `abi-linux/src/dispatch/net/ping_group_range.rs`;
     `process/uts.rs` conserva comentarios `CLONE_NEWUTS`; `fd/ops/meta.rs`
     mantiene algún comentario residual (`/dev/ttyS0`).
   - `vfs/state/test_support.rs` guarda el catálogo de nodos Linux de host solo
@@ -423,7 +422,10 @@ cargo test -p kernel-services --all-targets --offline -- --test-threads=1
 cargo fmt -p kernel-services -p kavrion-abi
 ```
 
-Referencia local: **703 tests de librería** en verde y 33 tests en
-`kavrion-abi`; `abi-linux` suma **811** (50 contrato + 761 adaptador) y el
-total del workspace es **3067 passed / 0 failed / 1 ignored** (validación
-2026-12-29, commiteada y pusheada a `dev`, sin merge a `main`; sin QEMU/libvirt/ISO/E2E en esta pasada).
+Referencia local (2026-12-30): **773 tests de librería** en verde (+2
+ignorados) y 37 tests en `kavrion-abi`; `abi-linux` suma **880** (60 contrato
++ 820 adaptador; 60 con `--no-default-features`) y el total del workspace es
+**3251 passed / 0 failed / 7 ignored**. El corte está commiteado, pusheado a
+`dev` y mergeado a `main` mediante PR; QEMU `boot` 8G/compositor/IOMMU-IR,
+libvirt `live`/`auto`/`installed` y doble build ISO `final5`/`final6` verdes;
+`kernel: hardening smep=1 smap=1 ac=0` y `rng bits=512` en live.
