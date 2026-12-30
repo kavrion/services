@@ -20,6 +20,8 @@ use kernel_fs::vfs::InodeRef;
 
 use super::MAX_PROCESSES;
 
+use super::mm::memory::{IntoProtection, Protection};
+
 mod slot;
 
 /// Maximum number of VMAs tracked per process.
@@ -31,10 +33,6 @@ mod slot;
 pub const MAX_VMAS: usize = 65536;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const PROT_READ_BIT: u8 = 1 << 0;
-const PROT_WRITE_BIT: u8 = 1 << 1;
-const PROT_EXEC_BIT: u8 = 1 << 2;
-const WX_BITS: u8 = PROT_WRITE_BIT | PROT_EXEC_BIT;
 
 /// Backing kind of a VMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +52,7 @@ pub struct Vma {
     pub start: u64,
     /// Exclusive end, 4 KiB aligned.
     pub end: u64,
-    /// Permission bits: bit 0 read, bit 1 write, bit 2 execute.
+    /// Internal neutral protection bits (see [`super::mm::memory::Protection`]).
     pub prot: u8,
     /// Backing kind.
     pub kind: VmaKind,
@@ -69,9 +67,9 @@ pub struct Vma {
     ///
     /// Anonymous and device VMAs are never pinned. A file VMA is pinned while
     /// it shares page-cache pages: read-only mappings of `cache_sharable`
-    /// inodes and `MAP_SHARED` mappings of `shared_writable` inodes.
+    /// inodes and shared mappings of `shared_writable` inodes.
     pub pinned: bool,
-    /// The mapping was created with `MAP_SHARED`.
+    /// The mapping was created with shared semantics.
     ///
     /// Shared file mappings over inodes that do not opt into
     /// `shared_writable` remain read-only; `mprotect` rejects a write request
@@ -79,26 +77,35 @@ pub struct Vma {
     pub shared: bool,
     /// The shared mapping may have been written and must be written back.
     ///
-    /// Set for `MAP_SHARED` writable mappings of `shared_writable` inodes and
+    /// Set for shared writable mappings of `shared_writable` inodes and
     /// preserved when a later `mprotect` drops write permission. Teardown and
     /// `msync` write the pinned page-cache pages back to the inode only when
     /// this flag is set.
     pub shared_dirty: bool,
+    /// Whether a later `mprotect` may grant write permission to this VMA.
+    ///
+    /// Shared file mappings inherit this from the descriptor write access mode
+    /// at `mmap` time; private file mappings are writable copy-on-write and
+    /// anonymous/device mappings are writable. `mprotect` rejects write
+    /// escalation for shared file mappings that were not created from a
+    /// writable descriptor.
+    pub may_write: bool,
 }
 
 impl Vma {
     /// Anonymous mapping: no backing file and zero file offset.
-    pub const fn anon(start: u64, end: u64, prot: u8) -> Self {
+    pub fn anon(start: u64, end: u64, prot: impl Into<Protection>) -> Self {
         Self {
             start,
             end,
-            prot,
+            prot: prot.into().bits() as u8,
             kind: VmaKind::Anon,
             file: None,
             file_offset: 0,
             pinned: false,
             shared: false,
             shared_dirty: false,
+            may_write: true,
         }
     }
 
@@ -106,17 +113,24 @@ impl Vma {
     ///
     /// `offset` must be 4 KiB aligned. The caller validates it;
     /// [`VmaTable::insert`] rejects unaligned offsets.
-    pub const fn file(start: u64, end: u64, prot: u8, id: (u64, u64), offset: u64) -> Self {
+    pub fn file(
+        start: u64,
+        end: u64,
+        prot: impl Into<Protection>,
+        id: (u64, u64),
+        offset: u64,
+    ) -> Self {
         Self {
             start,
             end,
-            prot,
+            prot: prot.into().bits() as u8,
             kind: VmaKind::File,
             file: Some(id),
             file_offset: offset,
             pinned: false,
             shared: false,
             shared_dirty: false,
+            may_write: true,
         }
     }
 
@@ -125,18 +139,30 @@ impl Vma {
     /// `token` comes from `kernel_fs::char::register_device_mapping`; the
     /// `file` field stores it and `file_offset` stores the page-aligned start
     /// inside the mapping. Teardown calls the registry with the same range.
-    pub const fn device(start: u64, end: u64, prot: u8, token: u64, offset: u64) -> Self {
+    pub fn device(
+        start: u64,
+        end: u64,
+        prot: impl Into<Protection>,
+        token: u64,
+        offset: u64,
+    ) -> Self {
         Self {
             start,
             end,
-            prot,
+            prot: prot.into().bits() as u8,
             kind: VmaKind::Device,
             file: Some((token, 0)),
             file_offset: offset,
             pinned: false,
             shared: true,
             shared_dirty: false,
+            may_write: true,
         }
+    }
+
+    /// Neutral protection of this mapping.
+    pub const fn protection(&self) -> Protection {
+        Protection::from_bits_truncate(self.prot as u32)
     }
 
     /// Set the page-cache pin state for a new mapping.
@@ -145,7 +171,7 @@ impl Vma {
         self
     }
 
-    /// Record that the mapping was created with `MAP_SHARED`.
+    /// Record that the mapping was created with shared semantics.
     pub const fn with_shared(mut self, shared: bool) -> Self {
         self.shared = shared;
         self
@@ -154,6 +180,12 @@ impl Vma {
     /// Record that the shared mapping may have been written.
     pub const fn with_shared_dirty(mut self, shared_dirty: bool) -> Self {
         self.shared_dirty = shared_dirty;
+        self
+    }
+
+    /// Record whether `mprotect` may grant write permission to this VMA.
+    pub const fn with_may_write(mut self, may_write: bool) -> Self {
+        self.may_write = may_write;
         self
     }
 
@@ -457,8 +489,13 @@ impl VmaTable {
     /// support for libffi/ctypes/JITs; file and device VMAs reject it
     /// with `InvalidArgument`. The pin state of every covered piece is
     /// preserved.
-    pub fn protect_range(&mut self, start: u64, end: u64, prot: u8) -> KernelResult<()> {
-        self.protect_range_inner(start, end, prot, None, None)
+    pub fn protect_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: impl Into<Protection>,
+    ) -> KernelResult<()> {
+        self.protect_range_inner(start, end, prot.into(), None, None)
     }
 
     /// Like [`Self::protect_range`] but also sets the pin state of the covered
@@ -467,10 +504,10 @@ impl VmaTable {
         &mut self,
         start: u64,
         end: u64,
-        prot: u8,
+        prot: impl Into<Protection>,
         pinned: bool,
     ) -> KernelResult<()> {
-        self.protect_range_inner(start, end, prot, Some(pinned), None)
+        self.protect_range_inner(start, end, prot.into(), Some(pinned), None)
     }
 
     /// Like [`Self::protect_range_with_pinned`] but also sets whether the
@@ -479,18 +516,18 @@ impl VmaTable {
         &mut self,
         start: u64,
         end: u64,
-        prot: u8,
+        prot: impl Into<Protection>,
         pinned: bool,
         shared_dirty: bool,
     ) -> KernelResult<()> {
-        self.protect_range_inner(start, end, prot, Some(pinned), Some(shared_dirty))
+        self.protect_range_inner(start, end, prot.into(), Some(pinned), Some(shared_dirty))
     }
 
     fn protect_range_inner(
         &mut self,
         start: u64,
         end: u64,
-        prot: u8,
+        prot: Protection,
         pinned: Option<bool>,
         shared_dirty: Option<bool>,
     ) -> KernelResult<()> {
@@ -498,7 +535,7 @@ impl VmaTable {
         if !self.contains(start, end) {
             return Err(KernelError::NotFound);
         }
-        let write_exec = prot & WX_BITS == WX_BITS;
+        let write_exec = prot.write_execute();
         let len = self.len();
         let mut out = transformed_builder(len.saturating_add(2))?;
         for slot in &self.slots {
@@ -515,10 +552,13 @@ impl VmaTable {
             if write_exec && !allows_write_execute(&vma) {
                 return Err(KernelError::InvalidArgument);
             }
+            if prot.writable() && vma.kind == VmaKind::File && vma.shared && !vma.may_write {
+                return Err(KernelError::PermissionDenied);
+            }
             let covered_start = vma.start.max(start);
             let covered_end = vma.end.min(end);
             let mut covered = sliced(vma, covered_start, covered_end);
-            covered.prot = prot;
+            covered.prot = prot.bits() as u8;
             covered.pinned = pinned.unwrap_or(vma.pinned);
             covered.shared_dirty = shared_dirty.unwrap_or(vma.shared_dirty);
             append_merged(&mut out, covered)?;
@@ -629,6 +669,7 @@ fn mergeable(left: &Vma, right: &Vma) -> bool {
         || left.pinned != right.pinned
         || left.shared != right.shared
         || left.shared_dirty != right.shared_dirty
+        || left.may_write != right.may_write
     {
         return false;
     }
@@ -701,45 +742,82 @@ pub fn release_file_inode_if_unmapped(id: crate::page_cache::CacheId) {
     }
 }
 
-/// Whether a VMA may carry `PROT_WRITE | PROT_EXEC`.
+/// Hook deciding whether a mapping with these attributes may request
+/// `Protection::WRITE | Protection::EXEC`.
 ///
-/// Only anonymous private mappings allow W+X, matching Linux for libffi,
-/// ctypes and JITs. File and device mappings keep the W^X restriction.
+/// The neutral service default rejects every W+X request; an ABI personality
+/// installs its own object-level policy when its compatibility contract allows
+/// controlled W+X mappings.
+pub type ExecMapPolicyHook = fn(VmaKind, bool) -> bool;
+
+static EXEC_MAP_POLICY_HOOK: SpinLock<Option<ExecMapPolicyHook>> = SpinLock::new(None);
+
+/// Install the ABI write+execute mapping policy.
+pub fn set_exec_map_policy(hook: ExecMapPolicyHook) {
+    *EXEC_MAP_POLICY_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI write+execute mapping policy and restore the neutral reject
+/// default.
+pub fn clear_exec_map_policy() {
+    *EXEC_MAP_POLICY_HOOK.lock() = None;
+}
+
+/// Whether a mapping with backing `kind` and `shared` sharing may request
+/// `Protection::WRITE | Protection::EXEC`.
+pub fn allows_write_execute_for(kind: VmaKind, shared: bool) -> bool {
+    match *EXEC_MAP_POLICY_HOOK.lock() {
+        Some(hook) => hook(kind, shared),
+        None => false,
+    }
+}
+
+/// Whether a VMA may carry write and execute permissions.
 pub fn allows_write_execute(vma: &Vma) -> bool {
-    vma.kind == VmaKind::Anon && !vma.shared
+    allows_write_execute_for(vma.kind, vma.shared)
 }
 
 /// Decide how a file mapping interacts with the page cache.
 ///
-/// Returns `(share_pages, shared_dirty)`. `MAP_SHARED` writable mappings are
-/// accepted only for inodes that opt into `Inode::shared_writable`, while
-/// read-only mappings of `cache_sharable` inodes keep their existing sharing.
+/// Returns `(share_pages, shared_dirty)`. Shared writable mappings are
+/// accepted only for inodes that opt into `Inode::shared_writable` and only
+/// when `may_write` records write access on the open descriptor (or an earlier
+/// accepted shared VMA created from one); a shared mapping created from a
+/// read-only descriptor gets `PermissionDenied`. Read-only mappings of
+/// `cache_sharable` inodes keep their existing sharing.
 pub fn file_sharing_policy(
     inode: &InodeRef,
     shared: bool,
-    protection: u64,
+    protection: Protection,
+    may_write: bool,
 ) -> KernelResult<(bool, bool)> {
     let shared_writable = inode.shared_writable();
-    if shared && protection & u64::from(PROT_WRITE_BIT) != 0 && !shared_writable {
-        return Err(KernelError::InvalidArgument);
+    let writable = protection.writable();
+    if shared && writable {
+        if !shared_writable {
+            return Err(KernelError::InvalidArgument);
+        }
+        if !may_write {
+            return Err(KernelError::PermissionDenied);
+        }
     }
-    let writable = protection & u64::from(PROT_WRITE_BIT) != 0;
-    let share_pages =
-        protection != 0 && ((shared && shared_writable) || (!writable && inode.cache_sharable()));
-    let shared_dirty = shared && shared_writable && writable;
+    let share_pages = !protection.is_none()
+        && ((shared && shared_writable) || (!writable && inode.cache_sharable()));
+    let shared_dirty = shared && shared_writable && writable && may_write;
     Ok((share_pages, shared_dirty))
 }
 
-/// Convert protection bits to page-table flags.
-pub fn page_flags(protection: u64) -> PageFlags {
+/// Convert neutral protection to page-table flags.
+pub fn page_flags(protection: impl IntoProtection) -> PageFlags {
+    let protection = protection.into_protection();
     let mut flags = PageFlags::USER;
-    if protection & u64::from(PROT_READ_BIT) != 0 {
+    if protection.readable() {
         flags = flags.union(PageFlags::READ);
     }
-    if protection & u64::from(PROT_WRITE_BIT) != 0 {
+    if protection.writable() {
         flags = flags.union(PageFlags::WRITE);
     }
-    if protection & u64::from(PROT_EXEC_BIT) != 0 {
+    if protection.executable() {
         flags = flags.union(PageFlags::EXEC);
     }
     flags
@@ -759,7 +837,7 @@ pub fn materialize_file(
     file_offset: u64,
     id: (u64, u64),
     inode: &InodeRef,
-    protection: u64,
+    protection: Protection,
     shared: bool,
 ) -> KernelResult<()> {
     let flags = page_flags(protection);

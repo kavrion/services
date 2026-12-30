@@ -5,8 +5,8 @@
 //! device VMAs are moved by relocating their leaf PTEs, so page contents,
 //! permissions and page-cache pins are preserved without copying. Growing in
 //! place materializes the new pages through the same backing policy as the
-//! original VMA. `MREMAP_FIXED` replaces any destination VMAs, while
-//! `MREMAP_DONTUNMAP` (private anonymous only) copies the pages to a new VMA
+//! original VMA. A fixed remap replaces any destination VMAs, while a
+//! dont-unmap remap (private anonymous only) copies the pages to a new VMA
 //! and keeps the source mapping backed until userfaultfd exists.
 
 use core::sync::atomic::Ordering;
@@ -24,12 +24,9 @@ use super::super::limits::Resource;
 use super::super::table::resource_limit_for_slot;
 use super::super::vma::{Vma, VmaKind, VmaTable};
 use super::cow::{COW_PAGE, COW_WRITE};
+use super::memory::RemapFlags;
 use super::{MEM_LOCK, PAGE, mapping_target, page_flags, unmap_user_range_cow, with_table};
 
-const MREMAP_MAYMOVE: u64 = 1;
-const MREMAP_FIXED: u64 = 2;
-const MREMAP_DONTUNMAP: u64 = 4;
-const MREMAP_FLAGS: u64 = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +37,7 @@ struct Request {
     new_len: u64,
     new_start: u64,
     new_end: u64,
-    flags: u64,
+    flags: RemapFlags,
 }
 
 /// Validate arguments before touching the process table.
@@ -48,18 +45,10 @@ fn validate_request(
     old_address: u64,
     old_size: u64,
     new_size: u64,
-    flags: u64,
+    flags: RemapFlags,
     new_address: u64,
 ) -> KernelResult<Request> {
-    if flags & !MREMAP_FLAGS != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_FIXED != 0 || flags & MREMAP_MAYMOVE == 0) {
-        return Err(KernelError::InvalidArgument);
-    }
+    let flags = flags.validate()?;
     if !old_address.is_multiple_of(PAGE) {
         return Err(KernelError::InvalidArgument);
     }
@@ -78,7 +67,7 @@ fn validate_request(
         return Err(KernelError::Fault);
     }
     let mut new_start = old_address;
-    if flags & MREMAP_FIXED != 0 {
+    if flags.fixed {
         if !new_address.is_multiple_of(PAGE) {
             return Err(KernelError::InvalidArgument);
         }
@@ -93,7 +82,7 @@ fn validate_request(
         }
         new_start = new_address;
     }
-    if flags & MREMAP_DONTUNMAP != 0 && new_len != old_len {
+    if flags.dont_unmap && new_len != old_len {
         return Err(KernelError::InvalidArgument);
     }
     let new_end = new_start
@@ -305,7 +294,7 @@ fn move_pages(root: Frame, from: u64, to: u64, len: u64) -> KernelResult<()> {
     })
 }
 
-/// Copy private anonymous pages into fresh frames for `MREMAP_DONTUNMAP`.
+/// Copy private anonymous pages into fresh frames for a dont-unmap remap.
 fn copy_anon_pages(root: Frame, from: u64, to: u64, len: u64, writable: bool) -> KernelResult<()> {
     if len == 0 {
         return Ok(());
@@ -362,10 +351,10 @@ fn materialize_extension(
     ext_start: u64,
     ext_end: u64,
 ) -> KernelResult<()> {
-    if piece.prot == 0 || ext_start >= ext_end {
+    let protection = piece.protection();
+    if protection.is_none() || ext_start >= ext_end {
         return Ok(());
     }
-    let protection = u64::from(piece.prot);
     let result = match piece.kind {
         VmaKind::Anon => {
             let flags = page_flags(protection);
@@ -520,7 +509,7 @@ fn grow_in_place(index: usize, root: Frame, req: &Request, piece: Vma) -> Kernel
 }
 
 fn move_mapping(index: usize, root: Frame, req: &Request, source: Vma) -> KernelResult<u64> {
-    let new_start = if req.flags & MREMAP_FIXED != 0 {
+    let new_start = if req.flags.fixed {
         req.new_start
     } else {
         with_table(index, |vmas| {
@@ -537,7 +526,7 @@ fn move_mapping(index: usize, root: Frame, req: &Request, source: Vma) -> Kernel
     }
 
     let mut preview = snapshot_table(index)?;
-    if req.flags & MREMAP_FIXED != 0 {
+    if req.flags.fixed {
         let _ = preview.remove_range_reporting(new_start, new_end)?;
     }
     let old_removed = preview.remove_range_reporting(req.old_start, req.old_end)?;
@@ -555,7 +544,7 @@ fn move_mapping(index: usize, root: Frame, req: &Request, source: Vma) -> Kernel
     };
     preview.insert(new_piece)?;
 
-    if req.flags & MREMAP_FIXED != 0 {
+    if req.flags.fixed {
         unmap_pages(root, new_start, new_end)?;
         let removed = with_table(index, |vmas| {
             vmas.remove_range_reporting(new_start, new_end)
@@ -616,7 +605,7 @@ fn dontunmap(index: usize, root: Frame, req: &Request, source: Vma) -> KernelRes
     let mut preview = snapshot_table(index)?;
     preview.insert(new_piece)?;
     unmap_pages(root, new_start, new_end)?;
-    let writable = source.prot & (1 << 1) != 0;
+    let writable = source.protection().writable();
     if let Err(error) = copy_anon_pages(root, req.old_start, new_start, req.new_len, writable) {
         let _ = unmap_pages(root, new_start, new_end);
         return Err(error);
@@ -654,10 +643,10 @@ fn mremap_request(index: usize, root: Frame, req: Request) -> KernelResult<u64> 
     let source = with_table(index, |vmas| covering_vma(vmas, req.old_start, req.old_end))
         .ok_or(KernelError::WouldBlock)?
         .ok_or(KernelError::Fault)?;
-    if req.flags & MREMAP_DONTUNMAP != 0 {
+    if req.flags.dont_unmap {
         return dontunmap(index, root, &req, source);
     }
-    let in_place_allowed = req.flags & MREMAP_FIXED == 0 || req.new_start == req.old_start;
+    let in_place_allowed = !req.flags.fixed || req.new_start == req.old_start;
     if in_place_allowed {
         if req.new_len == req.old_len {
             return Ok(req.old_start);
@@ -676,7 +665,7 @@ fn mremap_request(index: usize, root: Frame, req: Request) -> KernelResult<u64> 
             let piece = slice_vma(source, req.old_start, req.old_end);
             return grow_in_place(index, root, &req, piece);
         }
-        if req.flags & MREMAP_FIXED != 0 || req.flags & MREMAP_MAYMOVE == 0 {
+        if req.flags.fixed || !req.flags.may_move {
             return Err(KernelError::NoMemory);
         }
     }
@@ -689,7 +678,7 @@ impl VmaTable {
         old_address: u64,
         old_size: u64,
         new_size: u64,
-        flags: u64,
+        flags: RemapFlags,
         new_address: u64,
     ) -> KernelResult<u64> {
         let _mem = MEM_LOCK.lock();
@@ -711,7 +700,7 @@ impl VmaTable {
         old_address: u64,
         old_size: u64,
         new_size: u64,
-        flags: u64,
+        flags: RemapFlags,
         new_address: u64,
     ) -> KernelResult<u64> {
         let _mem = MEM_LOCK.lock();
@@ -724,7 +713,7 @@ impl VmaTable {
         old_address: u64,
         old_size: u64,
         new_size: u64,
-        flags: u64,
+        flags: RemapFlags,
         new_address: u64,
     ) -> KernelResult<()> {
         validate_request(old_address, old_size, new_size, flags, new_address).map(|_| ())

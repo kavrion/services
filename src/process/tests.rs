@@ -20,15 +20,18 @@ use super::table::{
 };
 use super::wait::{note_child_exit, parent_auto_reaps, wait_child, wake_for_sigchld};
 use super::*;
-use crate::sched::{self, NICE_0_LOAD};
+use crate::sched::{self, DEFAULT_WEIGHT};
 use crate::signals::{
     self, CHILD, CHILD_BIT, HANGUP, IGNORE_ACTION, INTERRUPT, KILL, SEGV, STOP, SigAction,
     TERMINATE, TSTP, USER1, WINDOW_CHANGE,
 };
 use crate::user::USER_STACK_BOTTOM;
 use kernel_core::KernelError;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT};
+use kernel_core::arch::{
+    CHILD_STACK_COUNT, CHILD_STACK_SIZE, KERNEL_BASE, KERNEL_CODE_SELECTOR, SYSCALL_STACK_SIZE,
+    TaskFrame, USER_BASE, USER_CODE_SELECTOR, USER_DATA_SELECTOR, USER_LIMIT, read_frame,
+    write_frame,
+};
 use kernel_core::fpu;
 use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::sync::SpinLock;
@@ -65,13 +68,13 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: ProcessExitS
         continue_pending: false,
         root: Frame::from_number(0x100 + pid),
         kstack_top: 0x8000,
-        user: InterruptFrame::zeroed(),
+        user: TaskFrame::zeroed(),
         fs_base: 0x1000 * pid,
         fpu: fpu::default_state(),
         vruntime: 0,
         utime_ns: 0,
         stime_ns: 0,
-        weight: NICE_0_LOAD,
+        weight: DEFAULT_WEIGHT,
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
         cwd: Cwd::root(),
@@ -91,15 +94,15 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: ProcessExitS
 
 #[test]
 fn child_context_copies_the_parent_and_returns_zero() {
-    let mut parent = InterruptFrame::zeroed();
+    let mut parent = TaskFrame::zeroed();
     parent.rax = 57;
     parent.rcx = 0x1111;
     parent.r11 = 0x2222;
     parent.rip = 0x0040_1234;
     parent.rflags = 0x202;
     parent.rsp = 0x007f_0000;
-    parent.cs = kernel_core::arch::x86_64::USER_CODE_SELECTOR as u64;
-    parent.ss = kernel_core::arch::x86_64::USER_DATA_SELECTOR as u64;
+    parent.cs = USER_CODE_SELECTOR;
+    parent.ss = USER_DATA_SELECTOR;
 
     let child = child_context(&parent, None);
     assert_eq!(child.rax, 0);
@@ -117,7 +120,7 @@ fn child_context_copies_the_parent_and_returns_zero() {
 fn child_scheduling_inherits_vruntime_and_weight() {
     let mut parent = fake_process(1, 0, TaskState::Running, ProcessExitStatus::default());
     parent.vruntime = 42;
-    parent.weight = sched::weight_for_nice(-5);
+    parent.weight = sched::weight_for_priority(crate::sched::DEFAULT_PRIORITY_LEVEL - 5);
     assert_eq!(child_scheduling(&parent), (42, parent.weight));
 }
 
@@ -129,7 +132,7 @@ fn yield_charges_one_quantum_at_the_task_weight() {
     assert_eq!(process.vruntime, 8);
 
     // A heavier weight gives a zero delta, floored to one by the formula.
-    process.weight = 2 * NICE_0_LOAD;
+    process.weight = 2 * DEFAULT_WEIGHT;
     advance_for_yield(&mut process);
     assert_eq!(process.vruntime, 9);
 }
@@ -195,10 +198,10 @@ fn next_runnable_selects_the_smallest_vruntime() {
     assert_eq!(next_runnable(&table), None);
 }
 
-fn user_frame(rip: u64, rsp: u64) -> InterruptFrame {
-    let mut frame = InterruptFrame::zeroed();
-    frame.cs = kernel_core::arch::x86_64::USER_CODE_SELECTOR as u64;
-    frame.ss = kernel_core::arch::x86_64::USER_DATA_SELECTOR as u64;
+fn user_frame(rip: u64, rsp: u64) -> TaskFrame {
+    let mut frame = TaskFrame::zeroed();
+    frame.cs = USER_CODE_SELECTOR;
+    frame.ss = USER_DATA_SELECTOR;
     frame.rflags = 0x202;
     frame.rip = rip;
     frame.rsp = rsp;
@@ -215,11 +218,11 @@ fn runnable_with_user(pid: u64, ppid: u64) -> Process {
 fn on_timer_without_a_process_table_is_identity() {
     assert!(!INIT.is_completed());
     let mut frame = user_frame(USER_BASE + 0x100, USER_LIMIT - 0x100);
-    let address = &mut frame as *mut InterruptFrame;
+    let address = &mut frame as *mut TaskFrame;
     assert_eq!(on_timer(address), address);
 
     // Kernel frames are ignored even when a user-shaped frame would pass.
-    frame.cs = kernel_core::arch::x86_64::KERNEL_CODE_SELECTOR as u64;
+    frame.cs = KERNEL_CODE_SELECTOR;
     assert!(!frame.is_user());
     assert_eq!(on_timer(address), address);
     assert_eq!(on_timer(core::ptr::null_mut()), core::ptr::null_mut());
@@ -308,7 +311,7 @@ fn timer_select_rejects_an_invalid_target_context() {
     first.user = user_frame(USER_BASE + 0x100, USER_LIMIT - 0x100);
     table.slots[0] = Some(first);
     let mut invalid = fake_process(2, 1, TaskState::Runnable, ProcessExitStatus::default());
-    invalid.user = user_frame(kernel_core::arch::x86_64::KERNEL_BASE, 0);
+    invalid.user = user_frame(KERNEL_BASE, 0);
     table.slots[1] = Some(invalid);
     table.current = 0;
 
@@ -326,7 +329,7 @@ fn timer_select_rejects_an_invalid_target_context() {
     );
     assert_eq!(
         table.slots[1].as_ref().expect("target slot").user.rip,
-        kernel_core::arch::x86_64::KERNEL_BASE
+        KERNEL_BASE
     );
 }
 
@@ -1057,7 +1060,7 @@ fn poll_timeout_restores_the_temporary_wait_sigmask() {
             deadline: Some(0),
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(super::test_support::complete(0, &mut frame));
     assert_eq!(frame.rax, 0);
     {
@@ -1130,8 +1133,28 @@ fn umask_roundtrips_through_the_current_slot() {
 #[test]
 fn umask_getters_fall_back_before_init() {
     assert!(!INIT.is_completed());
+    assert_eq!(DEFAULT_UMASK, 0);
     assert_eq!(current_umask(), DEFAULT_UMASK);
     assert_eq!(set_current_umask(0o077), Err(KernelError::WouldBlock));
+}
+
+#[test]
+fn default_umask_is_neutral_and_configurable() {
+    let _table = super::test_support::TABLE_TEST_LOCK.lock();
+    let previous = default_umask();
+    set_default_umask(0);
+    assert_eq!(default_umask(), 0);
+    assert_eq!(current_umask(), 0);
+    set_default_umask(0o027);
+    assert_eq!(default_umask(), 0o027);
+    assert_eq!(current_umask(), 0o027);
+    let table = ProcessTable::new();
+    assert_eq!(process_umask(&table), 0o027);
+    assert_eq!(
+        super::test_support::fake_process(1, TaskState::Running).umask,
+        0o027
+    );
+    set_default_umask(previous);
 }
 
 #[test]
@@ -1364,16 +1387,16 @@ fn signal_delivery_ignores_terminates_and_keeps_handlers() {
 }
 
 fn fake_signal_deliver(request: &signals::SignalDelivery) -> bool {
-    let Some(mut frame) = kernel_core::arch::x86_64::syscall::read_frame(request.frame) else {
+    let Some(mut frame) = read_frame(request.frame) else {
         return false;
     };
     frame.rip = request.action.handler;
     frame.rsp = 0x007f_f008;
     frame.rdi = request.signal;
-    kernel_core::arch::x86_64::syscall::write_frame(request.frame, &frame)
+    write_frame(request.frame, &frame)
 }
 
-fn fake_signal_return(_frame: *mut InterruptFrame) -> Option<(i64, u64)> {
+fn fake_signal_return(_frame: *mut TaskFrame) -> Option<(i64, u64)> {
     None
 }
 
@@ -1403,7 +1426,7 @@ fn handled_signal_delivery_clears_state_through_the_frame_hook() {
         process.sig_blocked = 0;
     }
     signals::set_signal_frame_hooks(fake_signal_deliver, fake_signal_return);
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert_eq!(
         deliver_pending(&mut table, 1, &mut frame),
         DeliveryOutcome::Keep
@@ -1460,7 +1483,7 @@ fn exit_and_signal_statuses_keep_the_neutral_payload() {
     );
     assert_eq!(
         ProcessExitStatus::exited(-1),
-        ProcessExitStatus::Exited { code: 255 }
+        ProcessExitStatus::Exited { code: -1 }
     );
     assert_eq!(
         ProcessExitStatus::signaled(TERMINATE, false),
@@ -1474,6 +1497,13 @@ fn exit_and_signal_statuses_keep_the_neutral_payload() {
         ProcessExitStatus::Signaled {
             signal: SEGV,
             core: true
+        }
+    );
+    assert_eq!(
+        ProcessExitStatus::signaled(0x1ff, false),
+        ProcessExitStatus::Signaled {
+            signal: 0x1ff,
+            core: false
         }
     );
     assert_eq!(
@@ -1690,10 +1720,9 @@ fn process_tables_fit_the_documented_static_footprint() {
     // The static early child pool in kernel-core stays fixed at 31 * 16 KiB =
     // 496 KiB, plus the 16 KiB native syscall stack; the rest of the slots use
     // the lazily allocated heap stacks.
-    let child_stacks = kernel_core::arch::x86_64::syscall::CHILD_STACK_COUNT
-        * kernel_core::arch::x86_64::syscall::CHILD_STACK_SIZE;
+    let child_stacks = CHILD_STACK_COUNT * CHILD_STACK_SIZE;
     assert_eq!(child_stacks, 496 * 1024);
-    let syscall_stack = kernel_core::arch::x86_64::syscall::SYSCALL_STACK_SIZE;
+    let syscall_stack = SYSCALL_STACK_SIZE;
 
     // FD_TABLES keeps only the slot-to-box index in BSS; each table is
     // allocated lazily on the heap on first use.

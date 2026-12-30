@@ -7,9 +7,8 @@
 //! destruction. Without an installed hook the lifecycle notifications are
 //! no-ops.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kernel_core::KernelResult;
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 
 use crate::signals::{self, Disposition, SYSCALL_TRAP};
@@ -23,10 +22,10 @@ pub type SlotHook = fn(usize);
 /// Lifecycle callback invoked when a child slot inherits policy state.
 pub type InheritHook = fn(usize, usize);
 
-/// Registered slot reset hook; zero means no policy is active.
-static POLICY_RESET_HOOK: AtomicUsize = AtomicUsize::new(0);
-/// Registered slot inheritance hook; zero means no policy is active.
-static POLICY_INHERIT_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Registered slot reset hook; `None` means no policy is active.
+static POLICY_RESET_HOOK: SpinLock<Option<SlotHook>> = SpinLock::new(None);
+/// Registered slot inheritance hook; `None` means no policy is active.
+static POLICY_INHERIT_HOOK: SpinLock<Option<InheritHook>> = SpinLock::new(None);
 
 /// Install the boot-time slot reset hook for ABI policies.
 ///
@@ -34,7 +33,7 @@ static POLICY_INHERIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// tests and host setups. There is no teardown because the policy state lives
 /// for the lifetime of the kernel.
 pub fn set_policy_reset_hook(hook: SlotHook) {
-    POLICY_RESET_HOOK.store(hook as usize, Ordering::Release);
+    *POLICY_RESET_HOOK.lock() = Some(hook);
 }
 
 /// Install the boot-time slot inheritance hook for ABI policies.
@@ -43,30 +42,24 @@ pub fn set_policy_reset_hook(hook: SlotHook) {
 /// tests and host setups. There is no teardown because the policy state lives
 /// for the lifetime of the kernel.
 pub fn set_policy_inherit_hook(hook: InheritHook) {
-    POLICY_INHERIT_HOOK.store(hook as usize, Ordering::Release);
+    *POLICY_INHERIT_HOOK.lock() = Some(hook);
 }
 
 /// Notify the active ABI policy that `slot` was destroyed or recycled.
 pub fn policy_reset_slot(slot: usize) {
-    let raw = POLICY_RESET_HOOK.load(Ordering::Acquire);
-    if raw == 0 {
+    let hook = *POLICY_RESET_HOOK.lock();
+    let Some(hook) = hook else {
         return;
-    }
-    // SAFETY: only `set_policy_reset_hook` writes this atomic and it always
-    // stores a function pointer with the `SlotHook` signature.
-    let hook: SlotHook = unsafe { core::mem::transmute(raw) };
+    };
     hook(slot);
 }
 
 /// Notify the active ABI policy that `child` inherits `parent`'s state.
 pub fn policy_inherit_slot(parent: usize, child: usize) {
-    let raw = POLICY_INHERIT_HOOK.load(Ordering::Acquire);
-    if raw == 0 {
+    let hook = *POLICY_INHERIT_HOOK.lock();
+    let Some(hook) = hook else {
         return;
-    }
-    // SAFETY: only `set_policy_inherit_hook` writes this atomic and it always
-    // stores a function pointer with the `InheritHook` signature.
-    let hook: InheritHook = unsafe { core::mem::transmute(raw) };
+    };
     hook(parent, child);
 }
 
@@ -161,5 +154,61 @@ pub fn terminate_current_for_policy(kill_group: bool) {
     }
     for index in targets {
         terminate_slot(&mut table, index, trap, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static RESET_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RESET_SLOT: AtomicUsize = AtomicUsize::new(0);
+    static INHERIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static INHERIT_PARENT: AtomicUsize = AtomicUsize::new(0);
+    static INHERIT_CHILD: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_reset(slot: usize) {
+        RESET_CALLS.fetch_add(1, Ordering::Relaxed);
+        RESET_SLOT.store(slot, Ordering::Relaxed);
+    }
+
+    fn test_inherit(parent: usize, child: usize) {
+        INHERIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        INHERIT_PARENT.store(parent, Ordering::Relaxed);
+        INHERIT_CHILD.store(child, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn policy_hooks_set_clear_and_fallback() {
+        let previous_reset = *POLICY_RESET_HOOK.lock();
+        let previous_inherit = *POLICY_INHERIT_HOOK.lock();
+        *POLICY_RESET_HOOK.lock() = None;
+        *POLICY_INHERIT_HOOK.lock() = None;
+
+        policy_reset_slot(3);
+        policy_inherit_slot(4, 5);
+        assert_eq!(RESET_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(INHERIT_CALLS.load(Ordering::Relaxed), 0);
+
+        set_policy_reset_hook(test_reset);
+        set_policy_inherit_hook(test_inherit);
+        policy_reset_slot(6);
+        policy_inherit_slot(7, 8);
+        assert_eq!(RESET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(RESET_SLOT.load(Ordering::Relaxed), 6);
+        assert_eq!(INHERIT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(INHERIT_PARENT.load(Ordering::Relaxed), 7);
+        assert_eq!(INHERIT_CHILD.load(Ordering::Relaxed), 8);
+
+        *POLICY_RESET_HOOK.lock() = None;
+        *POLICY_INHERIT_HOOK.lock() = None;
+        policy_reset_slot(9);
+        policy_inherit_slot(10, 11);
+        assert_eq!(RESET_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(INHERIT_CALLS.load(Ordering::Relaxed), 1);
+
+        *POLICY_RESET_HOOK.lock() = previous_reset;
+        *POLICY_INHERIT_HOOK.lock() = previous_inherit;
     }
 }

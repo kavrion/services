@@ -28,6 +28,17 @@ struct FrameRun {
     count: usize,
 }
 
+#[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
+fn release_frame_run(frames: FrameRun) {
+    crate::init::with_frames(|allocator| {
+        for offset in 0..frames.count {
+            allocator.free_frame(Frame::from_number(
+                frames.first.number().saturating_add(offset as u64),
+            ));
+        }
+    });
+}
+
 /// Memory behind one dumb buffer.
 pub struct DumbMemory {
     #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
@@ -46,21 +57,17 @@ impl DumbMemory {
         let _count = usize::try_from(pages).ok()?;
         #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
         {
+            let length = _count.checked_mul(PAGE_SIZE)?;
             let first = crate::init::with_frames(|frames| frames.alloc_contiguous(_count))?;
-            let length = _count.checked_mul(kernel_core::mem::PAGE_SIZE)?;
-            // SAFETY: the allocator returned `count` contiguous Conventional
-            // frames, the boot identity map covers all of them, and this run
-            // is dedicated to the new dumb buffer. No other reference to the
-            // frames exists yet.
-            unsafe {
-                core::ptr::write_bytes(first.start().get() as *mut u8, 0, length);
+            let frames = FrameRun {
+                first,
+                count: _count,
+            };
+            if kernel_core::phys::zero_identity(first.start().get(), length).is_err() {
+                release_frame_run(frames);
+                return None;
             }
-            Some(Self {
-                frames: FrameRun {
-                    first,
-                    count: _count,
-                },
-            })
+            Some(Self { frames })
         }
         #[cfg(not(all(target_arch = "x86_64", not(any(test, feature = "test-support")))))]
         {
@@ -89,15 +96,8 @@ impl DumbMemory {
     /// on host builds where frames have no backing memory.
     #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
     pub fn as_slice(&self) -> &[u8] {
-        let length = self
-            .frames
-            .count
-            .saturating_mul(kernel_core::mem::PAGE_SIZE);
-        // SAFETY: the frame run was allocated contiguously for this buffer,
-        // the boot identity map covers all Conventional RAM for the kernel
-        // lifetime, and the immutable slice is only read while the caller
-        // holds the backend state lock (no device can write to dumb frames).
-        unsafe { core::slice::from_raw_parts(self.frames.first.start().get() as *const u8, length) }
+        let length = self.frames.count.saturating_mul(PAGE_SIZE);
+        kernel_core::phys::slice_identity(self.frames.first.start().get(), length).unwrap_or(&[])
     }
 
     #[cfg(not(all(target_arch = "x86_64", not(any(test, feature = "test-support")))))]
@@ -109,15 +109,6 @@ impl DumbMemory {
 impl Drop for DumbMemory {
     fn drop(&mut self) {
         #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
-        {
-            let frames = self.frames;
-            crate::init::with_frames(|allocator| {
-                for offset in 0..frames.count {
-                    allocator.free_frame(Frame::from_number(
-                        frames.first.number().saturating_add(offset as u64),
-                    ));
-                }
-            });
-        }
+        release_frame_run(self.frames);
     }
 }

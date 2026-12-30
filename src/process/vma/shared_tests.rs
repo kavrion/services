@@ -15,16 +15,17 @@ use crate::process::mm::{
     fault_in_for_test, madvise_for_test, mmap_for_test, mprotect_for_test, munmap_for_test,
 };
 use crate::process::vma::{Vma, VmaKind, file_sharing_policy};
+use crate::process::{MapFlags, Protection};
 
 use super::tests::VMA_TEST_LOCK;
 
 const SLOT: usize = crate::process::MAX_PROCESSES - 1;
 const PAGE: u64 = PAGE_SIZE as u64;
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 1 << 1;
-const MAP_SHARED: u64 = 0x01;
-const MAP_PRIVATE: u64 = 0x02;
-const MAP_ANONYMOUS: u64 = 0x20;
+const PROT_READ: Protection = Protection::READ;
+const PROT_WRITE: Protection = Protection::WRITE;
+const MAP_SHARED: MapFlags = MapFlags::file_shared();
+const MAP_PRIVATE: MapFlags = MapFlags::file_private();
+const MAP_ANONYMOUS: MapFlags = MapFlags::ANONYMOUS;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 mod host_pool {
@@ -292,7 +293,7 @@ fn mprotect_ro_to_rw_keeps_shared_pins_and_page() {
 
     mprotect_for_test(SLOT, root, start, PAGE, PROT_READ | PROT_WRITE).unwrap();
     let after = vma_at(SLOT, start).unwrap();
-    assert_eq!(after.prot as u64, PROT_READ | PROT_WRITE);
+    assert_eq!(after.protection(), PROT_READ | PROT_WRITE);
     assert!(after.pinned && after.shared && after.shared_dirty);
     assert_eq!(crate::page_cache::stats().refs, baseline + 1);
     let after_leaf = leaf(root, start);
@@ -315,28 +316,32 @@ fn shared_write_is_rejected_without_shared_writable() {
 
     let plain = PolicyInode::inode(1, false);
     assert_eq!(
-        file_sharing_policy(&plain, true, PROT_READ | PROT_WRITE).unwrap_err(),
+        file_sharing_policy(&plain, true, PROT_READ | PROT_WRITE, true).unwrap_err(),
         KernelError::InvalidArgument
     );
     assert_eq!(
-        file_sharing_policy(&plain, true, PROT_READ).unwrap(),
+        file_sharing_policy(&plain, true, PROT_READ, true).unwrap(),
         (false, false)
     );
     let immutable = PolicyInode::inode(2, true);
     assert_eq!(
-        file_sharing_policy(&immutable, true, PROT_READ).unwrap(),
+        file_sharing_policy(&immutable, true, PROT_READ, true).unwrap(),
         (true, false)
     );
     assert_eq!(
-        file_sharing_policy(&immutable, true, PROT_READ | PROT_WRITE).unwrap_err(),
+        file_sharing_policy(&immutable, true, PROT_READ | PROT_WRITE, false).unwrap_err(),
         KernelError::InvalidArgument
     );
     assert_eq!(
-        file_sharing_policy(&immutable, false, PROT_READ).unwrap(),
+        file_sharing_policy(&immutable, true, PROT_READ | PROT_WRITE, true).unwrap_err(),
+        KernelError::InvalidArgument
+    );
+    assert_eq!(
+        file_sharing_policy(&immutable, false, PROT_READ, false).unwrap(),
         (true, false)
     );
     assert_eq!(
-        file_sharing_policy(&immutable, false, PROT_READ | PROT_WRITE).unwrap(),
+        file_sharing_policy(&immutable, false, PROT_READ | PROT_WRITE, false).unwrap(),
         (false, false)
     );
 
@@ -345,7 +350,7 @@ fn shared_write_is_rejected_without_shared_writable() {
     let start = crate::user::USER_HIGH_MMAP_FLOOR;
     assert_eq!(
         crate::process::with_table(SLOT, |vmas| {
-            vmas.insert(Vma::file(start, start + PAGE, PROT_READ as u8, id, 0).with_shared(true))
+            vmas.insert(Vma::file(start, start + PAGE, PROT_READ, id, 0).with_shared(true))
         }),
         Some(Ok(()))
     );
@@ -583,7 +588,7 @@ fn mprotect_grants_access_to_untouched_lazy_anonymous_pages() {
         SLOT,
         0,
         PAGE,
-        0,
+        Protection::NONE,
         MAP_PRIVATE | MAP_ANONYMOUS,
         -1,
         0,

@@ -11,9 +11,9 @@ use crate::vfs::Metadata;
 use super::dup::{fd_dup, fd_dup_min, fd_dup2, fd_dup3};
 use super::eventfd::Eventfd;
 use super::ops::{
-    fd_access, fd_close, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_is_console,
-    fd_is_open, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread,
-    fd_pwrite, fd_read, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write,
+    fd_access, fd_close, fd_get_cloexec, fd_is_console, fd_is_open, fd_is_tty, fd_lseek,
+    fd_next_dir_entry, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_pread, fd_pwrite, fd_read,
+    fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write,
 };
 use super::pipe::{PipeReadEnd, PipeWriteEnd};
 use super::signalfd::Signalfd;
@@ -65,14 +65,9 @@ pub fn lseek(fd: u64, offset: i64, whence: i32) -> KernelResult<u64> {
     fd_lseek(active_slot(), fd, offset, whence)
 }
 
-/// Slot-less [`fd_getdents`] using the running process.
-pub fn getdents64(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents(active_slot(), fd, buffer)
-}
-
-/// Slot-less [`fd_getdents_classic`] using the running process.
-pub fn getdents(fd: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-    fd_getdents_classic(active_slot(), fd, buffer)
+/// Slot-less [`fd_next_dir_entry`] using the running process.
+pub fn next_dir_entry(fd: u64) -> KernelResult<Option<kernel_fs::vfs::DirEntry>> {
+    fd_next_dir_entry(active_slot(), fd)
 }
 
 /// Slot-less [`fd_stat`] using the running process.

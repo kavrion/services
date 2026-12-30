@@ -85,8 +85,6 @@ pub struct BackendState {
     pub total_bytes: u64,
     pub page_flip_fence: u64,
     pub vblank_sequence: u64,
-    /// Owner file id of the current DRM master, if any.
-    pub master: Option<u64>,
     pub connector_dpms: Dpms,
     pub plane: PlaneState,
     pub cursor: PlaneState,
@@ -122,7 +120,6 @@ impl BackendState {
             total_bytes: 0,
             page_flip_fence: 0,
             vblank_sequence: 0,
-            master: None,
             connector_dpms: Dpms::On,
             plane: PlaneState::default(),
             cursor: PlaneState::default(),

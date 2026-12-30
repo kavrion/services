@@ -4,6 +4,8 @@
 //! marshalling; this module allocates, updates and expires timers and reports
 //! neutral nanosecond remaining values and intervals.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
@@ -54,6 +56,20 @@ const EMPTY_TABLE: TimerTable = TimerTable {
 };
 
 static TIMERS: SpinLock<TimerTable> = SpinLock::new(EMPTY_TABLE);
+static ARMED_TIMERS: AtomicUsize = AtomicUsize::new(0);
+
+fn publish_armed_timers(table: &TimerTable) {
+    let armed = table
+        .entries
+        .iter()
+        .filter(|entry| entry.used && entry.armed)
+        .count();
+    ARMED_TIMERS.store(armed, Ordering::Release);
+}
+
+pub(super) fn has_armed_timers() -> bool {
+    ARMED_TIMERS.load(Ordering::Acquire) != 0
+}
 
 struct FiredTimer {
     id: i32,
@@ -92,10 +108,15 @@ fn prune_dead_timers() {
             continue;
         }
         let mut table = TIMERS.lock();
+        let mut removed_armed = false;
         for entry in &mut table.entries {
             if entry.used && entry.id == *id && entry.owner_tgid == *owner {
+                removed_armed |= entry.armed;
                 *entry = EMPTY_TIMER;
             }
+        }
+        if removed_armed {
+            publish_armed_timers(&table);
         }
     }
 }
@@ -174,6 +195,7 @@ pub fn create_timer(request: TimerCreateRequest) -> KernelResult<i32> {
         armed: false,
         overrun: 0,
     };
+    publish_armed_timers(&table);
     Ok(id)
 }
 
@@ -211,6 +233,7 @@ pub fn set_timer_time(
         timer.deadline_ns = deadline_ns;
         timer.overrun = 0;
         let fire_now = timer.armed && deadline_ns <= now_ns;
+        publish_armed_timers(&table);
         (old_value, old_interval, fire_now)
     };
     if fire_now {
@@ -270,11 +293,15 @@ pub fn delete_timer(timer_id: i32) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     };
     *timer = EMPTY_TIMER;
+    publish_armed_timers(&table);
     Ok(())
 }
 
 /// Earliest armed POSIX timer deadline in monotonic nanoseconds.
 pub(super) fn next_deadline_ns() -> Option<u64> {
+    if !has_armed_timers() {
+        return None;
+    }
     let table = TIMERS.lock();
     table
         .entries
@@ -316,6 +343,9 @@ fn deliver(event: FiredTimer, slot: usize) {
 
 /// Fire every POSIX timer expired at `now_ns`.
 pub(super) fn expire_timers(now_ns: u64) {
+    if !has_armed_timers() {
+        return;
+    }
     loop {
         let event = {
             let mut table = TIMERS.lock();
@@ -348,17 +378,57 @@ pub(super) fn expire_timers(now_ns: u64) {
                     timer.deadline_ns = now_ns.saturating_add(timer.interval_ns);
                 }
             }
+            publish_armed_timers(&table);
             event
         };
         let Some(info) = crate::process::process_info(event.owner_tgid) else {
             let mut table = TIMERS.lock();
+            let mut removed_armed = false;
             for entry in &mut table.entries {
                 if entry.used && entry.id == event.id && entry.owner_tgid == event.owner_tgid {
+                    removed_armed |= entry.armed;
                     *entry = EMPTY_TIMER;
                 }
+            }
+            if removed_armed {
+                publish_armed_timers(&table);
             }
             continue;
         };
         deliver(event, info.slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kavrion_abi::types::CLOCK_MONOTONIC;
+
+    #[test]
+    fn armed_count_tracks_arm_disarm_and_delete() {
+        let id = create_timer(TimerCreateRequest {
+            clockid: CLOCK_MONOTONIC as u64,
+            value: 0,
+            notification: TimerNotification::None,
+        })
+        .unwrap();
+        assert!(!has_armed_timers());
+        let update = set_timer_time(id, false, 1_000_000_000, 0).unwrap();
+        assert_eq!(update.old_value_ns, 0);
+        assert!(has_armed_timers());
+        assert_eq!(ARMED_TIMERS.load(Ordering::Acquire), 1);
+        let (value, interval) = timer_time(id).unwrap();
+        assert!(value > 0 && value <= 1_000_000_000);
+        assert_eq!(interval, 0);
+
+        set_timer_time(id, false, 0, 0).unwrap();
+        assert!(!has_armed_timers());
+        assert_eq!(ARMED_TIMERS.load(Ordering::Acquire), 0);
+
+        set_timer_time(id, false, 1_000_000_000, 2_000_000_000).unwrap();
+        assert!(has_armed_timers());
+        delete_timer(id).unwrap();
+        assert!(!has_armed_timers());
+        assert_eq!(ARMED_TIMERS.load(Ordering::Acquire), 0);
     }
 }

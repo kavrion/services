@@ -1,9 +1,9 @@
 //! Process exit, blocking wait/reaping, pending-wait completion and child
 //! notification.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+use kernel_core::arch::TaskFrame;
 use kernel_core::mem::Frame;
 use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
@@ -34,16 +34,16 @@ pub struct Wait4Options {
 /// The hook validates the user buffer and returns `false` when the write fails.
 pub type WaitStatusWriter = fn(root: Frame, status_ptr: u64, status: ProcessExitStatus) -> bool;
 
-static WAIT_STATUS_WRITER: AtomicUsize = AtomicUsize::new(0);
+static WAIT_STATUS_WRITER: SpinLock<Option<WaitStatusWriter>> = SpinLock::new(None);
 
 /// Install the ABI writer used to serialize `wait4` statuses.
 pub fn set_wait_status_writer(writer: WaitStatusWriter) {
-    WAIT_STATUS_WRITER.store(writer as usize, Ordering::Release);
+    *WAIT_STATUS_WRITER.lock() = Some(writer);
 }
 
 /// Whether an ABI wait-status writer hook is currently installed.
 pub fn wait_status_writer_registered() -> bool {
-    WAIT_STATUS_WRITER.load(Ordering::Acquire) != 0
+    WAIT_STATUS_WRITER.lock().is_some()
 }
 
 /// Serialize and write a neutral wait status through the ABI hook.
@@ -54,13 +54,10 @@ pub fn write_wait_status(root: Frame, status_ptr: u64, status: ProcessExitStatus
     if status_ptr == 0 {
         return true;
     }
-    let raw = WAIT_STATUS_WRITER.load(Ordering::Acquire);
-    if raw == 0 {
+    let writer = *WAIT_STATUS_WRITER.lock();
+    let Some(writer) = writer else {
         return false;
-    }
-    // SAFETY: only `set_wait_status_writer` writes this atomic and it always
-    // stores a function pointer with the `WaitStatusWriter` signature.
-    let writer: WaitStatusWriter = unsafe { core::mem::transmute(raw) };
+    };
     writer(root, status_ptr, status)
 }
 
@@ -380,7 +377,7 @@ pub fn wait_in(
 pub fn complete_wait(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     status_ptr: u64,
     pid: i64,
     options: Wait4Options,
@@ -454,7 +451,7 @@ pub fn complete_wait(
 pub fn cancel_wait_for_signal(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
 ) -> bool {
     if !pending_deliverable(table, slot) {
         return false;
@@ -474,7 +471,7 @@ pub fn set_slot_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
 /// A null pointer is accepted (the caller does not want the status). Only the
 /// user-window range is checked here; the kernel does not probe the PTE.
 fn wait_status_writable(status_ptr: u64) -> bool {
-    status_ptr == 0 || crate::user_mem::user_slice_mut(status_ptr, 4).is_some()
+    status_ptr == 0 || crate::user_mem::validate_user_write(status_ptr, 4)
 }
 
 /// Validate the status buffer against an explicit address-space root.
@@ -482,16 +479,7 @@ fn wait_status_writable(status_ptr: u64) -> bool {
 /// Used by the completion path, which already holds `PROCESSES` and therefore
 /// must not ask the generic wrappers to resolve the current root again.
 fn status_writable_for(root: Frame, status_ptr: u64) -> bool {
-    status_ptr == 0
-        || (crate::process::fault_in_user_range_try(root, status_ptr, 4, true)
-            && kernel_core::user_space::validate_user_range(
-                &kernel_core::paging::IdentityPageMemory,
-                root,
-                status_ptr,
-                4,
-                kernel_core::user_space::UserAccess::Write,
-            )
-            .is_ok())
+    status_ptr == 0 || crate::user_mem::validate_user_write_for(root, status_ptr, 4)
 }
 
 /// Report a pending stop or continue event without reaping the child.
@@ -632,3 +620,41 @@ pub fn wait_child_with_pgid(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITTEN_PTR: AtomicU64 = AtomicU64::new(0);
+
+    fn test_wait_status_writer(_root: Frame, status_ptr: u64, _status: ProcessExitStatus) -> bool {
+        WRITTEN_PTR.store(status_ptr, Ordering::Relaxed);
+        status_ptr == 4
+    }
+
+    #[test]
+    fn wait_status_writer_set_clear_and_fallback() {
+        let previous = *WAIT_STATUS_WRITER.lock();
+        *WAIT_STATUS_WRITER.lock() = None;
+        let status = ProcessExitStatus::exited(7);
+
+        assert!(!wait_status_writer_registered());
+        assert!(write_wait_status(Frame::default(), 0, status));
+        assert!(!write_wait_status(Frame::default(), 4, status));
+
+        set_wait_status_writer(test_wait_status_writer);
+        assert!(wait_status_writer_registered());
+        assert!(write_wait_status(Frame::default(), 4, status));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 4);
+        assert!(!write_wait_status(Frame::default(), 8, status));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *WAIT_STATUS_WRITER.lock() = None;
+        assert!(!wait_status_writer_registered());
+        assert!(!write_wait_status(Frame::default(), 4, status));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *WAIT_STATUS_WRITER.lock() = previous;
+    }
+}

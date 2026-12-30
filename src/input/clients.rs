@@ -1,4 +1,4 @@
-//! Per-open evdev client queues and device-event broadcast.
+//! Per-open input client queues and device-event broadcast.
 
 use alloc::sync::Arc;
 
@@ -6,14 +6,14 @@ use kernel_core::sync::SpinLock;
 use kernel_drivers::virtio_input;
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
-use super::EvdevState;
-use super::evdev::{self, observe_event_at, route_console_event};
+use super::model::{observe_event_at, route_console_event};
+use super::{AxisInfo, DeviceState};
 
-/// Per-open evdev client queue.
+/// Per-open input client queue.
 ///
-/// Linux delivers every device event to every open file description
-/// independently, so one reader (for example systemd-logind watching for power
-/// keys) never steals events from another.
+/// Every open file description receives its own copy of device events, so one
+/// reader (for example a session daemon watching for power keys) never steals
+/// events from another.
 pub struct ClientQueue {
     pub id: u64,
     pub queue: SpinLock<EventQueue>,
@@ -67,8 +67,8 @@ impl EventBroadcast<'_> {
 /// and state.
 pub struct XhciQueueSink<'a, 'b> {
     pub broadcast: &'a mut EventBroadcast<'b>,
-    pub state: &'a mut EvdevState,
-    pub abs_info: &'a mut [crate::input::AbsInfo; evdev::ABS_CNT],
+    pub state: &'a mut DeviceState,
+    pub abs_info: &'a mut [AxisInfo],
     pub now_ns: u64,
     pub route_console: bool,
 }
@@ -94,8 +94,8 @@ impl kernel_drivers::xhci::HostEventSink for XhciQueueSink<'_, '_> {
 /// [`virtio_input::EventSink`] adapter feeding the client queues and state.
 pub struct QueueSink<'a, 'b> {
     pub broadcast: &'a mut EventBroadcast<'b>,
-    pub state: &'a mut EvdevState,
-    pub abs_info: &'a mut [crate::input::AbsInfo; evdev::ABS_CNT],
+    pub state: &'a mut DeviceState,
+    pub abs_info: &'a mut [AxisInfo],
     pub now_ns: u64,
     pub route_console: bool,
 }

@@ -4,7 +4,7 @@
 //! [`probe`] locates `1af4:1052` on bus 0, validates the virtio capabilities,
 //! maps the BAR windows with [`ActivePageTablesMapper`], negotiates
 //! `VIRTIO_F_VERSION_1`, programs one event queue backed by a contiguous DMA
-//! window, and reads the configuration selectors into [`InputInfo`].
+//! window, and reads the configuration selectors into [`InputDeviceInfo`].
 //!
 //! Limits: one queue per device, polling only, no packed rings, no IOMMU and
 //! no MSI-X. The DMA window is never freed because `DmaBuffer` has no release
@@ -27,9 +27,9 @@ use kernel_drivers::virtio_pci_modern::{
     ModernVirtioPci, VirtioPciCapability, VirtioPciCaps, common,
 };
 
-use super::evdev::{ABS_CNT, AbsInfo, PROP_BITS_BYTES};
+use super::model::{AxisInfo, CapabilityBitmap};
 use super::queue::{ModernInputQueue, ModernNotifier, RingLayout, choose_queue_size};
-use super::{InputDevice, InputInfo, MAX_NAME_BYTES};
+use super::{InputDevice, InputDeviceInfo};
 use crate::mmio_mapper::ActivePageTablesMapper;
 use kernel_gfx::input::EventType;
 
@@ -154,34 +154,29 @@ fn config_error() -> VirtioInputError {
     VirtioInputError::NotReady
 }
 
-/// Read one event-type selector into a fixed bitmap and record its length.
-fn read_bits_into<R: ConfigReader + ?Sized>(
-    reader: &mut R,
-    event_type: u16,
-    target: &mut [u8],
-) -> usize {
-    let mut scratch = [0u8; 128];
+/// Read one event-type selector into a dynamically sized neutral bitmap.
+fn read_bits_into<R: ConfigReader + ?Sized>(reader: &mut R, event_type: u16) -> CapabilityBitmap {
+    let mut scratch = [0u8; config::DATA_BYTES];
     match read_ev_bits(reader, event_type, &mut scratch) {
         Ok(size) => {
-            let copy = size.min(target.len()).min(scratch.len());
-            target[..copy].copy_from_slice(&scratch[..copy]);
-            copy
+            let copy = size.min(scratch.len());
+            CapabilityBitmap::from_bytes(scratch[..copy].to_vec())
         }
-        Err(_) => 0,
+        Err(_) => CapabilityBitmap::new(),
     }
 }
 
-/// Read the supported configuration selectors into [`InputInfo`].
-fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputInfo> {
+/// Read the supported configuration selectors into [`InputDeviceInfo`].
+fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputDeviceInfo> {
     if transport.device_config_len().is_none() {
         return Err(KernelError::NotSupported);
     }
     let mut reader = TransportConfig { transport };
-    let mut info = InputInfo::new();
+    let mut info = InputDeviceInfo::new();
 
-    let mut name = [0u8; MAX_NAME_BYTES];
+    let mut name = [0u8; config::DATA_BYTES];
     let name_len = read_id_name(&mut reader, &mut name).unwrap_or(0);
-    let trimmed = trim_name(&name[..name_len.min(MAX_NAME_BYTES)]);
+    let trimmed = trim_name(&name[..name_len.min(name.len())]);
     let source: &[u8] = if trimmed.is_empty() {
         b"virtio-input"
     } else {
@@ -190,38 +185,38 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
     info.set_name(source);
     info.set_phys(b"virtio-input");
 
-    let mut serial = [0u8; 64];
+    let mut serial = [0u8; config::DATA_BYTES];
     if let Ok(size) = read_id_serial(&mut reader, &mut serial) {
         let serial = trim_name(&serial[..size.min(serial.len())]);
         if !serial.is_empty() {
             info.set_uniq(serial);
         }
     }
-    let mut prop_scratch = [0u8; 128];
+    let mut prop_scratch = [0u8; config::DATA_BYTES];
     if let Ok(size) = read_prop_bits(&mut reader, &mut prop_scratch) {
-        let copy = size.min(PROP_BITS_BYTES).min(prop_scratch.len());
-        info.prop_bits[..copy].copy_from_slice(&prop_scratch[..copy]);
-        info.prop_bits_len = copy;
+        let copy = size.min(prop_scratch.len());
+        info.prop_bits = CapabilityBitmap::from_bytes(prop_scratch[..copy].to_vec());
     }
-    info.key_bits_len = read_bits_into(&mut reader, EventType::Key.as_u16(), &mut info.key_bits);
-    info.rel_bits_len = read_bits_into(&mut reader, EventType::Rel.as_u16(), &mut info.rel_bits);
-    info.abs_bits_len = read_bits_into(&mut reader, EventType::Abs.as_u16(), &mut info.abs_bits);
-    info.msc_bits_len = read_bits_into(&mut reader, EventType::Msc.as_u16(), &mut info.msc_bits);
-    info.sw_bits_len = read_bits_into(&mut reader, EventType::Sw.as_u16(), &mut info.sw_bits);
-    info.led_bits_len = read_bits_into(&mut reader, EventType::Led.as_u16(), &mut info.led_bits);
-    info.snd_bits_len = read_bits_into(&mut reader, EventType::Snd.as_u16(), &mut info.snd_bits);
-    info.ff_bits_len = read_bits_into(&mut reader, EventType::Ff.as_u16(), &mut info.ff_bits);
+    info.key_bits = read_bits_into(&mut reader, EventType::Key.as_u16());
+    info.rel_bits = read_bits_into(&mut reader, EventType::Rel.as_u16());
+    info.abs_bits = read_bits_into(&mut reader, EventType::Abs.as_u16());
+    info.msc_bits = read_bits_into(&mut reader, EventType::Msc.as_u16());
+    info.sw_bits = read_bits_into(&mut reader, EventType::Sw.as_u16());
+    info.led_bits = read_bits_into(&mut reader, EventType::Led.as_u16());
+    info.snd_bits = read_bits_into(&mut reader, EventType::Snd.as_u16());
+    info.ff_bits = read_bits_into(&mut reader, EventType::Ff.as_u16());
     if let Ok(ids) = read_devids(&mut reader) {
         info.ids = ids;
     }
 
     // QEMU does not publish a SYN event-type selector, so the type bitmap is
     // rebuilt from the per-type bitmaps this driver actually forwards.
-    for axis in 0..ABS_CNT {
+    for axis in 0..info.abs_info.len() {
         if info.supports_abs(axis)
             && let Ok(abs) = read_abs_info(&mut reader, axis as u8)
+            && let Some(target) = info.abs_info.get_mut(axis)
         {
-            info.abs_info[axis] = AbsInfo {
+            *target = AxisInfo {
                 value: 0,
                 minimum: abs.min,
                 maximum: abs.max,
@@ -236,7 +231,7 @@ fn read_info(transport: &mut ModernVirtioPci<MmioRegion>) -> KernelResult<InputI
 }
 
 /// Probe one modern virtio-input function.
-fn probe_at(address: PciAddress) -> KernelResult<(InputDevice, InputInfo)> {
+fn probe_at(address: PciAddress) -> KernelResult<(InputDevice, InputDeviceInfo)> {
     let mut config = LegacyPciConfig;
 
     let caps = VirtioPciCaps::discover(&mut config, address)?;
@@ -310,7 +305,7 @@ fn probe_at(address: PciAddress) -> KernelResult<(InputDevice, InputInfo)> {
 ///
 /// A single broken function does not hide the others; the first probe error
 /// is returned only when no device could be initialized.
-pub fn probe_all() -> KernelResult<Vec<(InputDevice, InputInfo)>> {
+pub fn probe_all() -> KernelResult<Vec<(InputDevice, InputDeviceInfo)>> {
     let addresses = find_modern_inputs()?;
     let mut devices = Vec::new();
     let mut first_error = None;

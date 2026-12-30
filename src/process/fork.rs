@@ -2,8 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::{USER_BASE, USER_LIMIT, current_frame, read_frame};
+use kernel_core::arch::{TaskFrame, USER_BASE, USER_LIMIT, current_frame, read_frame};
 use kernel_core::fpu;
 use kernel_core::mem::Frame;
 use kernel_core::paging::IdentityPageMemory;
@@ -34,7 +33,7 @@ pub fn reserve_child_slot(table: &ProcessTable) -> KernelResult<usize> {
 /// `stack` overrides the child user stack pointer, as `clone(2)` does for a
 /// non-thread child with an explicit child stack (`clone3` derives the top
 /// from `stack`/`stack_size`).
-pub fn child_context(parent: &InterruptFrame, stack: Option<u64>) -> InterruptFrame {
+pub fn child_context(parent: &TaskFrame, stack: Option<u64>) -> TaskFrame {
     let mut child = *parent;
     child.set_result(0);
     if let Some(stack) = stack {

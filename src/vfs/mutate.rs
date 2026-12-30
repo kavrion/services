@@ -2,6 +2,8 @@
 
 use alloc::string::String;
 
+use kernel_core::sync::SpinLock;
+
 use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::Mode;
 use kavrion_abi::types::Timespec;
@@ -18,7 +20,7 @@ use crate::vfs::path::{
     DEV_LINKS, dev_virtual_path, identity_at, mutable_parent_with, parent_identity,
     target_for_mutation, target_for_mutation_nofollow,
 };
-use crate::vfs::permissions::{self, current_fs_credentials};
+use crate::vfs::permissions::{self, AccessIdentity, current_fs_credentials};
 
 /// Remove the file at `path`.
 pub fn unlink(path: &str) -> KernelResult<()> {
@@ -69,19 +71,44 @@ pub fn unlink(path: &str) -> KernelResult<()> {
     Ok(())
 }
 
-/// Create a socket inode for a pathname socket bind.
+/// Neutral default mode of a pathname socket node.
+pub const DEFAULT_SOCKET_NODE_MODE: Mode = Mode::new(S_IFSOCK | 0o777);
+
+/// Hook supplying the socket-node inode mode policy.
+pub type SocketNodeModeHook = fn() -> Mode;
+
+static SOCKET_NODE_MODE_HOOK: SpinLock<Option<SocketNodeModeHook>> = SpinLock::new(None);
+
+/// Install the socket-node mode policy.
+pub fn set_socket_node_mode_hook(hook: SocketNodeModeHook) {
+    *SOCKET_NODE_MODE_HOOK.lock() = Some(hook);
+}
+
+/// Remove the socket-node mode policy and restore [`DEFAULT_SOCKET_NODE_MODE`].
+pub fn clear_socket_node_mode_hook() {
+    *SOCKET_NODE_MODE_HOOK.lock() = None;
+}
+
+/// Current mode used for newly created pathname socket nodes.
+pub fn socket_node_mode() -> Mode {
+    match *SOCKET_NODE_MODE_HOOK.lock() {
+        Some(hook) => hook(),
+        None => DEFAULT_SOCKET_NODE_MODE,
+    }
+}
+
+/// Create a socket inode for a pathname socket bind with an explicit `mode`.
 ///
 /// `path` is the canonical global VFS path already resolved against the
-/// caller's root and cwd by the syscall layer. The node uses `0777 & ~umask`
-/// permissions, is owned by the caller's filesystem IDs and reports
-/// `AddressInUse` when an entry already exists or `NotFound`/`NotADirectory`
-/// for an invalid parent. The parent write/search checks run through the
-/// regular node creation path.
-pub fn create_socket_node(path: &str) -> KernelResult<()> {
+/// caller's root and cwd by the syscall layer. `mode` carries the socket type
+/// and permission bits chosen by the caller/ABI policy. The node is owned by
+/// the caller's filesystem IDs and reports `AddressInUse` when an entry
+/// already exists or `NotFound`/`NotADirectory` for an invalid parent. The
+/// parent write/search checks run through the regular node creation path.
+pub fn create_socket_node(path: &str, mode: Mode) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let mode = Mode::new(S_IFSOCK | (0o777 & !crate::process::current_umask()));
     match mknod_inner(path, mode, 0, false) {
         Ok(()) => Ok(()),
         Err(KernelError::AlreadyExists) => Err(KernelError::AddressInUse),
@@ -181,7 +208,9 @@ pub fn symlink(target: &str, link_path: &str) -> KernelResult<()> {
 
 /// Create a hard link `new_path` to the inode at `old_path`.
 pub fn link(old_path: &str, new_path: &str) -> KernelResult<()> {
-    let target = target_for_mutation(old_path)?;
+    let old_absolute = path::resolve_at("/", old_path)?;
+    let target = target_for_mutation(&old_absolute)?;
+    permissions::check_hard_link(target.as_ref(), Some(&old_absolute))?;
     let new_absolute = path::resolve_at("/", new_path)?;
     let (parent, name) = mutable_parent_with(&new_absolute, &current_fs_credentials())?;
     permissions::check_create(parent.as_ref())?;
@@ -335,10 +364,12 @@ pub fn chown_nofollow(path: &str, uid: u32, gid: u32) -> KernelResult<()> {
 
 /// Update the access and modification times of `path`.
 pub fn set_times(path: &str, atime: Option<Timespec>, mtime: Option<Timespec>) -> KernelResult<()> {
-    let inode = target_for_mutation(path)?;
-    inode.set_times(atime, mtime)?;
-    crate::fd::notify_attrib(path);
-    Ok(())
+    let change = if atime.is_none() && mtime.is_none() {
+        permissions::TimeChange::Omit
+    } else {
+        permissions::TimeChange::Explicit
+    };
+    set_times_with_policy(path, atime, mtime, change)
 }
 
 /// Update timestamps without following a final symlink.
@@ -347,17 +378,54 @@ pub fn set_times_nofollow(
     atime: Option<Timespec>,
     mtime: Option<Timespec>,
 ) -> KernelResult<()> {
-    let inode = target_for_mutation_nofollow(path)?;
+    let change = if atime.is_none() && mtime.is_none() {
+        permissions::TimeChange::Omit
+    } else {
+        permissions::TimeChange::Explicit
+    };
+    set_times_nofollow_with_policy(path, atime, mtime, change)
+}
+
+pub(crate) fn set_times_with_policy(
+    path: &str,
+    atime: Option<Timespec>,
+    mtime: Option<Timespec>,
+    change: permissions::TimeChange,
+) -> KernelResult<()> {
+    let inode = target_for_mutation(path)?;
+    permissions::check_utimes(inode.as_ref(), change)?;
     inode.set_times(atime, mtime)?;
     crate::fd::notify_attrib(path);
     Ok(())
 }
 
-/// Check access mode bits on `path`.
+pub(crate) fn set_times_nofollow_with_policy(
+    path: &str,
+    atime: Option<Timespec>,
+    mtime: Option<Timespec>,
+    change: permissions::TimeChange,
+) -> KernelResult<()> {
+    let inode = target_for_mutation_nofollow(path)?;
+    permissions::check_utimes(inode.as_ref(), change)?;
+    inode.set_times(atime, mtime)?;
+    crate::fd::notify_attrib(path);
+    Ok(())
+}
+
+/// Check access mode bits on `path` using real IDs (Linux `access(2)`).
+pub fn access_path_mode(path: &str, mode: Mode) -> KernelResult<()> {
+    access_path_mode_with_identity(path, mode, AccessIdentity::Real)
+}
+
+/// Check access mode bits on `path` with an explicit credential view.
 ///
 /// Resolution follows symlinks and checks directory search permission with the
-/// running process credentials, then applies the POSIX mode bits.
-pub fn access_path_mode(path: &str, mode: Mode) -> KernelResult<()> {
+/// selected real or effective credentials, then applies the POSIX mode bits.
+pub(crate) fn access_path_mode_with_identity(
+    path: &str,
+    mode: Mode,
+    identity: AccessIdentity,
+) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
@@ -370,14 +438,24 @@ pub fn access_path_mode(path: &str, mode: Mode) -> KernelResult<()> {
         crate::vfs::stat_path(&absolute)?;
         return Ok(());
     }
-    let creds = current_fs_credentials();
+    let creds = permissions::access_fs_credentials(identity);
     let (mount, normalized) = mount_snapshot_current(&absolute)?;
     let inode = walk_mount_as(&mount, &normalized, &creds)?;
     permissions::check_access_with(inode.as_ref(), mode.get() & 0o7, &creds)
 }
 
-/// Check access mode bits without following a final symlink.
+/// Check access mode bits without following a final symlink using real IDs.
 pub fn access_path_mode_nofollow(path: &str, mode: Mode) -> KernelResult<()> {
+    access_path_mode_nofollow_with_identity(path, mode, AccessIdentity::Real)
+}
+
+/// Check access mode bits without following a final symlink using an explicit
+/// credential view.
+pub(crate) fn access_path_mode_nofollow_with_identity(
+    path: &str,
+    mode: Mode,
+    identity: AccessIdentity,
+) -> KernelResult<()> {
     if path.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
@@ -390,7 +468,7 @@ pub fn access_path_mode_nofollow(path: &str, mode: Mode) -> KernelResult<()> {
         let _ = meta;
         return Ok(());
     }
-    let creds = current_fs_credentials();
+    let creds = permissions::access_fs_credentials(identity);
     let (mount, normalized) = mount_snapshot_current(&absolute)?;
     let inode = walk_mount_nofollow_as(&mount, &normalized, &creds)?;
     permissions::check_access_with(inode.as_ref(), mode.get() & 0o7, &creds)
@@ -405,13 +483,24 @@ pub fn truncate_path(path: &str, size: u64) -> KernelResult<()> {
     Ok(())
 }
 
-/// Check access mode bits on an open descriptor.
+/// Check access mode bits on an open descriptor using real IDs.
 pub fn access_fd_mode(fd: u64, mode: Mode) -> KernelResult<()> {
+    access_fd_mode_with_identity(fd, mode, AccessIdentity::Real)
+}
+
+/// Check access mode bits on an open descriptor with an explicit credential
+/// view.
+pub(crate) fn access_fd_mode_with_identity(
+    fd: u64,
+    mode: Mode,
+    identity: AccessIdentity,
+) -> KernelResult<()> {
     let slot = crate::process::current_resource_slot()
         .or_else(crate::process::current_index)
         .unwrap_or(0);
     let inode = crate::fd::fd_inode(slot, fd)?;
-    permissions::check_access(inode.as_ref(), mode.get() & 0o7)
+    let creds = permissions::access_fs_credentials(identity);
+    permissions::check_access_with(inode.as_ref(), mode.get() & 0o7, &creds)
 }
 
 /// Existence check used by `access` without a mode argument.
@@ -427,14 +516,31 @@ pub fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<Inode
     }
     let creds = current_fs_credentials();
     let (mount, absolute) = mount_snapshot_current(path)?;
-    let follow = !(flags.contains(OpenFlags::PATH) && flags.contains(OpenFlags::NOFOLLOW));
-    let inode_result = if follow {
-        walk_mount_as(&mount, &absolute, &creds)
-    } else {
+    let nofollow = flags.contains(OpenFlags::NOFOLLOW);
+    let inode_result = if nofollow {
         walk_mount_nofollow_as(&mount, &absolute, &creds)
+    } else {
+        walk_mount_as(&mount, &absolute, &creds)
     };
     match inode_result {
         Ok(inode) => {
+            if nofollow
+                && inode.file_type() == FileType::Symlink
+                && !flags.contains(OpenFlags::PATH)
+            {
+                if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL) {
+                    return Err(KernelError::AlreadyExists);
+                }
+                return Err(KernelError::SymlinkLoop);
+            }
+            if mount.flags().contains(MountFlags::NODEV)
+                && matches!(
+                    inode.file_type(),
+                    FileType::CharDevice | FileType::BlockDevice
+                )
+            {
+                return Err(KernelError::PermissionDenied);
+            }
             if mount.flags().contains(MountFlags::RDONLY) && access != 0 {
                 return Err(KernelError::ReadOnlyFilesystem);
             }
@@ -470,4 +576,22 @@ pub fn open_file(path: &str, flags: OpenFlags, mode: Mode) -> KernelResult<Inode
         }
         Err(error) => Err(error),
     }
+}
+
+/// Open an executable image for kernel reads with path search checks only.
+///
+/// The returned file bypasses the read permission check because `execve(2)`
+/// requires execute permission, not read permission. The caller must check
+/// execute permission on the actual opened inode before reading bytes.
+pub(crate) fn open_file_for_exec(path: &str) -> KernelResult<InodeFile> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let creds = current_fs_credentials();
+    let (mount, absolute) = mount_snapshot_current(path)?;
+    if mount.flags().contains(MountFlags::NOEXEC) {
+        return Err(KernelError::PermissionDenied);
+    }
+    let inode = walk_mount_as(&mount, &absolute, &creds)?;
+    InodeFile::open(inode, OpenFlags::RDONLY)
 }

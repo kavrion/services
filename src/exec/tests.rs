@@ -6,11 +6,11 @@ use kavrion_abi::flags::OpenFlags;
 use kavrion_abi::types::Mode;
 use kernel_fs::vfs::File;
 
-use super::file::read_executable_with_limit;
+use super::file::{load_vfs_executable, read_executable_with_limit, read_vfs_executable};
 use super::test_support;
 use super::test_support::{build_image, segment};
 use super::*;
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
 use kernel_libs::cpio::{CpioBuilder, DEFAULT_FILE_MODE, DEFAULT_SYMLINK_MODE};
 use kernel_libs::elf::{ET_DYN, ET_EXEC, PF_R, PF_X, PT_LOAD};
@@ -153,9 +153,16 @@ fn resolve_executable_limits_symlink_chains() {
 // F6a: VFS executable selection and root-aware interpreter loading.
 
 fn write_vfs_file(path: &str, contents: &[u8]) {
-    let mut file =
-        crate::vfs::open_file(path, OpenFlags::RDWR | OpenFlags::CREAT, Mode::new(0o755))
-            .expect("create vfs fixture");
+    write_vfs_file_mode(path, contents, 0o755);
+}
+
+fn write_vfs_file_mode(path: &str, contents: &[u8], mode: u32) {
+    let mut file = crate::vfs::open_file(
+        path,
+        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+        Mode::new(mode),
+    )
+    .expect("create vfs fixture");
     assert_eq!(
         file.write(contents).expect("write vfs fixture"),
         contents.len()
@@ -242,6 +249,100 @@ fn executable_with_trailing_debug_data_reads_only_the_loaded_prefix() {
     let _ = crate::vfs::unlink("/f6-exec-prefix/debug-heavy");
     let _ = crate::vfs::unlink("/f6-exec-prefix/broken-large");
     let _ = crate::vfs::rmdir("/f6-exec-prefix");
+}
+
+#[test]
+fn exec_permission_is_enforced_for_main_and_interpreter_inodes() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+    let _ = crate::vfs::rmdir("/f6-perm");
+    let _ = crate::vfs::rmdir("/f6-perm/lib64");
+    crate::vfs::mkdir("/f6-perm", Mode::new(0o755)).unwrap();
+    crate::vfs::mkdir("/f6-perm/lib64", Mode::new(0o755)).unwrap();
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
+        0x1000,
+    );
+
+    // A 0644 non-executable file is rejected with EACCES even for root.
+    write_vfs_file_mode("/f6-perm/plain", &image, 0o644);
+    assert_eq!(
+        read_vfs_executable("/f6-perm/plain").unwrap_err(),
+        KernelError::PermissionDenied
+    );
+    assert_eq!(
+        load_vfs_executable("/f6-perm/plain").unwrap_err(),
+        KernelError::PermissionDenied
+    );
+
+    // Executable modes work; kernel reads do not require file read permission.
+    write_vfs_file_mode("/f6-perm/tool", &image, 0o755);
+    assert_eq!(read_vfs_executable("/f6-perm/tool").unwrap(), image);
+    write_vfs_file_mode("/f6-perm/xonly", &image, 0o111);
+    assert_eq!(read_vfs_executable("/f6-perm/xonly").unwrap(), image);
+
+    // Interpreters are held to the same execute-permission check.
+    let interpreter_image = build_image(
+        ET_DYN,
+        0,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, 0, 0x1000)],
+        0x1000,
+    );
+    write_vfs_file_mode("/f6-perm/lib64/ld.so", &interpreter_image, 0o644);
+    assert_eq!(
+        load_interpreter_in_root("/f6-perm", "/", "/lib64/ld.so").unwrap_err(),
+        KernelError::PermissionDenied
+    );
+    crate::vfs::chmod("/f6-perm/lib64/ld.so", Mode::new(0o755)).unwrap();
+    let (loaded, _, _) = load_interpreter_in_root("/f6-perm", "/", "/lib64/ld.so").unwrap();
+    assert_eq!(loaded, interpreter_image);
+
+    for path in [
+        "/f6-perm/plain",
+        "/f6-perm/tool",
+        "/f6-perm/xonly",
+        "/f6-perm/lib64/ld.so",
+    ] {
+        let _ = crate::vfs::unlink(path);
+    }
+    let _ = crate::vfs::rmdir("/f6-perm/lib64");
+    let _ = crate::vfs::rmdir("/f6-perm");
+}
+
+#[test]
+fn executable_metadata_stays_bound_to_the_resolved_image_inode() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+    let _ = crate::vfs::rmdir("/f6-meta");
+    crate::vfs::mkdir("/f6-meta", Mode::new(0o755)).unwrap();
+    let image = build_image(
+        ET_EXEC,
+        USER_BASE,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, USER_BASE, 0x100)],
+        0x1000,
+    );
+    write_vfs_file_mode("/f6-meta/tool", &image, 0o4755);
+    let loaded = load_vfs_executable("/f6-meta/tool").unwrap();
+    assert_eq!(loaded.data, image);
+
+    // Replace the pathname with a different non-setuid file after the image
+    // was opened. The metadata must still describe the opened inode.
+    crate::vfs::unlink("/f6-meta/tool").unwrap();
+    write_vfs_file_mode("/f6-meta/tool", &image, 0o755);
+    let metadata = exec_image_from_inode(loaded.inode().as_ref(), "/f6-meta/tool").unwrap();
+    assert!(metadata.setuid);
+    assert!(!metadata.setgid);
+    assert_eq!(metadata.uid, loaded.inode().uid());
+    assert_eq!(metadata.gid, loaded.inode().gid());
+
+    let _ = crate::vfs::unlink("/f6-meta/tool");
+    let _ = crate::vfs::rmdir("/f6-meta");
 }
 
 #[test]
@@ -419,6 +520,42 @@ fn script_invocation_uses_the_registered_abi_hook_only() {
 
     clear_script_invocation_hook();
     assert!(!script_invocation_hook_registered());
+}
+
+#[test]
+fn static_stack_size_reserves_the_at_random_area() {
+    let _hooks = test_support::TEST_HOOK_LOCK.lock();
+    test_support::install_image_hooks();
+    let argv = [String::from("echo")];
+    let envp = [String::from("A=B")];
+    let pairs = stack::pair_count(stack::StackKind::Static);
+    let with_random = stack::layout(
+        &argv,
+        &envp,
+        None,
+        true,
+        pairs,
+        crate::user::USER_STACK_TOP,
+        crate::user::USER_STACK_BOTTOM,
+    )
+    .expect("layout with random")
+    .total as u64;
+    let without_random = stack::layout(
+        &argv,
+        &envp,
+        None,
+        false,
+        pairs,
+        crate::user::USER_STACK_TOP,
+        crate::user::USER_STACK_BOTTOM,
+    )
+    .expect("layout without random")
+    .total as u64;
+    assert_eq!(with_random, without_random + 16);
+    assert_eq!(
+        crate::user::initial_stack_size(&argv, &envp),
+        Some(with_random)
+    );
 }
 
 #[test]

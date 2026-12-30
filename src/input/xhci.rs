@@ -4,7 +4,7 @@
 //! locates the xHCI function by PCI class (`0c:03:30`) on bus 0, maps BAR0
 //! through [`ActivePageTablesMapper`], allocates one contiguous DMA window for
 //! the controller, and runs the full reset/enumeration sequence in
-//! [`XhciController::start`]. A boot keyboard is published through the evdev
+//! [`XhciController::start`]. A boot keyboard is published through the input
 //! metadata read by [`super::init`].
 //!
 //! The controller is polled from [`crate::input::poll`]; MSI-X is optional:
@@ -26,11 +26,11 @@ use kernel_drivers::pci::{
     find_capability, read_bars,
 };
 use kernel_drivers::xhci::{
-    HostEventSink, KEY_BITS_BYTES, KeyboardInfo, XhciController, XhciError, XhciPollReport,
-    fill_key_bitmap, probe_layout,
+    HostEventSink, KeyboardInfo, XhciController, XhciError, XhciPollReport, fill_key_bitmap,
+    probe_layout,
 };
 
-use super::{EVENT_BITS_BYTES, InputInfo};
+use super::model::{CapabilityBitmap, InputDeviceInfo};
 use crate::mmio_mapper::ActivePageTablesMapper;
 use kernel_gfx::input::EventType;
 
@@ -48,7 +48,7 @@ const PCI_CLASS_USB: u8 = 0x03;
 const PCI_CLASS_XHCI: u8 = 0x30;
 /// Largest physical address representable by four-level paging.
 const MAX_PHYS_EXCLUSIVE: u64 = 1 << 52;
-/// evdev name reported for the fallback keyboard.
+/// Input node name reported for the fallback keyboard.
 const XHCI_NAME: &[u8] = b"xhci-kbd";
 /// MSI vector assigned to the xHCI controller (0x50 is e1000e, 0x51 NVMe).
 pub const XHCI_MSI_VECTOR: u8 = 0x52;
@@ -94,7 +94,7 @@ fn log_irq_once() {
 /// One initialized controller plus the PCI location used for logging.
 pub struct XhciProbe {
     pub controller: XhciController<MmioRegion, DmaBuffer>,
-    pub info: InputInfo,
+    pub info: InputDeviceInfo,
     pub address: PciAddress,
     pub bar: PhysAddr,
 }
@@ -116,14 +116,16 @@ fn find_xhci(config: &mut crate::acpi::PciAccess) -> KernelResult<PciAddress> {
         .ok_or(KernelError::NotFound)
 }
 
-/// Enable memory-space decoding and bus mastering.
-fn enable_pci(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
+/// Enable memory-space decoding so BAR0 can be probed.
+fn enable_memory(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
     let command = config.read16(address, PCI_COMMAND)?;
-    config.write16(
-        address,
-        PCI_COMMAND,
-        command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
-    )
+    config.write16(address, PCI_COMMAND, command | PCI_COMMAND_MEMORY)
+}
+
+/// Enable bus mastering only after the restricted DMA domain is installed.
+fn enable_bus_master(config: &mut crate::acpi::PciAccess, address: PciAddress) -> KernelResult<()> {
+    let command = config.read16(address, PCI_COMMAND)?;
+    config.write16(address, PCI_COMMAND, command | PCI_COMMAND_BUS_MASTER)
 }
 
 /// Decode and validate BAR0 before mapping it.
@@ -144,18 +146,16 @@ fn bar0(bars: &[Bar; 6]) -> KernelResult<(PhysAddr, u64)> {
     Ok((base, size))
 }
 
-/// Build the evdev metadata published for the xHCI keyboard.
-fn input_info(ids: XhciIds) -> InputInfo {
-    let mut info = InputInfo::new();
+/// Build the input metadata published for the xHCI keyboard.
+fn input_info(ids: XhciIds) -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(XHCI_NAME);
     info.set_phys(b"usb-xhci");
-    let mut key_bits = [0u8; KEY_BITS_BYTES];
+    let mut key_bits = alloc::vec::Vec::new();
     fill_key_bitmap(&mut key_bits);
-    info.key_bits[..KEY_BITS_BYTES].copy_from_slice(&key_bits);
-    info.key_bits_len = KEY_BITS_BYTES;
-    super::evdev::set_bit(&mut info.ev_bits, EventType::Syn.as_u16());
-    super::evdev::set_bit(&mut info.ev_bits, EventType::Key.as_u16());
-    info.ev_bits_len = EVENT_BITS_BYTES;
+    info.key_bits = CapabilityBitmap::from_bytes(key_bits);
+    info.ev_bits.set(EventType::Syn.as_u16());
+    info.ev_bits.set(EventType::Key.as_u16());
     info.ids = kernel_drivers::virtio_input::VirtioInputDevIds {
         bustype: ids.bustype,
         vendor: ids.vendor,
@@ -286,7 +286,7 @@ fn probe_with_config(config: &mut crate::acpi::PciAccess) -> KernelResult<XhciPr
     };
     let bars = read_bars(config, address).map_err(|error| fail("bars", error))?;
     let (bar, bar_size) = bar0(&bars).map_err(|error| fail("bar", error))?;
-    enable_pci(config, address).map_err(|error| fail("enable", error))?;
+    enable_memory(config, address).map_err(|error| fail("enable", error))?;
 
     let mut mapper = ActivePageTablesMapper::new().map_err(|error| fail("mapper", error))?;
     let region = MmioRegion::map(&mut mapper, bar, bar_size).map_err(|error| fail("map", error))?;
@@ -294,6 +294,9 @@ fn probe_with_config(config: &mut crate::acpi::PciAccess) -> KernelResult<XhciPr
     let layout = probe_layout(&region).map_err(|error| fail_xhci("caps", error))?;
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, layout.frames()))
         .ok_or_else(|| fail("dma", KernelError::NoMemory))?;
+    crate::iommu::restrict_device_dma(address.bdf(), dma.phys().get(), dma.len() as u64)
+        .map_err(|error| fail("iommu", error))?;
+    enable_bus_master(config, address).map_err(|error| fail("enable", error))?;
     let mut controller = match XhciController::start(region, dma) {
         Ok(controller) => controller,
         // A controller without a boot keyboard is a normal boot: the node

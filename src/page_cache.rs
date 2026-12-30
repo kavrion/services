@@ -23,6 +23,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kernel_core::{KernelError, KernelResult};
 
@@ -69,6 +70,65 @@ pub fn capacity_for_memory(total_bytes: u64) -> usize {
     usize::try_from(budget_pages)
         .unwrap_or(MAX_CAPACITY)
         .clamp(MIN_CAPACITY, MAX_CAPACITY)
+}
+
+/// Number of lock-free presence table counters for the global cache.
+///
+/// A counting Bloom filter keyed by `CacheId` gives `invalidate(id)` a
+/// conservative "is this inode cached?" probe without taking the global page
+/// cache lock. False positives only take the slow path; false negatives are
+/// impossible while the counters mirror resident entries exactly.
+const PRESENCE_SLOTS: usize = 4096;
+const PRESENCE_MASK: usize = PRESENCE_SLOTS - 1;
+static CACHE_PRESENCE: [AtomicU32; PRESENCE_SLOTS] = [const { AtomicU32::new(0) }; PRESENCE_SLOTS];
+/// Resident pages in the tracked global cache; updated under the cache lock.
+static TRACKED_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Bumped by every invalidation so an in-flight fill retries instead of
+/// publishing a page that was read before the mutation.
+static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn mix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn presence_slots(id: CacheId) -> (usize, usize) {
+    let first = mix64(id.0 ^ mix64(id.1));
+    let second = mix64(first ^ id.1);
+    (
+        first as usize & PRESENCE_MASK,
+        second as usize & PRESENCE_MASK,
+    )
+}
+
+fn note_tracked_page_added(id: CacheId) {
+    let (first, second) = presence_slots(id);
+    CACHE_PRESENCE[first].fetch_add(1, Ordering::SeqCst);
+    CACHE_PRESENCE[second].fetch_add(1, Ordering::SeqCst);
+    TRACKED_PAGES.fetch_add(1, Ordering::SeqCst);
+}
+
+fn note_tracked_page_removed(id: CacheId) {
+    let (first, second) = presence_slots(id);
+    CACHE_PRESENCE[first].fetch_sub(1, Ordering::SeqCst);
+    CACHE_PRESENCE[second].fetch_sub(1, Ordering::SeqCst);
+    TRACKED_PAGES.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn cache_may_hold_pages(id: CacheId) -> bool {
+    if TRACKED_PAGES.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let (first, second) = presence_slots(id);
+    CACHE_PRESENCE[first].load(Ordering::SeqCst) != 0
+        && CACHE_PRESENCE[second].load(Ordering::SeqCst) != 0
+}
+
+#[cfg(test)]
+pub(super) fn tracked_id_present(id: CacheId) -> bool {
+    cache_may_hold_pages(id)
 }
 
 /// Cache counters. `pages` and `bytes` describe the current map; the rest are
@@ -138,6 +198,9 @@ pub struct PageCache {
     /// Pool of page-aligned slab buffers backing this cache's entries,
     /// created lazily so `new`/`with_capacity` stay usable in const statics.
     pool: Option<Arc<SlabPool>>,
+    /// Whether entries update the global lock-free presence table. Only the
+    /// shared `PAGE_CACHE` instance opts in; standalone test caches stay local.
+    track_presence: bool,
     stats: CacheStats,
 }
 
@@ -149,6 +212,16 @@ impl PageCache {
 
     /// Create a cache with an explicit capacity (tests and tuning).
     pub const fn with_capacity(capacity: usize) -> Self {
+        Self::with_tracking(capacity, false)
+    }
+
+    /// Global cache constructor that mirrors resident pages into the
+    /// lock-free invalidation presence table.
+    pub(crate) const fn new_tracked() -> Self {
+        Self::with_tracking(DEFAULT_CAPACITY, true)
+    }
+
+    const fn with_tracking(capacity: usize, track_presence: bool) -> Self {
         let capacity = if capacity == 0 { 1 } else { capacity };
         Self {
             entries: BTreeMap::new(),
@@ -158,6 +231,7 @@ impl PageCache {
             clock: 0,
             scratch: Vec::new(),
             pool: None,
+            track_presence,
             stats: CacheStats {
                 capacity,
                 pages: 0,
@@ -424,6 +498,9 @@ impl PageCache {
     /// the mutation hook that calls this only runs for filesystems that do not
     /// advertise sharable inodes.
     pub fn invalidate(&mut self, id: CacheId) {
+        if self.entries.is_empty() {
+            return;
+        }
         let mut skipped = 0usize;
         let mut page_cursor = 0u64;
         loop {
@@ -448,18 +525,27 @@ impl PageCache {
             let stamp = entry.last_used;
             self.evictable.remove(&(stamp, key));
             self.entries.remove(&key);
+            if self.track_presence {
+                note_tracked_page_removed(id);
+            }
         }
         self.stats.pinned_skips += skipped as u64;
     }
 
     /// Drop every unpinned cached page.
     pub fn invalidate_all(&mut self) {
+        if self.entries.is_empty() {
+            self.evictable.clear();
+            return;
+        }
         let mut kept = BTreeMap::new();
         let mut skipped = 0usize;
         for (key, entry) in core::mem::take(&mut self.entries) {
             if entry.pins > 0 {
                 skipped += 1;
                 kept.insert(key, entry);
+            } else if self.track_presence {
+                note_tracked_page_removed(key.id);
             }
         }
         self.entries = kept;
@@ -608,6 +694,9 @@ impl PageCache {
                 last_used: stamp,
             },
         );
+        if self.track_presence {
+            note_tracked_page_added(key.id);
+        }
         if pins == 0 {
             self.evictable.insert((stamp, key));
         }
@@ -625,6 +714,9 @@ impl PageCache {
         };
         if let Some(entry) = self.entries.remove(&oldest) {
             self.stats.evictions += 1;
+            if self.track_presence {
+                note_tracked_page_removed(oldest.id);
+            }
             drop(entry);
             true
         } else {

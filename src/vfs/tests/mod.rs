@@ -59,42 +59,6 @@ pub fn setup() {
     fd_init(0).unwrap();
 }
 
-pub struct Entry {
-    pub name: String,
-    pub file_type: u8,
-    pub ino: u64,
-}
-
-pub fn parse_dirents(buffer: &[u8], written: usize) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    let mut offset = 0;
-    while offset < written {
-        let ino = u64::from_le_bytes(buffer[offset..offset + 8].try_into().unwrap());
-        let d_off = i64::from_le_bytes(buffer[offset + 8..offset + 16].try_into().unwrap());
-        let reclen =
-            u16::from_le_bytes(buffer[offset + 16..offset + 18].try_into().unwrap()) as usize;
-        let file_type = buffer[offset + 18];
-        assert_eq!(reclen % DIRENT64_ALIGN, 0);
-        assert!(reclen > DIRENT64_HEADER);
-        let name_start = offset + DIRENT64_HEADER;
-        let name_end = buffer[name_start..offset + reclen]
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap()
-            + name_start;
-        let name = core::str::from_utf8(&buffer[name_start..name_end]).unwrap();
-        entries.push(Entry {
-            name: String::from(name),
-            file_type,
-            ino,
-        });
-        assert_eq!(d_off, entries.len() as i64);
-        offset += reclen;
-    }
-    assert_eq!(offset, written);
-    entries
-}
-
 #[test]
 fn init_open_read_seek_and_close() {
     let _guard = TEST_LOCK.lock();
@@ -128,9 +92,10 @@ fn open_missing_is_enoent_and_root_lists_demo_tree() {
         Mode::new(0o755),
     )
     .unwrap();
-    let mut buffer = [0u8; 1024];
-    let written = getdents64(fd, &mut buffer).unwrap();
-    let entries = parse_dirents(&buffer, written);
+    let mut entries = Vec::new();
+    while let Some(entry) = next_dir_entry(fd).unwrap() {
+        entries.push(entry);
+    }
     for name in [".", "..", "dev", "etc", "hello.txt", "motd", "tmp"] {
         assert!(
             entries.iter().any(|entry| entry.name == name),
@@ -141,17 +106,17 @@ fn open_missing_is_enoent_and_root_lists_demo_tree() {
         .iter()
         .find(|entry| entry.name == "hello.txt")
         .unwrap();
-    assert_eq!(hello.file_type, 8);
-    assert!(hello.ino > 0);
+    assert_eq!(hello.file_type, kernel_fs::vfs::FileType::File);
+    assert!(hello.ino.get() > 0);
     let dev = entries.iter().find(|entry| entry.name == "dev").unwrap();
-    assert_eq!(dev.file_type, 4);
+    assert_eq!(dev.file_type, kernel_fs::vfs::FileType::Dir);
 
-    assert_eq!(getdents64(fd, &mut buffer).unwrap(), 0);
+    assert_eq!(next_dir_entry(fd).unwrap(), None);
     close(fd).unwrap();
 }
 
 #[test]
-fn getdents_respects_short_buffers_and_seek() {
+fn directory_iteration_respects_seek_and_completion() {
     let _guard = TEST_LOCK.lock();
     setup();
     let fd = open(
@@ -161,22 +126,17 @@ fn getdents_respects_short_buffers_and_seek() {
     )
     .unwrap();
 
-    let mut tiny = [0u8; 8];
-    assert_eq!(
-        getdents64(fd, &mut tiny).unwrap_err(),
-        KernelError::InvalidArgument
-    );
+    let first = next_dir_entry(fd).unwrap().expect("first entry");
+    assert_eq!(first.name, ".");
     assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
-
-    let mut partial = [0u8; 32];
-    let written = getdents64(fd, &mut partial).unwrap();
-    assert_eq!(written, 24);
-    let entries = parse_dirents(&partial, written);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, ".");
-    assert_eq!(lseek(fd, 0, seek::SET).unwrap(), 0);
-    let mut full = [0u8; 1024];
-    assert!(getdents64(fd, &mut full).unwrap() > written);
+    let again = next_dir_entry(fd).unwrap().expect("re-read first entry");
+    assert_eq!(again.name, ".");
+    let mut count = 1;
+    while next_dir_entry(fd).unwrap().is_some() {
+        count += 1;
+    }
+    assert!(count > 1);
+    assert_eq!(next_dir_entry(fd).unwrap(), None);
     close(fd).unwrap();
 }
 
@@ -235,11 +195,7 @@ fn error_paths() {
         KernelError::InvalidArgument
     );
     assert_eq!(lseek(fd, 0, 99).unwrap_err(), KernelError::InvalidArgument);
-    let mut buffer = [0u8; 64];
-    assert_eq!(
-        getdents64(fd, &mut buffer).unwrap_err(),
-        KernelError::NotADirectory
-    );
+    assert_eq!(next_dir_entry(fd).unwrap_err(), KernelError::NotADirectory);
     close(fd).unwrap();
 
     let mut empty = [];
@@ -300,82 +256,98 @@ fn stat_fd_reports_console_and_open_files() {
 }
 
 #[test]
-fn setup_creates_the_proc_and_ext4_mount_targets() {
+fn setup_creates_neutral_mount_targets_without_abi_layout() {
     let _guard = TEST_LOCK.lock();
     setup();
     let _ = umount("/proc");
     let _ = umount("/sys/fs/cgroup");
     let _ = umount("/sys");
-    let proc_meta = stat_path("/proc").unwrap();
-    assert_eq!(proc_meta.mode, S_IFDIR | 0o555);
+    assert_eq!(stat_path("/proc").unwrap_err(), KernelError::NotFound);
+    assert_eq!(
+        stat_path("/sys/fs/cgroup").unwrap_err(),
+        KernelError::NotFound
+    );
     let mnt = stat_path("/mnt").unwrap();
     assert_eq!(mnt.mode, S_IFDIR | 0o555);
-    let cgroup = stat_path("/sys/fs/cgroup").unwrap();
-    assert_eq!(cgroup.mode, S_IFDIR | 0o755);
+}
+
+static UNMOUNT_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static UNMOUNT_DETACH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn test_virtual_mount(
+    target: &str,
+    source: &str,
+    fstype: &str,
+    flags: MountFlags,
+    data: &str,
+) -> KernelResult<bool> {
+    if fstype != "virtual" {
+        return Ok(false);
+    }
+    mount_filesystem(target, source, &kernel_fs::Tmpfs::new(), flags, data)?;
+    Ok(true)
+}
+
+fn test_unmount_hook(_target: &str, detach: bool) {
+    UNMOUNT_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    UNMOUNT_DETACH.store(detach, core::sync::atomic::Ordering::Relaxed);
+}
+
+struct VirtualHookGuard;
+
+impl Drop for VirtualHookGuard {
+    fn drop(&mut self) {
+        clear_virtual_mount_hook();
+        clear_unmount_hook();
+    }
 }
 
 #[test]
-fn mount_and_umount_proc() {
+fn virtual_mount_and_unmount_hooks_handle_abi_filesystems() {
     let _guard = TEST_LOCK.lock();
     setup();
-    let _ = umount("/proc");
+    let _ = umount("/mnt");
+    let _hooks = VirtualHookGuard;
+    set_virtual_mount_hook(test_virtual_mount);
+    set_unmount_hook(test_unmount_hook);
+    UNMOUNT_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
 
-    mount("/proc", "proc", "proc", 0).unwrap();
+    mount("/mnt", "virtual", "virtual", 0).unwrap();
     assert_eq!(
-        VFS.lock()
-            .mounts()
+        mount_table()
             .iter()
-            .find(|point| point.target() == "/proc")
+            .find(|point| point.target() == "/mnt")
             .map(|point| point.flags()),
         Some(MountFlags::empty())
     );
-
-    // Re-mounting an occupied target replaces the previous mount; the last
-    // one wins and no EEXIST is reported.
-    mount("/proc", "proc", "proc", 0).unwrap();
+    // Re-mounting an occupied target replaces the previous mount.
+    mount("/mnt", "virtual", "virtual", 0).unwrap();
     assert_eq!(
-        VFS.lock()
-            .mounts()
+        mount_table()
             .iter()
-            .filter(|point| point.target() == "/proc")
+            .filter(|point| point.target() == "/mnt")
             .count(),
         1
     );
-    umount("/proc").unwrap();
-    assert_eq!(stat_path("/proc").unwrap().mode, S_IFDIR | 0o555);
+    umount_with_request("/mnt", UmountRequest::Detach).unwrap();
+    assert_eq!(UNMOUNT_CALLS.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert!(UNMOUNT_DETACH.load(core::sync::atomic::Ordering::Relaxed));
 }
 
 #[test]
-fn mount_sysfs_exposes_class_tty_and_devpts_aliases_the_pty_layer() {
+fn pending_notify_paths_are_bounded_and_drained() {
     let _guard = TEST_LOCK.lock();
-    setup();
-    let _ = umount("/sys");
-    let _ = umount("/dev/pts");
-    let _ = mkdir("/sys", Mode::new(0o555));
-
-    mount("/sys", "sysfs", "sysfs", 0).unwrap();
-    let dev = stat_path("/sys/class/tty/ttyS0/dev").unwrap();
-    assert_eq!(dev.mode, kernel_fs::vfs::S_IFREG | 0o444);
-    assert!(dev.size > 0);
-    let fd = open(
-        "/sys/class/tty/ttyS0/dev",
-        OpenFlags::RDONLY,
-        Mode::new(0o444),
-    )
-    .unwrap();
-    let mut buffer = [0u8; 16];
-    let read = read(fd, &mut buffer).unwrap();
-    assert_eq!(&buffer[..read], b"4:64\n");
-    close(fd).unwrap();
+    let _ = take_pending_notify_paths();
+    queue_pending_notify_path(String::from("/tmp/notify-a"));
     assert_eq!(
-        VFS.lock()
-            .mounts()
-            .iter()
-            .find(|point| point.target() == "/sys")
-            .map(|point| point.flags()),
-        Some(MountFlags::empty())
+        take_pending_notify_paths(),
+        vec![String::from("/tmp/notify-a")]
     );
-    umount("/sys").unwrap();
+    for index in 0..300 {
+        queue_pending_notify_path(format!("/tmp/notify-{index}"));
+    }
+    assert_eq!(take_pending_notify_paths().len(), 256);
+    assert!(take_pending_notify_paths().is_empty());
 }
 
 mod mounts;

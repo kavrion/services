@@ -1,8 +1,8 @@
-//! Host tests for the Linux ABI W^X policy on user mappings.
+//! Host tests for the configurable W^X policy on user mappings.
 //!
-//! Anonymous private mappings may be `PROT_WRITE | PROT_EXEC` in `mmap` and
-//! `mprotect` (libffi/ctypes/JITs); file-backed and device mappings reject it
-//! with `EINVAL`.
+//! The neutral service default rejects every `PROT_WRITE | PROT_EXEC` mapping.
+//! These tests also install an explicit anonymous-private compatibility hook
+//! and verify that file/shared mappings remain subject to the hook decision.
 #![cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
 
 use kernel_core::KernelError;
@@ -10,39 +10,104 @@ use kernel_core::mem::PAGE_SIZE;
 use kernel_core::paging::PageTableEntry;
 
 use crate::process::mm::{fault_in_for_test, mmap_for_test, mprotect_for_test, munmap_for_test};
-use crate::process::vma::{Vma, VmaKind, VmaTable};
+use crate::process::vma::{Vma, VmaKind, VmaTable, clear_exec_map_policy, set_exec_map_policy};
+use crate::process::{MapFlags, Protection};
 
 use super::shared_tests::{leaf, open_tmpfs_file, setup, vma_at};
 use super::tests::VMA_TEST_LOCK;
 
 const SLOT: usize = crate::process::MAX_PROCESSES - 1;
 const PAGE: u64 = PAGE_SIZE as u64;
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 1 << 1;
-const PROT_EXEC: u64 = 1 << 2;
-const PROT_RWX: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
-const MAP_SHARED: u64 = 0x01;
-const MAP_PRIVATE: u64 = 0x02;
-const MAP_ANONYMOUS: u64 = 0x20;
+const PROT_READ: Protection = Protection::READ;
+const PROT_WRITE: Protection = Protection::WRITE;
+const PROT_EXEC: Protection = Protection::EXEC;
+const PROT_RWX: Protection = Protection::ALL;
+const MAP_SHARED: MapFlags = MapFlags::file_shared();
+const MAP_PRIVATE: MapFlags = MapFlags::file_private();
+const MAP_ANONYMOUS: MapFlags = MapFlags::ANONYMOUS;
+
+struct ExecMapPolicyGuard {
+    previous_core_policy: kernel_core::policy::WriteExecutePolicy,
+}
+
+impl ExecMapPolicyGuard {
+    fn allow_anon_private() -> Self {
+        fn policy(kind: VmaKind, shared: bool) -> bool {
+            kind == VmaKind::Anon && !shared
+        }
+        set_exec_map_policy(policy);
+        let previous_core_policy = kernel_core::policy::write_execute_policy();
+        kernel_core::policy::set_write_execute_policy(
+            kernel_core::policy::WriteExecutePolicy::AllowUser,
+        );
+        Self {
+            previous_core_policy,
+        }
+    }
+}
+
+impl Drop for ExecMapPolicyGuard {
+    fn drop(&mut self) {
+        clear_exec_map_policy();
+        kernel_core::policy::set_write_execute_policy(self.previous_core_policy);
+    }
+}
+
+#[test]
+fn neutral_default_rejects_all_write_execute_mappings() {
+    let _vma = VMA_TEST_LOCK.lock();
+    clear_exec_map_policy();
+    let mut table = VmaTable::new();
+    let anon = Vma::anon(0x1000, 0x2000, PROT_READ);
+    let file = Vma::file(0x3000, 0x4000, PROT_READ, (7, 42), 0x3000);
+    assert_eq!(table.insert(anon), Ok(()));
+    assert_eq!(table.insert(file), Ok(()));
+    assert_eq!(
+        table.protect_range(0x1000, 0x2000, PROT_RWX),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        table.protect_range(0x3000, 0x4000, PROT_RWX),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(table.get(0), Some(anon));
+    assert_eq!(table.get(1), Some(file));
+
+    let _vfs = crate::vfs::TEST_LOCK.lock();
+    let (root, _cleanup) = setup();
+    assert_eq!(
+        mmap_for_test(
+            SLOT,
+            root,
+            SLOT,
+            0,
+            PAGE,
+            PROT_RWX,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        ),
+        Err(KernelError::InvalidArgument)
+    );
+}
 
 #[test]
 fn vma_table_protect_allows_anonymous_wx_and_rejects_file_wx() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let mut table = VmaTable::new();
-    let anon = Vma::anon(0x1000, 0x2000, PROT_READ as u8);
-    let file = Vma::file(0x3000, 0x4000, PROT_READ as u8, (7, 42), 0x3000);
+    let anon = Vma::anon(0x1000, 0x2000, PROT_READ);
+    let file = Vma::file(0x3000, 0x4000, PROT_READ, (7, 42), 0x3000);
     assert_eq!(table.insert(anon), Ok(()));
     assert_eq!(table.insert(file), Ok(()));
 
     // Linux allows W+X on anonymous private mappings (libffi/ctypes/JITs).
-    assert_eq!(table.protect_range(0x1000, 0x2000, PROT_RWX as u8), Ok(()));
-    assert_eq!(
-        table.get(0),
-        Some(Vma::anon(0x1000, 0x2000, PROT_RWX as u8))
-    );
+    assert_eq!(table.protect_range(0x1000, 0x2000, PROT_RWX), Ok(()));
+    assert_eq!(table.get(0), Some(Vma::anon(0x1000, 0x2000, PROT_RWX)));
 
     // File-backed mappings stay W^X-enforced and keep their previous state.
     assert_eq!(
-        table.protect_range(0x3000, 0x4000, PROT_RWX as u8),
+        table.protect_range(0x3000, 0x4000, PROT_RWX),
         Err(KernelError::InvalidArgument)
     );
     assert_eq!(table.get(1), Some(file));
@@ -50,28 +115,31 @@ fn vma_table_protect_allows_anonymous_wx_and_rejects_file_wx() {
 
 #[test]
 fn vma_table_protect_rejects_mixed_anon_and_file_wx() {
+    let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let mut table = VmaTable::new();
-    assert_eq!(table.insert(Vma::anon(0x1000, 0x2000, 1)), Ok(()));
+    assert_eq!(table.insert(Vma::anon(0x1000, 0x2000, PROT_READ)), Ok(()));
     assert_eq!(
-        table.insert(Vma::file(0x2000, 0x3000, 1, (7, 42), 0x2000)),
+        table.insert(Vma::file(0x2000, 0x3000, PROT_READ, (7, 42), 0x2000)),
         Ok(())
     );
 
     assert_eq!(
-        table.protect_range(0x1000, 0x3000, PROT_RWX as u8),
+        table.protect_range(0x1000, 0x3000, PROT_RWX),
         Err(KernelError::InvalidArgument)
     );
     assert_eq!(table.len(), 2);
-    assert_eq!(table.get(0), Some(Vma::anon(0x1000, 0x2000, 1)));
+    assert_eq!(table.get(0), Some(Vma::anon(0x1000, 0x2000, PROT_READ)));
     assert_eq!(
         table.get(1),
-        Some(Vma::file(0x2000, 0x3000, 1, (7, 42), 0x2000))
+        Some(Vma::file(0x2000, 0x3000, PROT_READ, (7, 42), 0x2000))
     );
 }
 
 #[test]
 fn anonymous_private_rwx_faults_and_mprotects() {
     let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let _vfs = crate::vfs::TEST_LOCK.lock();
     let (root, _cleanup) = setup();
     let start = mmap_for_test(
@@ -88,7 +156,7 @@ fn anonymous_private_rwx_faults_and_mprotects() {
     .unwrap();
     let vma = vma_at(SLOT, start).expect("anonymous RWX VMA");
     assert_eq!(vma.kind, VmaKind::Anon);
-    assert_eq!(vma.prot as u64, PROT_RWX);
+    assert_eq!(vma.protection(), PROT_RWX);
     assert!(!vma.pinned && !vma.shared);
 
     // Demand paging materializes an executable writable page.
@@ -120,6 +188,7 @@ fn anonymous_private_rwx_faults_and_mprotects() {
 #[test]
 fn anonymous_prot_none_materializes_rwx() {
     let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let _vfs = crate::vfs::TEST_LOCK.lock();
     let (root, _cleanup) = setup();
     let start = mmap_for_test(
@@ -128,7 +197,7 @@ fn anonymous_prot_none_materializes_rwx() {
         SLOT,
         0,
         PAGE,
-        0,
+        Protection::NONE,
         MAP_PRIVATE | MAP_ANONYMOUS,
         -1,
         0,
@@ -150,6 +219,7 @@ fn anonymous_prot_none_materializes_rwx() {
 #[test]
 fn file_backed_rwx_is_rejected_by_mmap_and_mprotect() {
     let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let _vfs = crate::vfs::TEST_LOCK.lock();
     let (root, _cleanup) = setup();
     let (fd, _inode, _id) = open_tmpfs_file("wx_file", PAGE);
@@ -192,7 +262,7 @@ fn file_backed_rwx_is_rejected_by_mmap_and_mprotect() {
         Err(KernelError::InvalidArgument)
     );
     assert_eq!(
-        vma_at(SLOT, private).map(|vma| vma.prot as u64),
+        vma_at(SLOT, private).map(|vma| vma.protection()),
         Some(PROT_READ | PROT_WRITE)
     );
 
@@ -205,7 +275,7 @@ fn file_backed_rwx_is_rejected_by_mmap_and_mprotect() {
         Err(KernelError::InvalidArgument)
     );
     assert_eq!(
-        vma_at(SLOT, shared).map(|vma| vma.prot as u64),
+        vma_at(SLOT, shared).map(|vma| vma.protection()),
         Some(PROT_READ)
     );
 
@@ -216,6 +286,7 @@ fn file_backed_rwx_is_rejected_by_mmap_and_mprotect() {
 #[test]
 fn shared_anonymous_rwx_remains_rejected() {
     let _vma = VMA_TEST_LOCK.lock();
+    let _policy = ExecMapPolicyGuard::allow_anon_private();
     let _vfs = crate::vfs::TEST_LOCK.lock();
     let (root, _cleanup) = setup();
     assert_eq!(

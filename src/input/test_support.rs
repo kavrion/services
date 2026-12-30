@@ -11,8 +11,8 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_fs::char::Readiness;
 use kernel_gfx::input::{EventQueue, InputEvent, PushOutcome};
 
-use super::evdev::EvdevState;
-use super::{INPUT_WHO, INPUTS, Input, InputFile, InputInfo, PRESENT, TimestampClock};
+use super::model::DeviceState;
+use super::{INPUT_WHO, INPUTS, Input, InputDeviceInfo, InputFile, PRESENT, TimestampClock};
 
 /// Remove every installed input device and reset the presence flag.
 pub fn reset() {
@@ -21,12 +21,12 @@ pub fn reset() {
 }
 
 /// Install one fake device with default state.
-pub fn install_info(info: InputInfo) -> KernelResult<()> {
-    install_device(info, EvdevState::new())
+pub fn install_info(info: InputDeviceInfo) -> KernelResult<()> {
+    install_device(info, DeviceState::new())
 }
 
 /// Install one fake device with explicit state.
-pub fn install_device(info: InputInfo, state: EvdevState) -> KernelResult<()> {
+pub fn install_device(info: InputDeviceInfo, state: DeviceState) -> KernelResult<()> {
     let mut guard = INPUTS.lock();
     guard.push(Input {
         backend: None,
@@ -46,7 +46,7 @@ pub fn device_count() -> usize {
 }
 
 /// Mutate the metadata of one installed device.
-pub fn mutate_info(device: usize, f: impl FnOnce(&mut InputInfo)) -> KernelResult<()> {
+pub fn mutate_info(device: usize, f: impl FnOnce(&mut InputDeviceInfo)) -> KernelResult<()> {
     let mut guard = INPUTS.lock();
     let input = guard.get_mut(device).ok_or(KernelError::DeviceNotFound)?;
     f(&mut input.info);
@@ -54,7 +54,7 @@ pub fn mutate_info(device: usize, f: impl FnOnce(&mut InputInfo)) -> KernelResul
 }
 
 /// Mutate the live state of one installed device.
-pub fn mutate_state(device: usize, f: impl FnOnce(&mut EvdevState)) -> KernelResult<()> {
+pub fn mutate_state(device: usize, f: impl FnOnce(&mut DeviceState)) -> KernelResult<()> {
     let mut guard = INPUTS.lock();
     let input = guard.get_mut(device).ok_or(KernelError::DeviceNotFound)?;
     f(&mut input.state);

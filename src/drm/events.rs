@@ -1,8 +1,8 @@
 //! Per-open DRM event queue (flip completion, vblank and CRTC sequence).
 //!
-//! Events are stored in the neutral [`DrmEvent`] model. The `abi-linux`
-//! personality installs an [`DrmEventCodec`] that renders each event into the
-//! Linux 32-byte event record; without a codec `read()` is not supported.
+//! Events are stored in the neutral [`DrmEvent`] model. An ABI personality
+//! installs a [`DrmEventCodec`] that renders each event into its 32-byte wire
+//! record; without a codec `read()` is not supported.
 
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};

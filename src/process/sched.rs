@@ -1,14 +1,11 @@
-//! CFS-like scheduling hooks, timer preemption and syscall-exit switching.
+//! Fair scheduling hooks, timer preemption and syscall-exit switching.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::{
-    read_frame, read_frame_cs, set_kernel_stack, write_frame,
+use kernel_core::arch::{
+    PAGE_FAULT_VECTOR, TIMER_VECTOR, TaskFrame, monotonic_nanos, read_frame, read_frame_cs,
+    set_kernel_rsp0, set_kernel_stack, ticks, write_frame,
 };
-use kernel_core::arch::x86_64::timer;
-use kernel_core::arch::x86_64::tss;
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
 use kernel_core::console::Console;
 use kernel_core::fpu;
@@ -162,7 +159,7 @@ fn poll_input_throttled() -> bool {
     if crate::input::open_files() == 0 && !super::pending::any_console_read_waiters() {
         return false;
     }
-    let now = timer::ticks();
+    let now = ticks();
     let last = LAST_INPUT_POLL_TICK.load(Ordering::Relaxed);
     if last != 0 && now.wrapping_sub(last) < INPUT_POLL_TICKS {
         return false;
@@ -180,7 +177,7 @@ fn poll_console_throttled() -> bool {
     if !super::pending::any_console_read_waiters() {
         return false;
     }
-    let now = timer::ticks();
+    let now = ticks();
     let last = LAST_CONSOLE_POLL_TICK.load(Ordering::Relaxed);
     if last != 0 && now.wrapping_sub(last) < CONSOLE_POLL_TICKS {
         return false;
@@ -229,7 +226,7 @@ pub enum TimerDecision {
 /// context passes [`valid_user_context`]. Every stay path leaves the
 /// interrupted process `Running`; only a validated switch updates
 /// `table.current`.
-pub fn timer_select(table: &mut ProcessTable, saved: &InterruptFrame) -> TimerDecision {
+pub fn timer_select(table: &mut ProcessTable, saved: &TaskFrame) -> TimerDecision {
     let current = table.current;
     let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut()) else {
         return TimerDecision::Stay;
@@ -292,7 +289,7 @@ fn mark_running(table: &mut ProcessTable, index: usize) {
 fn activate_target(
     table: &mut ProcessTable,
     index: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     vector: Option<u64>,
 ) -> bool {
     let Some(target) = table.slots.get_mut(index).and_then(|slot| slot.as_mut()) else {
@@ -320,7 +317,7 @@ fn activate_target(
         return false;
     }
     kernel_core::cpu::write_fs_base(fs_base);
-    tss::set_rsp0(stack_top);
+    set_kernel_rsp0(stack_top);
     set_kernel_stack(stack_top);
     true
 }
@@ -388,7 +385,7 @@ fn close_slot_fds(dead: SlotSet) {
 ///
 /// The first [`PREEMPT_LOG_LIMIT`] switches of a boot log
 /// `kernel: preempt <n> from=<pid> to=<pid>`.
-pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+pub fn on_timer(frame: *mut TaskFrame) -> *mut TaskFrame {
     super::wait::drain_deferred_reap();
     super::exit::drain_deferred_fd_close();
     let Some(cs) = read_frame_cs(frame) else {
@@ -413,6 +410,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
     // scheduler then picks them. Both locks are released before the wake
     // helpers take PROCESSES.
     crate::net::poll();
+    crate::iommu::poll_faults();
     let _ = poll_input_throttled();
     let (expired, expired_count) = collect_expired_alarms();
 
@@ -505,7 +503,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
             .get(next)
             .and_then(|slot| slot.as_ref())
             .map_or(0, |process| process.pid);
-        if !activate_target(&mut table, next, frame, Some(timer::TIMER_VECTOR as u64)) {
+        if !activate_target(&mut table, next, frame, Some(TIMER_VECTOR as u64)) {
             drop(table);
             close_slot_fds(dead);
             halt_forever();
@@ -539,11 +537,7 @@ pub fn on_timer(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 /// faulting process becomes a zombie and the syscall-exit selector picks the
 /// next runnable task. The returned frame always belongs to a ring-3 context;
 /// if no process can resume the CPU halts.
-pub fn on_page_fault(
-    frame: *mut InterruptFrame,
-    address: u64,
-    error_code: u64,
-) -> *mut InterruptFrame {
+pub fn on_page_fault(frame: *mut TaskFrame, address: u64, error_code: u64) -> *mut TaskFrame {
     if frame.is_null() || !INIT_OK.load(Ordering::Acquire) {
         halt_forever();
     }
@@ -572,7 +566,7 @@ pub fn on_page_fault(
 /// Maps the architectural exception vector to the internal event a process
 /// sees and delivers it through the normal signal machinery instead of halting
 /// the kernel. Kernel-mode exceptions never reach this hook.
-pub fn on_user_exception(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+pub fn on_user_exception(frame: *mut TaskFrame) -> *mut TaskFrame {
     if frame.is_null() || !INIT_OK.load(Ordering::Acquire) {
         halt_forever();
     }
@@ -595,7 +589,7 @@ pub fn on_user_exception(frame: *mut InterruptFrame) -> *mut InterruptFrame {
 
 /// Deliver a synchronous user signal (page fault, trap, illegal instruction,
 /// ...) as the process's handler or default termination action.
-fn deliver_user_signal(frame: *mut InterruptFrame, signal: u64) -> *mut InterruptFrame {
+fn deliver_user_signal(frame: *mut TaskFrame, signal: u64) -> *mut TaskFrame {
     let mut table = PROCESSES.lock();
     let current = table.current;
     let bit = signals::signal_bit(signal);
@@ -645,7 +639,7 @@ fn deliver_user_signal(frame: *mut InterruptFrame, signal: u64) -> *mut Interrup
             // returned vector is 128 (syscall). The selector already restored
             // the target FPU state, so mark the frame as an exception.
             if let Some(mut next) = read_frame(result) {
-                next.vector = kernel_core::arch::x86_64::exceptions::PAGE_FAULT_VECTOR;
+                next.vector = PAGE_FAULT_VECTOR;
                 let _ = write_frame(result, &next);
             }
             result
@@ -704,7 +698,7 @@ pub fn note_preemption(from: u64, to: u64) {
 /// If a socket reader or poller is blocked, it also drains the NIC every tick
 /// while idling, because timer IRQs taken in ring 0 do not run the process
 /// hook. With neither a deadline nor network waiters the CPU halts.
-pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
+pub fn on_syscall_exit(frame: *mut TaskFrame) -> *mut TaskFrame {
     if frame.is_null() {
         halt_forever();
     }
@@ -840,7 +834,7 @@ pub fn on_syscall_exit(frame: *mut InterruptFrame) -> *mut InterruptFrame {
                 network,
                 network_active,
                 deadline,
-                timer::ticks(),
+                ticks(),
             );
             if let IdleAction::Wait(tick) = action {
                 wait_until(tick);

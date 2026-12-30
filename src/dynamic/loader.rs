@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags};
 use kernel_core::paging::{FrameSource, PageTableBuilder, PageTableMemory};
 use kernel_core::user_space::USER_HIGH_BASE;
@@ -189,7 +189,10 @@ fn load_image<M: PageTableMemory, F: FrameSource>(
                         .frames_mut()
                         .alloc_frame()
                         .ok_or(ElfError::NoMemory)?;
-                    zero_frame(frame);
+                    if zero_frame(frame).is_none() {
+                        builder.frames_mut().free_frame(frame);
+                        return Err(ElfError::NoMemory);
+                    }
                     pages
                         .entries
                         .insert(index, (page, ImagePage { frame, flags }));
@@ -359,7 +362,10 @@ pub(crate) fn map_stack_region<M: PageTableMemory, F: FrameSource>(
             .frames_mut()
             .alloc_frame()
             .ok_or(ElfError::NoMemory)?;
-        zero_frame(frame);
+        if zero_frame(frame).is_none() {
+            builder.frames_mut().free_frame(frame);
+            return Err(ElfError::NoMemory);
+        }
 
         let page_end = page.checked_add(PAGE).ok_or(ElfError::Overflow)?;
         let copy_start = core::cmp::max(page, stack.start);
@@ -391,12 +397,8 @@ pub(crate) fn map_stack_region<M: PageTableMemory, F: FrameSource>(
 }
 
 /// Zero a freshly allocated identity-mapped frame.
-fn zero_frame(frame: Frame) {
-    // SAFETY: the frame was just allocated from the identity-mapped frame
-    // allocator and is dedicated to this loader; no other reference exists.
-    unsafe {
-        core::ptr::write_bytes(frame.start().get() as *mut u8, 0, PAGE_SIZE);
-    }
+fn zero_frame(frame: Frame) -> Option<()> {
+    kernel_core::phys::zero_identity(frame.start().get(), PAGE_SIZE).ok()
 }
 
 /// Zero `len` bytes at `offset` inside an identity-mapped frame.
@@ -404,12 +406,14 @@ fn zero_frame_range(frame: Frame, offset: usize, len: usize) -> Option<()> {
     if offset.checked_add(len)? > PAGE_SIZE {
         return None;
     }
-    // SAFETY: the frame is identity-mapped, owned by this loader and the
-    // caller checked that the range stays inside the 4 KiB page.
-    unsafe {
-        core::ptr::write_bytes((frame.start().get() as *mut u8).add(offset), 0, len);
+    if len == 0 {
+        return Some(());
     }
-    Some(())
+    let phys = frame
+        .start()
+        .get()
+        .checked_add(u64::try_from(offset).ok()?)?;
+    kernel_core::phys::zero_identity(phys, len).ok()
 }
 
 /// Copy `data` into an identity-mapped frame at `offset`.
@@ -417,15 +421,12 @@ fn copy_into_frame(frame: Frame, offset: usize, data: &[u8]) -> Option<()> {
     if offset.checked_add(data.len())? > PAGE_SIZE {
         return None;
     }
-    // SAFETY: the frame is identity-mapped and owned by this loader, the
-    // destination range stays inside the page, and `data` is a kernel buffer
-    // disjoint from the freshly allocated frame. `copy` tolerates overlap.
-    unsafe {
-        core::ptr::copy(
-            data.as_ptr(),
-            (frame.start().get() as *mut u8).add(offset),
-            data.len(),
-        );
+    if data.is_empty() {
+        return Some(());
     }
-    Some(())
+    let phys = frame
+        .start()
+        .get()
+        .checked_add(u64::try_from(offset).ok()?)?;
+    kernel_core::phys::write_identity(phys, data).ok()
 }

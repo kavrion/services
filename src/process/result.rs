@@ -6,40 +6,35 @@
 //! into its own syscall result convention. Without an encoder the neutral value
 //! is written unchanged.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kavrion_abi::AbiId;
 use kernel_core::KernelResult;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::syscall::set_frame_result;
+use kernel_core::arch::{TaskFrame, set_frame_result};
+use kernel_core::sync::SpinLock;
 
 use super::table::ProcessTable;
 
 /// Translates a neutral result value for a personality into its raw frame value.
 pub type AbiResultEncoder = fn(AbiId, i64) -> i64;
 
-/// Registered result encoder; zero means the identity.
-static RESULT_ENCODER: AtomicUsize = AtomicUsize::new(0);
+/// Registered result encoder; `None` means the identity.
+static RESULT_ENCODER: SpinLock<Option<AbiResultEncoder>> = SpinLock::new(None);
 
 /// Install the result encoder used when blocked syscalls complete.
 ///
 /// Boot-time hook called once by the kernel composition; replacing the encoder
 /// updates subsequent completions.
 pub fn set_result_encoder(encoder: AbiResultEncoder) {
-    RESULT_ENCODER.store(encoder as usize, Ordering::Release);
+    *RESULT_ENCODER.lock() = Some(encoder);
 }
 
 /// Encode a neutral result value for `abi_id`.
 ///
 /// Returns `neutral` unchanged when no encoder is installed.
 pub fn encode_result(abi_id: AbiId, neutral: i64) -> i64 {
-    let raw = RESULT_ENCODER.load(Ordering::Acquire);
-    if raw == 0 {
+    let encoder = *RESULT_ENCODER.lock();
+    let Some(encoder) = encoder else {
         return neutral;
-    }
-    // SAFETY: only `set_result_encoder` writes this atomic and it always
-    // stores a function pointer with the `AbiResultEncoder` signature.
-    let encoder: AbiResultEncoder = unsafe { core::mem::transmute(raw) };
+    };
     encoder(abi_id, neutral)
 }
 
@@ -51,7 +46,7 @@ pub fn encode_result(abi_id: AbiId, neutral: i64) -> i64 {
 pub fn complete_slot_result(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     result: KernelResult<u64>,
 ) {
     let abi_id = table
@@ -69,8 +64,33 @@ pub fn complete_slot_result(
 pub fn complete_slot_value(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     value: i64,
 ) {
     complete_slot_result(table, slot, frame, Ok(value as u64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_result_encoder(_abi_id: AbiId, neutral: i64) -> i64 {
+        neutral + 100
+    }
+
+    #[test]
+    fn result_encoder_hooks_set_clear_and_fallback() {
+        let previous = *RESULT_ENCODER.lock();
+        *RESULT_ENCODER.lock() = None;
+
+        assert_eq!(encode_result(AbiId::NATIVE, 7), 7);
+
+        set_result_encoder(test_result_encoder);
+        assert_eq!(encode_result(AbiId::NATIVE, 7), 107);
+
+        *RESULT_ENCODER.lock() = None;
+        assert_eq!(encode_result(AbiId::NATIVE, 7), 7);
+
+        *RESULT_ENCODER.lock() = previous;
+    }
 }

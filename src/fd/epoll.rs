@@ -28,8 +28,9 @@ use super::poll::{fd_poll_state, special_poll_readiness};
 use super::readiness::{EpollOp, Interest, Readiness};
 use super::table::{FdObject, fd_insert, fd_object, fd_slot_token};
 
-/// Default maximum number of events returned by one epoll collection.
-pub const DEFAULT_EPOLL_LIMIT: usize = 1024;
+/// Neutral default maximum number of events returned by one epoll
+/// collection: unlimited until an ABI personality installs its own policy.
+pub const DEFAULT_EPOLL_LIMIT: usize = usize::MAX;
 
 static EPOLL_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_EPOLL_LIMIT);
 

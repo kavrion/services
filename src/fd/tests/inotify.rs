@@ -24,10 +24,39 @@ use crate::fd::{
 pub const SLOT: usize = 0;
 static TEST_DIRS: SpinLock<Vec<String>> = SpinLock::new(Vec::new());
 
+fn test_name_wire_len(name: Option<&str>) -> usize {
+    match name {
+        Some(name) => (name.len() + 1 + 3) & !3,
+        None => 0,
+    }
+}
+
+fn test_notify_size(event: &crate::fd::NotifyEvent<'_>) -> usize {
+    INOTIFY_EVENT_HEADER + test_name_wire_len(event.name)
+}
+
+fn test_notify_encode(event: &crate::fd::NotifyEvent<'_>, buffer: &mut [u8]) -> usize {
+    let length = test_notify_size(event);
+    buffer[..length].fill(0);
+    buffer[0..4].copy_from_slice(&event.wd.to_le_bytes());
+    buffer[4..8].copy_from_slice(&event.mask.to_le_bytes());
+    buffer[8..12].copy_from_slice(&event.cookie.to_le_bytes());
+    let name_length = test_name_wire_len(event.name);
+    buffer[12..16].copy_from_slice(&(name_length as u32).to_le_bytes());
+    if let Some(name) = event.name {
+        buffer[16..16 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    length
+}
+
+fn install_test_codec() {
+    crate::fd::set_notify_codec(test_notify_size, test_notify_encode);
+}
+
 pub fn setup() {
     crate::vfs::init().unwrap();
     fd_init(SLOT).unwrap();
-    crate::fd::install_test_codec();
+    install_test_codec();
 }
 
 fn remove_tree(path: &str) {
@@ -112,6 +141,58 @@ pub fn create_empty(path: &str) {
     let file =
         crate::vfs::open(path, OpenFlags::CREAT | OpenFlags::WRONLY, Mode::new(0o644)).unwrap();
     crate::vfs::close(file).unwrap();
+}
+
+#[test]
+fn production_inotify_source_has_no_linux_layout_fallback() {
+    let source = include_str!("../inotify.rs");
+    for needle in [
+        "NOTIFY_EVENT_HEADER",
+        "INOTIFY_EVENT_HEADER",
+        "name_wire_len",
+        "fallback_event_len",
+        "& !3",
+        "= 16",
+    ] {
+        assert!(
+            !source.contains(needle),
+            "production inotify source contains {needle}"
+        );
+    }
+}
+
+#[test]
+fn missing_codec_keeps_layout_neutral_and_fails_closed() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+    fd_init(SLOT).unwrap();
+    crate::fd::inotify::clear_notify_codec();
+    fresh_dir("/ino-nocodec");
+
+    let fd = fd_inotify_init(SLOT, true, false).unwrap();
+    let _wd = fd_inotify_add_watch(SLOT, fd, "/ino-nocodec", EVENT_SET).unwrap();
+    create_empty("/ino-nocodec/a");
+    let inotify = fd_inotify_object(SLOT, fd).unwrap();
+    assert_eq!(inotify.queued_bytes(), 0);
+    assert_eq!(crate::fd::inotify_min_record_size(), None);
+    assert_eq!(
+        fd_read(SLOT, fd, &mut [0u8; 128]).unwrap_err(),
+        KernelError::NotSupported
+    );
+    assert_eq!(
+        fd_read(SLOT, fd, &mut [0u8; 20]).unwrap_err(),
+        KernelError::NotSupported
+    );
+
+    install_test_codec();
+    let events = drain(fd);
+    assert!(
+        events
+            .iter()
+            .any(|(_, mask, _, name)| { *mask & CREATE != 0 && name.as_deref() == Some("a") })
+    );
+    fd_close(SLOT, fd).unwrap();
+    cleanup();
 }
 
 #[test]
@@ -535,4 +616,91 @@ fn notifications_are_noop_without_watches_and_resume_after_add() {
 
     fd_close(SLOT, fd).unwrap();
     cleanup();
+}
+
+#[test]
+fn watch_quota_is_bounded_and_reclaims_slots() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup();
+    fresh_dir("/ino-quota");
+    let limit = crate::fd::inotify::INOTIFY_MAX_WATCHES;
+    let fd = fd_inotify_init(SLOT, true, false).unwrap();
+    let mut first_wd = 0;
+    for index in 0..limit {
+        let path = alloc::format!("/ino-quota/f{index}");
+        create_empty(&path);
+        let wd = fd_inotify_add_watch(SLOT, fd, &path, EVENT_SET).unwrap();
+        if index == 0 {
+            first_wd = wd;
+        }
+    }
+    assert_eq!(
+        fd_inotify_add_watch(SLOT, fd, "/ino-quota/f0", MERGE | CREATE).unwrap(),
+        first_wd
+    );
+    create_empty("/ino-quota/overflow");
+    assert_eq!(
+        fd_inotify_add_watch(SLOT, fd, "/ino-quota/overflow", EVENT_SET).unwrap_err(),
+        KernelError::NoSpaceLeft
+    );
+    fd_inotify_rm_watch(SLOT, fd, first_wd).unwrap();
+    let wd = fd_inotify_add_watch(SLOT, fd, "/ino-quota/overflow", EVENT_SET).unwrap();
+    assert!(wd > 0);
+    fd_close(SLOT, fd).unwrap();
+    cleanup();
+}
+
+#[test]
+fn watch_resolution_enforces_current_credentials() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let _table = crate::process::test_support::TABLE_TEST_LOCK.lock();
+    use crate::process::test_support;
+    use crate::process::{CapabilitySets, Credentials};
+    use kernel_core::task::TaskState;
+
+    test_support::clear();
+    test_support::install(0, 100, TaskState::Running);
+    test_support::set_current(0);
+    test_support::set_credentials(0, Credentials::root());
+    setup();
+    fresh_dir("/ino-perm");
+    let secret = crate::vfs::open(
+        "/ino-perm/secret",
+        OpenFlags::CREAT | OpenFlags::WRONLY,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    crate::vfs::close(secret).unwrap();
+    create_empty("/ino-perm/public");
+    crate::vfs::mkdir("/ino-perm/locked", Mode::new(0o755)).unwrap();
+    create_empty("/ino-perm/locked/child");
+    crate::vfs::chmod("/ino-perm/locked", Mode::new(0o700)).unwrap();
+
+    let mut unprivileged = Credentials::root();
+    unprivileged.uid = 1000;
+    unprivileged.euid = 1000;
+    unprivileged.suid = 1000;
+    unprivileged.gid = 1000;
+    unprivileged.egid = 1000;
+    unprivileged.sgid = 1000;
+    unprivileged.fsuid = 1000;
+    unprivileged.fsgid = 1000;
+    unprivileged.caps = CapabilitySets::empty();
+    unprivileged.caps.bounding = CapabilitySets::ALL_KNOWN;
+    test_support::set_credentials(0, unprivileged);
+
+    let fd = fd_inotify_init(SLOT, true, false).unwrap();
+    assert_eq!(
+        fd_inotify_add_watch(SLOT, fd, "/ino-perm/secret", EVENT_SET).unwrap_err(),
+        KernelError::PermissionDenied
+    );
+    assert_eq!(
+        fd_inotify_add_watch(SLOT, fd, "/ino-perm/locked/child", EVENT_SET).unwrap_err(),
+        KernelError::PermissionDenied
+    );
+    fd_inotify_add_watch(SLOT, fd, "/ino-perm/public", EVENT_SET).unwrap();
+    fd_close(SLOT, fd).unwrap();
+    test_support::set_credentials(0, Credentials::root());
+    cleanup();
+    test_support::clear();
 }

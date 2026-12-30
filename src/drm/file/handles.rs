@@ -122,9 +122,6 @@ impl DrmFile {
 
     /// `GEM_FLINK`: publish this file's handle under a global name.
     pub fn gem_flink(&self, handle: u32) -> Result<u32, DrmError> {
-        if !self.is_master() {
-            return Err(DrmError::AccessDenied);
-        }
         let owned = self.owned.lock();
         if !owned.dumbs.contains(&handle) {
             return Err(DrmError::NotFound);

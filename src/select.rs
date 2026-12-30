@@ -5,11 +5,10 @@
 //! userspace descriptor-set and timeout layouts plus user bitmap copies live
 //! in the active ABI personality, which installs the completion writer hook.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kernel_core::arch::monotonic_nanos;
 use kernel_core::arch::x86_64::timer;
 use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
 use crate::fd::FD_MAX;
@@ -126,11 +125,11 @@ pub type SelectSets = (i64, FdSet, FdSet, FdSet);
 /// Completion hook that copies output bitmaps into user descriptor sets.
 pub type SelectWriteHook = fn(Frame, &SelectState, &FdSet, &FdSet, &FdSet) -> KernelResult<()>;
 
-static SELECT_WRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static SELECT_WRITE_HOOK: SpinLock<Option<SelectWriteHook>> = SpinLock::new(None);
 
 /// Install the userspace descriptor-set writer used by pending completion.
 pub fn set_select_write_hook(hook: SelectWriteHook) {
-    SELECT_WRITE_HOOK.store(hook as usize, Ordering::Release);
+    *SELECT_WRITE_HOOK.lock() = Some(hook);
 }
 
 /// Saved `select` request kept while the caller is blocked.
@@ -190,13 +189,10 @@ impl SelectState {
         write_out: &FdSet,
         except_out: &FdSet,
     ) -> KernelResult<()> {
-        let raw = SELECT_WRITE_HOOK.load(Ordering::Acquire);
-        if raw == 0 {
+        let hook = *SELECT_WRITE_HOOK.lock();
+        let Some(hook) = hook else {
             return Err(KernelError::NotSupported);
-        }
-        // SAFETY: only `set_select_write_hook` writes this atomic and it always
-        // stores a function pointer with the `SelectWriteHook` signature.
-        let hook: SelectWriteHook = unsafe { core::mem::transmute(raw) };
+        };
         hook(root, self, read_out, write_out, except_out)
     }
 }
@@ -218,6 +214,56 @@ pub fn deadline_from_nanos(nanos: u128) -> (bool, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static SELECT_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_select_write_hook(
+        _root: Frame,
+        _state: &SelectState,
+        _read: &FdSet,
+        _write: &FdSet,
+        _except: &FdSet,
+    ) -> KernelResult<()> {
+        SELECT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[test]
+    fn select_write_hook_set_clear_and_fallback() {
+        let previous = *SELECT_WRITE_HOOK.lock();
+        *SELECT_WRITE_HOOK.lock() = None;
+        let state = SelectState::new(
+            0,
+            FdSet::empty(),
+            FdSet::empty(),
+            FdSet::empty(),
+            0,
+            0,
+            0,
+            None,
+        );
+        let empty = FdSet::empty();
+        assert_eq!(
+            state.write_sets_for(Frame::default(), &empty, &empty, &empty),
+            Err(KernelError::NotSupported)
+        );
+
+        set_select_write_hook(test_select_write_hook);
+        assert_eq!(
+            state.write_sets_for(Frame::default(), &empty, &empty, &empty),
+            Ok(())
+        );
+        assert_eq!(SELECT_HOOK_CALLS.load(Ordering::Relaxed), 1);
+
+        *SELECT_WRITE_HOOK.lock() = None;
+        assert_eq!(
+            state.write_sets_for(Frame::default(), &empty, &empty, &empty),
+            Err(KernelError::NotSupported)
+        );
+        assert_eq!(SELECT_HOOK_CALLS.load(Ordering::Relaxed), 1);
+        *SELECT_WRITE_HOOK.lock() = previous;
+    }
 
     #[test]
     fn deadline_from_nanos_marks_zero_as_immediate() {

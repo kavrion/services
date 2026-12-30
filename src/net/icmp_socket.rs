@@ -6,12 +6,10 @@
 //! `Pending::NetRead`, connected-peer filtering and the stored socket option
 //! options.
 //!
-//! Unprivileged datagram ping sockets are allowed for groups inside the
-//! kernel's `ping_group_range`. The range defaults to `0..=2^31-1`, matching
-//! the value Arch's systemd `50-default.conf` writes to
-//! `/proc/sys/net/ipv4/ping_group_range`. The procfs sysctl updates the range
-//! through [`ping_group_range`] and [`set_ping_group_range`]; Linux uses
-//! `low > high` to deny every group.
+//! Unprivileged datagram ping socket permission is delegated to an installed
+//! [`DgramPingPolicyHook`]. Without a hook only callers holding `NET_RAW` are
+//! allowed, so a native personality never silently grants the compatibility
+//! policy. Raw ICMP sockets always require `NET_RAW`.
 
 use kavrion_abi::caps::NET_RAW;
 use kernel_core::sync::SpinLock;
@@ -25,55 +23,31 @@ use super::{
     icmp_recv, is_up, local_ip, send_icmp_with_arp_retry,
 };
 
-/// Largest GID accepted by `net.ipv4.ping_group_range` (positive `gid_t`).
-pub const PING_GROUP_RANGE_MAX: u32 = 0x7fff_ffff;
-/// Default `net.ipv4.ping_group_range` (the Arch/systemd default).
-pub const PING_GROUP_RANGE: (u32, u32) = (0, PING_GROUP_RANGE_MAX);
+/// Neutral permission hook for unprivileged datagram ICMP sockets.
+pub type DgramPingPolicyHook = fn(&crate::process::Credentials) -> bool;
 
-static PING_GROUP_RANGE_STATE: SpinLock<(u32, u32)> = SpinLock::new(PING_GROUP_RANGE);
-#[cfg(any(test, feature = "test-support"))]
-pub static RANGE_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+static DGRAM_PING_POLICY_HOOK: SpinLock<Option<DgramPingPolicyHook>> = SpinLock::new(None);
 
-/// Current `net.ipv4.ping_group_range`.
-pub fn ping_group_range() -> (u32, u32) {
-    *PING_GROUP_RANGE_STATE.lock()
+/// Install the datagram ping permission policy hook.
+pub fn set_dgram_ping_policy_hook(hook: DgramPingPolicyHook) {
+    *DGRAM_PING_POLICY_HOOK.lock() = Some(hook);
 }
 
-/// Replace `net.ipv4.ping_group_range`.
+/// Remove the datagram ping permission policy hook.
+pub fn clear_dgram_ping_policy_hook() {
+    *DGRAM_PING_POLICY_HOOK.lock() = None;
+}
+
+/// Whether the caller may open an unprivileged datagram ping socket.
 ///
-/// Both endpoints must be in `0..=0x7fffffff`; `low > high` is valid and
-/// disables unprivileged ping sockets, matching Linux.
-pub fn set_ping_group_range(low: u32, high: u32) -> KernelResult<()> {
-    if low > PING_GROUP_RANGE_MAX || high > PING_GROUP_RANGE_MAX {
-        return Err(KernelError::InvalidArgument);
-    }
-    *PING_GROUP_RANGE_STATE.lock() = (low, high);
-    Ok(())
-}
-
-/// Whether `gid` (effective or supplementary) falls in `low..=high`.
-pub fn ping_group_in_range(egid: u32, groups: &[u32], low: u32, high: u32) -> bool {
-    if low > high {
-        return false;
-    }
-    groups_in_range(
-        core::iter::once(egid).chain(groups.iter().copied()),
-        low,
-        high,
-    )
-}
-
-fn groups_in_range(groups: impl Iterator<Item = u32>, low: u32, high: u32) -> bool {
-    groups.into_iter().any(|gid| (low..=high).contains(&gid))
-}
-
-/// Linux ping-socket permission: `NET_RAW` or a group in range.
+/// Delegates to the installed policy hook; without one only `NET_RAW` callers
+/// are allowed.
 pub fn ping_dgram_allowed(creds: &crate::process::Credentials) -> bool {
-    if creds.has_cap_effective(NET_RAW) {
-        return true;
+    let hook = *DGRAM_PING_POLICY_HOOK.lock();
+    match hook {
+        Some(hook) => hook(creds),
+        None => creds.has_cap_effective(NET_RAW),
     }
-    let (low, high) = ping_group_range();
-    ping_group_in_range(creds.egid, creds.groups(), low, high)
 }
 
 /// Raw ICMP sockets require `NET_RAW`.
@@ -319,6 +293,8 @@ mod tests {
     use crate::process::Credentials;
     use kavrion_abi::caps::NET_RAW;
 
+    static POLICY_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
     fn creds_without_caps(egid: u32, groups: &[u32]) -> Credentials {
         let mut creds = Credentials::root();
         creds.uid = 1000;
@@ -332,54 +308,33 @@ mod tests {
         creds
     }
 
-    #[test]
-    fn group_range_covers_effective_and_supplementary_groups() {
-        assert!(ping_group_in_range(1000, &[], 0, 0x7fff_ffff));
-        assert!(!ping_group_in_range(1000, &[5, 6], 2000, 3000));
-        assert!(ping_group_in_range(1000, &[2500], 2000, 3000));
-        assert!(!ping_group_in_range(0, &[], 1, 0));
-        assert!(ping_group_in_range(1000, &[], 1000, 1000));
+    fn group_member_policy(creds: &Credentials) -> bool {
+        creds.has_cap_effective(NET_RAW) || creds.egid == 2500 || creds.groups().contains(&2500)
     }
 
     #[test]
-    fn dgram_allows_range_members_or_cap_net_raw() {
-        let _guard = RANGE_TEST_LOCK.lock();
-        let member = creds_without_caps(1000, &[10, 20]);
-        assert!(ping_dgram_allowed(&member));
+    fn dgram_policy_hook_controls_permission_with_neutral_fallback() {
+        let _guard = POLICY_TEST_LOCK.lock();
+        clear_dgram_ping_policy_hook();
+
+        let member = creds_without_caps(2500, &[]);
+        assert!(!ping_dgram_allowed(&member));
         assert!(!raw_icmp_allowed(&member));
 
         let mut privileged = creds_without_caps(1000, &[]);
         privileged.caps.effective = 1u64 << NET_RAW;
         assert!(ping_dgram_allowed(&privileged));
         assert!(raw_icmp_allowed(&privileged));
-    }
 
-    #[test]
-    fn ping_group_range_update_controls_dgram_permission() {
-        let _guard = RANGE_TEST_LOCK.lock();
-        let previous = ping_group_range();
-        let member = creds_without_caps(1000, &[]);
+        set_dgram_ping_policy_hook(group_member_policy);
         assert!(ping_dgram_allowed(&member));
+        assert!(ping_dgram_allowed(&creds_without_caps(1000, &[2500])));
+        assert!(!ping_dgram_allowed(&creds_without_caps(1000, &[])));
+        assert!(ping_dgram_allowed(&privileged));
+        assert!(!raw_icmp_allowed(&member));
 
-        set_ping_group_range(2000, 3000).unwrap();
-        assert_eq!(ping_group_range(), (2000, 3000));
+        clear_dgram_ping_policy_hook();
         assert!(!ping_dgram_allowed(&member));
-        assert!(ping_dgram_allowed(&creds_without_caps(2500, &[])));
-
-        set_ping_group_range(1000, 1000).unwrap();
-        assert!(ping_dgram_allowed(&member));
-        assert!(!ping_dgram_allowed(&creds_without_caps(1001, &[])));
-
-        // Linux uses low > high to deny every group.
-        set_ping_group_range(1, 0).unwrap();
-        assert!(!ping_dgram_allowed(&member));
-        assert!(!ping_dgram_allowed(&creds_without_caps(0, &[])));
-
-        assert_eq!(
-            set_ping_group_range(0, PING_GROUP_RANGE_MAX + 1),
-            Err(KernelError::InvalidArgument)
-        );
-        set_ping_group_range(previous.0, previous.1).unwrap();
     }
 
     #[test]

@@ -48,6 +48,8 @@ const MAX_ECAM_BUSES: u8 = 16;
 pub struct PlatformInfo {
     pub dmar_bases: [u64; MAX_DMAR_UNITS],
     pub dmar_count: usize,
+    pub dmar_rmrr: usize,
+    pub dmar_atsr: usize,
     pub s5_sleep_type: Option<u8>,
     pub pm1a_control: u32,
     pub pm1b_control: u32,
@@ -137,9 +139,7 @@ pub fn probe(rsdp_addr: u64) -> Option<AcpiInfo> {
 
 /// Read and validate the RSDP image at `rsdp_addr`.
 fn read_rsdp(rsdp_addr: u64, console: &KernelConsole) -> Option<(&'static [u8], Rsdp)> {
-    // SAFETY: the RSDP address comes from the UEFI configuration table and the
-    // first 20 bytes are the ACPI 1.0 structure.
-    let Some(first) = (unsafe { phys_slice(rsdp_addr, driver::RSDP_V1_SIZE) }) else {
+    let Some(first) = phys_slice(rsdp_addr, driver::RSDP_V1_SIZE) else {
         console.write_str("kernel: acpi invalid\n");
         return None;
     };
@@ -148,8 +148,11 @@ fn read_rsdp(rsdp_addr: u64, console: &KernelConsole) -> Option<(&'static [u8], 
     } else {
         driver::RSDP_V1_SIZE
     };
-    // SAFETY: same firmware-owned ACPI region; `length` is 20 or 36.
-    let Some(bytes) = (unsafe { phys_slice(rsdp_addr, length) }) else {
+    if length > MAX_ACPI_TABLE {
+        console.write_str("kernel: acpi invalid\n");
+        return None;
+    }
+    let Some(bytes) = phys_slice(rsdp_addr, length) else {
         console.write_str("kernel: acpi invalid\n");
         return None;
     };
@@ -293,13 +296,20 @@ fn build_platform(tables: &AcpiTables<'_>, console: &KernelConsole) -> PlatformI
 
     let mut dmar_bases = [0u64; MAX_DMAR_UNITS];
     let mut dmar_count = 0;
+    let mut dmar_rmrr = 0;
+    let mut dmar_atsr = 0;
     if let Some(dmar) = tables.dmar {
         for unit in dmar.units() {
-            if let DmarUnit::Drhd(drhd) = unit
-                && dmar_count < MAX_DMAR_UNITS
-            {
-                dmar_bases[dmar_count] = drhd.register_base;
-                dmar_count += 1;
+            match unit {
+                DmarUnit::Drhd(drhd) => {
+                    if dmar_count < MAX_DMAR_UNITS {
+                        dmar_bases[dmar_count] = drhd.register_base;
+                        dmar_count += 1;
+                    }
+                }
+                DmarUnit::Rmrr(_) => dmar_rmrr += 1,
+                DmarUnit::Atsr(_) => dmar_atsr += 1,
+                _ => {}
             }
         }
     }
@@ -323,6 +333,8 @@ fn build_platform(tables: &AcpiTables<'_>, console: &KernelConsole) -> PlatformI
     PlatformInfo {
         dmar_bases,
         dmar_count,
+        dmar_rmrr,
+        dmar_atsr,
         s5_sleep_type,
         pm1a_control,
         pm1b_control,
@@ -530,16 +542,13 @@ fn open_pci_access() -> PciAccess {
 
 /// Read and checksum-validate the ACPI table at `addr`.
 fn read_table(addr: u64) -> Option<(&'static [u8], TableHeader)> {
-    // SAFETY: ACPI table addresses are firmware-reserved and identity-mapped.
-    let header_bytes = unsafe { phys_slice(addr, driver::TABLE_HEADER_SIZE) }?;
+    let header_bytes = phys_slice(addr, driver::TABLE_HEADER_SIZE)?;
     let header = TableHeader::decode(header_bytes).ok()?;
     let length = header.length as usize;
     if !(driver::TABLE_HEADER_SIZE..=MAX_ACPI_TABLE).contains(&length) {
         return None;
     }
-    // SAFETY: same firmware-owned table; the length was read from its header
-    // and bounded by MAX_ACPI_TABLE.
-    let table = unsafe { phys_slice(addr, length) }?;
+    let table = phys_slice(addr, length)?;
     if !driver::checksum_ok(table) {
         return None;
     }
@@ -548,12 +557,9 @@ fn read_table(addr: u64) -> Option<(&'static [u8], TableHeader)> {
 
 /// Borrow a firmware-owned, identity-mapped physical range.
 ///
-/// # Safety
-/// `addr..addr+len` must be firmware-reserved, identity-mapped memory that
-/// stays valid for the whole kernel lifetime.
-pub unsafe fn phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
-    if addr == 0 || len == 0 || addr > u64::MAX - len as u64 {
-        return None;
-    }
-    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+/// ACPI callers bound table images with [`MAX_ACPI_TABLE`]. The core helper
+/// rejects a zero address, a zero length and 64-bit overflow before forming
+/// the read-only slice.
+pub fn phys_slice(addr: u64, len: usize) -> Option<&'static [u8]> {
+    kernel_core::phys::slice_identity(addr, len).ok()
 }

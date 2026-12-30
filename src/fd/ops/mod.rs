@@ -4,23 +4,28 @@
 //! - [`open`] contains `fd_open`, `fd_dir_path` and the `flock` target helpers;
 //! - [`file`] contains memfd allocation, truncation, fallocate and seals;
 //! - [`io`] contains read/write/pread/pwrite/lseek and the page-cache path;
-//! - [`meta`] contains getdents, fstat, flags, readiness and filesystem class.
+//! - [`meta`] contains neutral directory iteration, fstat, flags, readiness and filesystem class.
 
 mod file;
 mod io;
 mod meta;
 mod open;
 
-pub use file::{fd_add_seals, fd_fallocate, fd_get_seals, fd_memfd_alloc, fd_truncate};
+pub use file::{
+    fd_add_seals, fd_add_seals_set, fd_fallocate, fd_get_seals, fd_get_seals_set, fd_memfd_alloc,
+    fd_truncate,
+};
 pub use io::{LARGE_READ_BYPASS, fd_lseek, fd_pread, fd_pwrite, fd_read, fd_write};
 pub use meta::is_devfs_console_file;
 pub use meta::{
-    FdFsClass, fd_access, fd_console_readable, fd_fs_class, fd_get_cloexec, fd_getdents,
-    fd_getdents_classic, fd_inode, fd_is_console, fd_is_nonblock, fd_is_tty, fd_pipe_read,
-    fd_pipe_write, fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
+    FdFsClass, fd_access, fd_console_readable, fd_fs_class, fd_get_cloexec, fd_inode,
+    fd_is_console, fd_is_nonblock, fd_is_tty, fd_next_dir_entry, fd_pipe_read, fd_pipe_write,
+    fd_pty_nonblock, fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags,
 };
 pub use open::parse_proc_fd_path;
-pub use open::{fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path};
+pub use open::{
+    fd_dir_path, fd_flock_target, fd_flock_unlock, fd_open, fd_recorded_path, fd_reopen,
+};
 
 use alloc::boxed::Box;
 use alloc::string::String;

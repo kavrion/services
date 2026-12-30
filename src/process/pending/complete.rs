@@ -7,10 +7,9 @@
 
 use alloc::sync::Arc;
 
-use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::timer;
+use kernel_core::arch::{TaskFrame, monotonic_nanos, ticks};
 use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
@@ -23,6 +22,50 @@ use crate::process::complete_slot_result;
 use crate::process::signal::{pending_deliverable, restore_wait_sigmask_locked, send_signal_in};
 use crate::process::table::ProcessTable;
 
+/// Neutral peer address returned by a completed blocking accept/recvfrom.
+pub enum PendingPeerAddress<'a> {
+    /// Local-socket peer address, if named.
+    Unix(Option<&'a kernel_net::unix::UnixAddr>),
+    /// IPv4 peer address and port.
+    Inet(crate::net::Ipv4Addr, u16),
+}
+
+/// ABI hook that serializes a peer address into the caller's user buffers.
+pub type PendingAddressWriter =
+    fn(root: Frame, addr: u64, addrlen_ptr: u64, peer: PendingPeerAddress<'_>) -> KernelResult<()>;
+
+static PENDING_ADDRESS_WRITER: SpinLock<Option<PendingAddressWriter>> = SpinLock::new(None);
+
+/// Install the ABI address writer used by blocked socket completion.
+pub fn set_pending_address_writer(writer: PendingAddressWriter) {
+    *PENDING_ADDRESS_WRITER.lock() = Some(writer);
+}
+
+/// Remove the ABI address writer.
+pub fn clear_pending_address_writer() {
+    *PENDING_ADDRESS_WRITER.lock() = None;
+}
+
+/// Whether an ABI pending-address writer is installed.
+pub fn pending_address_writer_registered() -> bool {
+    PENDING_ADDRESS_WRITER.lock().is_some()
+}
+
+fn write_pending_address(
+    root: Frame,
+    addr: u64,
+    addrlen_ptr: u64,
+    peer: PendingPeerAddress<'_>,
+) -> KernelResult<()> {
+    if addr == 0 {
+        return Ok(());
+    }
+    match *PENDING_ADDRESS_WRITER.lock() {
+        Some(writer) => writer(root, addr, addrlen_ptr, peer),
+        None => Err(KernelError::NotSupported),
+    }
+}
+
 /// Finish the pending operation of `slot` against the live user frame.
 ///
 /// The caller must hold the process table and must already have activated the
@@ -32,7 +75,7 @@ use crate::process::table::ProcessTable;
 pub fn complete_pending(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
 ) -> PendingOutcome {
     let Some(pending) = take_pending(slot) else {
         return PendingOutcome::Ready;
@@ -161,7 +204,7 @@ pub fn complete_pending(
 fn complete_console_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     ptr: u64,
     len: u64,
 ) -> PendingOutcome {
@@ -180,14 +223,19 @@ fn complete_console_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match crate::console_io::console_try_read(buffer) {
+    let outcome = crate::console_io::console_try_read(buffer.as_mut_slice());
+    match outcome {
         crate::console_io::ConsoleReadOutcome::Read(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -221,7 +269,7 @@ fn complete_console_read(
 fn complete_msg_recv(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     args: (i32, u64, u64, i64, crate::sysvipc::MessageReceiveFlags),
 ) -> PendingOutcome {
     let (queue, msgp, msgsz, selector, flags) = args;
@@ -264,7 +312,7 @@ fn complete_msg_recv(
 fn complete_semop(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     set: i32,
     ops: &[crate::sysvipc::SemaphoreOp],
 ) -> PendingOutcome {
@@ -301,7 +349,7 @@ fn complete_semop(
 fn complete_flock(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     key: kernel_fs::vfs::CacheId,
     owner: u64,
     exclusive: bool,
@@ -334,7 +382,7 @@ fn complete_flock(
 fn complete_record_lock(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     key: kernel_fs::vfs::CacheId,
     owner: u64,
     pid: i32,
@@ -373,7 +421,7 @@ fn complete_record_lock(
 fn complete_vfork(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     child: u64,
     released: bool,
 ) -> PendingOutcome {
@@ -396,7 +444,7 @@ fn complete_vfork(
 fn complete_futex(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     deadline_ns: Option<u64>,
     woken: bool,
 ) -> PendingOutcome {
@@ -423,7 +471,7 @@ fn complete_futex(
 fn complete_pipe_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     end: &crate::fd::PipeReadEnd,
     ptr: u64,
     len: u64,
@@ -451,14 +499,20 @@ fn complete_pipe_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
 
-    match end.read_without_wake(buffer) {
+    let result = end.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             if read > 0 {
                 super::wake_pipe_waiters_locked(
                     table,
@@ -492,7 +546,7 @@ fn complete_pipe_read(
 fn complete_pipe_write(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     end: &crate::fd::PipeWriteEnd,
     ptr: u64,
     len: u64,
@@ -524,7 +578,7 @@ fn complete_pipe_write(
         return PendingOutcome::Ready;
     };
 
-    match end.write_without_wake(bytes) {
+    match end.write_without_wake(bytes.as_slice()) {
         Ok(written) => {
             if written > 0 {
                 super::wake_pipe_waiters_locked(
@@ -565,7 +619,7 @@ fn complete_pipe_write(
 fn complete_eventfd_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     eventfd: &Arc<Eventfd>,
     ptr: u64,
     len: u64,
@@ -591,14 +645,20 @@ fn complete_eventfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
 
-    match eventfd.read_without_wake(buffer) {
+    let result = eventfd.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             // Draining the counter can make the descriptor writable again.
             super::wake_eventfd_waiters_locked(table, eventfd);
             complete_slot_result(table, slot, frame, Ok(read as u64));
@@ -627,7 +687,7 @@ fn complete_eventfd_read(
 fn complete_signalfd_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     signalfd: &crate::fd::Signalfd,
     ptr: u64,
     len: u64,
@@ -657,7 +717,7 @@ fn complete_signalfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
@@ -670,7 +730,11 @@ fn complete_signalfd_read(
             let queued = crate::fd::take_queued_siginfo(slot, signal);
             let event = crate::fd::signalfd_event(signal, queued);
             if crate::fd::encode_signalfd_event(&event, &mut buffer[..size]) {
-                complete_slot_result(table, slot, frame, Ok(size as u64));
+                if let Err(error) = buffer.commit() {
+                    complete_slot_result(table, slot, frame, Err(error));
+                } else {
+                    complete_slot_result(table, slot, frame, Ok(size as u64));
+                }
             } else {
                 complete_slot_result(table, slot, frame, Err(KernelError::InvalidArgument));
             }
@@ -694,7 +758,7 @@ fn complete_signalfd_read(
 fn complete_inotify_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     inotify: &Arc<Inotify>,
     ptr: u64,
     len: u64,
@@ -724,14 +788,19 @@ fn complete_inotify_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match inotify.read(buffer) {
+    let result = inotify.read(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -757,7 +826,7 @@ fn complete_inotify_read(
 fn complete_timerfd_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     timerfd: &Arc<crate::fd::Timerfd>,
     ptr: u64,
     len: u64,
@@ -782,14 +851,19 @@ fn complete_timerfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match timerfd.read_without_wake(buffer) {
+    let result = timerfd.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -815,7 +889,7 @@ fn complete_timerfd_read(
 fn complete_pty_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     pair: &Arc<PtyPair>,
     side: PtySide,
     ptr: u64,
@@ -841,17 +915,22 @@ fn complete_pty_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
     let result = match side {
-        PtySide::Master => pair.read_master(buffer),
-        PtySide::Slave => pair.read_slave(buffer),
+        PtySide::Master => pair.read_master(buffer.as_mut_slice()),
+        PtySide::Slave => pair.read_slave(buffer.as_mut_slice()),
     };
     match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             complete_slot_result(table, slot, frame, Ok(read as u64));
             set_slot_state(table, slot, TaskState::Running);
             super::wake_pty_waiters_locked(table, pair);
@@ -873,7 +952,7 @@ fn complete_pty_read(
 fn complete_pty_write(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     pair: &Arc<PtyPair>,
     side: PtySide,
     ptr: u64,
@@ -905,8 +984,8 @@ fn complete_pty_write(
         return PendingOutcome::Ready;
     };
     let result = match side {
-        PtySide::Master => pair.write_master(bytes),
-        PtySide::Slave => pair.write_slave(bytes),
+        PtySide::Master => pair.write_master(bytes.as_slice()),
+        PtySide::Slave => pair.write_slave(bytes.as_slice()),
     };
     match result {
         Ok(written) => {
@@ -937,7 +1016,7 @@ fn complete_pty_write(
 fn complete_net_read(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     socket: &Arc<crate::net::NetSocket>,
     ptr: u64,
     len: u64,
@@ -959,22 +1038,31 @@ fn complete_net_read(
         return PendingOutcome::Ready;
     };
     let mut empty = [];
-    let buffer: &mut [u8] = if len == 0 {
-        &mut empty
+    let mut user_buffer = if len == 0 {
+        None
     } else {
         let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
             complete_slot_result(table, slot, frame, Err(KernelError::Fault));
             set_slot_state(table, slot, TaskState::Running);
             return PendingOutcome::Ready;
         };
-        buffer
+        Some(buffer)
+    };
+    let buffer: &mut [u8] = match user_buffer.as_mut() {
+        Some(buffer) => buffer.as_mut_slice(),
+        None => &mut empty,
     };
 
     let received = match from {
         Some((addr, addrlen_ptr)) => match socket.recv_from(buffer) {
             Ok(Some((src, src_port, read))) => {
-                if store_sockaddr_for(root, addr, addrlen_ptr, src, src_port).is_err() {
-                    complete_slot_result(table, slot, frame, Err(KernelError::Fault));
+                if let Err(error) = write_pending_address(
+                    root,
+                    addr,
+                    addrlen_ptr,
+                    PendingPeerAddress::Inet(src, src_port),
+                ) {
+                    complete_slot_result(table, slot, frame, Err(error));
                     set_slot_state(table, slot, TaskState::Running);
                     return PendingOutcome::Ready;
                 }
@@ -1003,6 +1091,13 @@ fn complete_net_read(
             }
         },
     };
+    if let Some(buffer) = user_buffer
+        && let Err(error) = buffer.commit()
+    {
+        complete_slot_result(table, slot, frame, Err(error));
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
     complete_slot_result(table, slot, frame, Ok(received as u64));
     set_slot_state(table, slot, TaskState::Running);
     PendingOutcome::Ready
@@ -1017,7 +1112,7 @@ fn complete_net_read(
 fn complete_net_accept(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     socket: &Arc<crate::net::NetSocket>,
     out: (u64, u64),
     cloexec: bool,
@@ -1038,16 +1133,24 @@ fn complete_net_accept(
     match socket.accept(nonblock) {
         Ok(Some(accepted)) => {
             let stored = match &accepted {
-                crate::net::AcceptedSocket::Unix(unix) => {
-                    store_unix_sockaddr_for(root, addr, addrlen_ptr, unix.peer_addr().as_ref())
-                }
+                crate::net::AcceptedSocket::Unix(unix) => write_pending_address(
+                    root,
+                    addr,
+                    addrlen_ptr,
+                    PendingPeerAddress::Unix(unix.peer_addr().as_ref()),
+                ),
                 crate::net::AcceptedSocket::Tcp(_) => {
                     let Some((ip, port)) = accepted.peer_addr() else {
                         complete_slot_result(table, slot, frame, Err(KernelError::InvalidArgument));
                         set_slot_state(table, slot, TaskState::Running);
                         return PendingOutcome::Ready;
                     };
-                    store_sockaddr_for(root, addr, addrlen_ptr, ip, port)
+                    write_pending_address(
+                        root,
+                        addr,
+                        addrlen_ptr,
+                        PendingPeerAddress::Inet(ip, port),
+                    )
                 }
             };
             if let Err(errno) = stored {
@@ -1085,94 +1188,15 @@ fn complete_net_accept(
     }
 }
 
-/// Write a `sockaddr_un` and its truncated length for a completed `accept`.
-///
-/// Completion runs with the target address space active but `PROCESSES` held,
-/// so every user range is validated against `root` explicitly. A null `addr`
-/// suppresses the peer address; `addrlen_ptr` must name a writable length.
-fn store_unix_sockaddr_for(
-    root: Frame,
-    addr: u64,
-    addrlen_ptr: u64,
-    name: Option<&kernel_net::unix::UnixAddr>,
-) -> KernelResult<()> {
-    use kernel_net::unix;
-    if addr == 0 {
-        return Ok(());
-    }
-    if addrlen_ptr == 0 {
-        return Err(KernelError::Fault);
-    }
-    let capacity = {
-        let Some(bytes) = crate::user_mem::user_slice_mut_for(root, addrlen_ptr, 4) else {
-            return Err(KernelError::Fault);
-        };
-        let mut raw = [0u8; 4];
-        raw.copy_from_slice(bytes);
-        u32::from_ne_bytes(raw) as usize
-    };
-    if capacity < 2 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let capacity = capacity.min(unix::SOCKADDR_UN_LEN);
-    let (bytes, length) = unix::encode_addr(name);
-    let written = length.min(capacity);
-    if written == 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, addr, written) else {
-        return Err(KernelError::Fault);
-    };
-    buffer.copy_from_slice(&bytes[..written]);
-    let Some(length) = crate::user_mem::user_slice_mut_for(root, addrlen_ptr, 4) else {
-        return Err(KernelError::Fault);
-    };
-    length.copy_from_slice(&(written as u32).to_ne_bytes());
-    Ok(())
-}
-
-/// Write a `sockaddr_in` and its length for a completed `recvfrom`.
-///
-/// The syscall validated both pointers before blocking; user pages can still
-/// be unmapped, so the completion revalidates and reports `EFAULT` instead of
-/// trusting the earlier check.
-fn store_sockaddr_for(
-    root: Frame,
-    addr: u64,
-    addrlen_ptr: u64,
-    ip: crate::net::Ipv4Addr,
-    port: u16,
-) -> KernelResult<()> {
-    if addr == 0 {
-        return Ok(());
-    }
-    let mut bytes = [0u8; 16];
-    bytes[0..2].copy_from_slice(&2u16.to_ne_bytes());
-    bytes[2..4].copy_from_slice(&port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&ip.octets());
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, addr, bytes.len()) else {
-        return Err(KernelError::Fault);
-    };
-    buffer.copy_from_slice(&bytes);
-    if addrlen_ptr == 0 {
-        return Err(KernelError::Fault);
-    }
-    let Some(length) = crate::user_mem::user_slice_mut_for(root, addrlen_ptr, 4) else {
-        return Err(KernelError::Fault);
-    };
-    length.copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
-    Ok(())
-}
-
 /// Retry a blocked `poll` in the target address space.
 ///
-/// Readiness wins over an expired deadline, matching Linux: data that arrived
-/// while the task was being scheduled is still reported. With no ready
-/// descriptor an expired deadline returns 0, otherwise the task blocks again.
+/// Readiness wins over an expired deadline: data that arrived while the task
+/// was being scheduled is still reported. With no ready descriptor an expired
+/// deadline returns 0, otherwise the task blocks again.
 fn complete_poll(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     fds_ptr: u64,
     nfds: u64,
     deadline: Option<u64>,
@@ -1224,7 +1248,7 @@ fn complete_poll(
 fn complete_epoll(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     state: &Arc<EpollState>,
     events_ptr: u64,
     maxevents: u64,
@@ -1274,7 +1298,7 @@ fn complete_epoll(
 fn complete_select(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     state: &Arc<crate::select::SelectState>,
 ) -> PendingOutcome {
     if pending_deliverable(table, slot) {
@@ -1320,7 +1344,7 @@ fn complete_select(
 
 /// True when the tick deadline has been reached.
 fn deadline_expired(deadline: Option<u64>) -> bool {
-    deadline.is_some_and(|deadline| timer::ticks() >= deadline)
+    deadline.is_some_and(|deadline| ticks() >= deadline)
 }
 
 /// Queue the broken-pipe event for the process that owns `slot`.
@@ -1338,5 +1362,76 @@ fn raise_broken_pipe(table: &mut ProcessTable, slot: usize) {
 fn set_slot_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
     if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         process.state = state;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    fn capture(
+        _root: Frame,
+        addr: u64,
+        addrlen_ptr: u64,
+        peer: PendingPeerAddress<'_>,
+    ) -> KernelResult<()> {
+        assert_eq!(addr, 0x1000);
+        assert_eq!(addrlen_ptr, 0x2000);
+        match peer {
+            PendingPeerAddress::Inet(ip, port) => {
+                assert_eq!(ip.octets(), [127, 0, 0, 1]);
+                assert_eq!(port, 8080);
+            }
+            PendingPeerAddress::Unix(name) => {
+                assert!(matches!(name, Some(kernel_net::unix::UnixAddr::Path(_))));
+            }
+        }
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_address_writer_is_neutral_and_hook_driven() {
+        let _guard = crate::process::PENDING_TEST_LOCK.lock();
+        clear_pending_address_writer();
+        assert!(!pending_address_writer_registered());
+        let root = Frame::default();
+        assert_eq!(
+            write_pending_address(
+                root,
+                0,
+                0,
+                PendingPeerAddress::Inet(crate::net::Ipv4Addr::new(127, 0, 0, 1), 8080),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            write_pending_address(
+                root,
+                0x1000,
+                0x2000,
+                PendingPeerAddress::Inet(crate::net::Ipv4Addr::new(127, 0, 0, 1), 8080),
+            ),
+            Err(KernelError::NotSupported)
+        );
+
+        set_pending_address_writer(capture);
+        assert!(pending_address_writer_registered());
+        let before = CALLS.load(Ordering::Relaxed);
+        assert_eq!(
+            write_pending_address(
+                root,
+                0x1000,
+                0x2000,
+                PendingPeerAddress::Inet(crate::net::Ipv4Addr::new(127, 0, 0, 1), 8080),
+            ),
+            Ok(())
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), before + 1);
+        clear_pending_address_writer();
+        assert!(!pending_address_writer_registered());
     }
 }

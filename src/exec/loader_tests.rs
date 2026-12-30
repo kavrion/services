@@ -15,7 +15,7 @@ use crate::user::{
     USER_HIGH_STACK_BOTTOM, USER_HIGH_STACK_SIZE, USER_HIGH_STACK_TOP, USER_STACK_BOTTOM,
 };
 use alloc::string::String;
-use kernel_core::arch::x86_64::syscall::USER_BASE;
+use kernel_core::arch::USER_BASE;
 use kernel_core::user_space::USER_HIGH_BASE;
 use kernel_libs::elf::{EHDR_SIZE, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD};
 
@@ -429,4 +429,93 @@ fn auxv_input_keeps_interpreter_base() {
     assert_eq!(values.phdr, plan.phdr);
     assert_eq!(values.entry, plan.entry);
     assert_eq!(values.phnum, plan.phnum);
+}
+
+#[test]
+fn main_image_aslr_slide_stays_in_low_window() {
+    let image = static_pie_image();
+    let info = parsed_image(&image).expect("info");
+    let base = dynamic::plan_main_image_aslr(&info, 0).expect("base plan");
+    let slid = dynamic::plan_main_image_aslr(&info, 1).expect("slid plan");
+    assert_eq!(base.bias, USER_BASE);
+    assert_eq!(slid.bias, base.bias + 4096);
+    assert_eq!(slid.entry, base.entry + 4096);
+    assert_eq!(slid.phdr, base.phdr + 4096);
+    assert_eq!(slid.brk, base.brk + 4096);
+    assert!(!slid.high);
+    let high_entropy = dynamic::plan_main_image_aslr(&info, u64::MAX).expect("high entropy plan");
+    assert!(high_entropy.bias >= USER_BASE);
+    assert!(high_entropy.brk <= crate::user::USER_LOW_DYN_LIMIT);
+    assert_eq!(high_entropy.brk % 4096, 0);
+}
+
+#[test]
+fn high_main_aslr_slide_stays_in_high_window() {
+    let image = build_image(
+        ET_DYN,
+        0x1000,
+        &[Segment {
+            kind: PT_LOAD,
+            flags: PF_R | PF_X,
+            offset: 0,
+            vaddr: 0,
+            filesz: 0x1000,
+            memsz: 6 * 1024 * 1024,
+        }],
+        0x1000,
+    );
+    let info = parsed_image(&image).expect("info");
+    let base = dynamic::plan_main_image_aslr(&info, 0).expect("base plan");
+    let slid = dynamic::plan_main_image_aslr(&info, 5).expect("slid plan");
+    assert!(base.high && slid.high);
+    assert_eq!(slid.bias, base.bias + 5 * 4096);
+    assert_eq!(slid.entry, base.entry + 5 * 4096);
+    assert_eq!(slid.brk, USER_BASE);
+    assert!(slid.entry >= USER_HIGH_MAIN_BASE && slid.entry < USER_HIGH_MAIN_LIMIT);
+    assert!(slid.bias >= USER_HIGH_MAIN_BASE);
+}
+
+#[test]
+fn interpreter_aslr_slide_stays_in_window() {
+    let image = build_image(
+        ET_DYN,
+        0x1000,
+        &[segment(PT_LOAD, PF_R | PF_X, 0, 0x1000, 0x100)],
+        0x1000,
+    );
+    let info = parsed_image(&image).expect("info");
+    let base = dynamic::plan_interp_image_aslr(&info, 0).expect("base plan");
+    let slid = dynamic::plan_interp_image_aslr(&info, 1).expect("slid plan");
+    assert_eq!(slid.bias, base.bias + 4096);
+    assert_eq!(slid.entry, base.entry + 4096);
+    assert!(slid.bias <= USER_HIGH_BASE);
+    assert!(slid.entry >= USER_HIGH_BASE && slid.entry < USER_HIGH_INTERP_LIMIT);
+}
+
+#[test]
+fn dynamic_stack_top_can_be_randomized_within_reserve() {
+    let image = static_pie_image();
+    let info = parsed_image(&image).expect("info");
+    let plan = dynamic::plan_main_image(&info).expect("plan");
+    let values = auxv_for(&plan, None);
+    let argv = [String::from("prog")];
+    let envp = [String::from("PATH=/usr/bin")];
+    let base =
+        dynamic::build_stack(&argv, &envp, "/bin/prog", &values, &[0x22; 16]).expect("base stack");
+    let top = USER_HIGH_STACK_TOP - 17 * 4096;
+    let slid = dynamic::build_stack_with_top(&argv, &envp, "/bin/prog", &values, &[0x22; 16], top)
+        .expect("slid stack");
+    assert_eq!(slid.start, base.start - 17 * 4096);
+    assert!(slid.start >= USER_HIGH_STACK_BOTTOM);
+    assert!(
+        dynamic::build_stack_with_top(
+            &argv,
+            &envp,
+            "/bin/prog",
+            &values,
+            &[0x22; 16],
+            USER_HIGH_STACK_BOTTOM - 4096,
+        )
+        .is_err()
+    );
 }

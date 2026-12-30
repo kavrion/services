@@ -1,7 +1,7 @@
 //! Polling PS/2 (i8042) keyboard and mouse backend.
 //!
 //! One shared controller state demultiplexes keyboard and auxiliary bytes into
-//! separate decoded event queues consumed by the keyboard and pointer evdev
+//! separate decoded event queues consumed by the keyboard and pointer input
 //! devices. The controller is polled from [`crate::input::poll`]; no IRQ
 //! handler is required.
 
@@ -12,8 +12,7 @@ use kernel_core::sync::SpinLock;
 use kernel_drivers::X86PortIo;
 use kernel_drivers::i8042::{I8042, Ps2Keyboard, Ps2Mouse};
 
-use super::EVENT_BITS_BYTES;
-use super::evdev::{InputInfo, KEY_BITS_BYTES};
+use super::model::{CapabilityBitmap, InputDeviceInfo};
 use kernel_gfx::input::{EventType, InputEvent, button, rel};
 
 /// Decoded event role of one published PS/2 device.
@@ -63,7 +62,7 @@ impl Ps2Shared {
     }
 }
 
-/// One PS/2 evdev device sharing the i8042 controller with its peer.
+/// One PS/2 input device sharing the i8042 controller with its peer.
 pub struct Ps2Input {
     shared: Arc<SpinLock<Ps2Shared>>,
     role: Ps2Role,
@@ -84,7 +83,7 @@ impl Ps2Input {
 ///
 /// Returns the backend metadata for each detected port. A missing controller
 /// or both ports failing returns `NotFound`.
-pub fn probe() -> kernel_core::KernelResult<Vec<(Ps2Input, InputInfo)>> {
+pub fn probe() -> kernel_core::KernelResult<Vec<(Ps2Input, InputDeviceInfo)>> {
     let mut controller = I8042::new(X86PortIo);
     let info = controller
         .initialize()
@@ -127,11 +126,10 @@ pub fn probe() -> kernel_core::KernelResult<Vec<(Ps2Input, InputInfo)>> {
     Ok(devices)
 }
 
-fn key_bitmap(info: &mut InputInfo) {
-    let mut keys = [0u8; KEY_BITS_BYTES];
+fn key_bitmap(info: &mut InputDeviceInfo) {
+    let mut keys = Vec::new();
     kernel_drivers::xhci::fill_key_bitmap(&mut keys);
-    info.key_bits[..KEY_BITS_BYTES].copy_from_slice(&keys);
-    info.key_bits_len = KEY_BITS_BYTES;
+    info.key_bits = CapabilityBitmap::from_bytes(keys);
 }
 
 fn ids(
@@ -148,37 +146,27 @@ fn ids(
     }
 }
 
-fn keyboard_info() -> InputInfo {
-    let mut info = InputInfo::new();
+fn keyboard_info() -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"AT Translated Set 2 keyboard");
     info.set_phys(b"isa0060/serio0/input0");
     key_bitmap(&mut info);
     info.ids = ids(0x11, 0x0001, 0x0001, 0xab83);
     info.rebuild_ev_bits();
-    info.ev_bits_len = EVENT_BITS_BYTES;
     info
 }
 
-fn mouse_info() -> InputInfo {
-    let mut info = InputInfo::new();
+fn mouse_info() -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"PS/2 Generic Mouse");
     info.set_phys(b"isa0060/serio1/input0");
     for code in [button::LEFT, button::RIGHT, button::MIDDLE] {
-        let index = usize::from(code / 8);
-        if let Some(byte) = info.key_bits.get_mut(index) {
-            *byte |= 1 << (code % 8);
-        }
+        info.key_bits.set(code);
     }
-    info.key_bits_len = KEY_BITS_BYTES;
     for code in [rel::X, rel::Y, rel::WHEEL] {
-        let index = usize::from(code / 8);
-        if let Some(byte) = info.rel_bits.get_mut(index) {
-            *byte |= 1 << (code % 8);
-        }
+        info.rel_bits.set(code);
     }
-    info.rel_bits_len = 8;
     info.ids = ids(0x11, 0x0002, 0x0001, 0x0000);
     info.rebuild_ev_bits();
-    info.ev_bits_len = EVENT_BITS_BYTES;
     info
 }

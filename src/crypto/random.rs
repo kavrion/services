@@ -25,15 +25,26 @@ pub fn seed_from_hardware() -> bool {
 
 /// 16 bytes for the ELF `AT_RANDOM` auxiliary vector entry.
 ///
-/// Falls back to the uncredited DRBG stream only when no entropy credit is
-/// available yet; in normal boot the hardware/virtio/boot seeding happens
-/// before the first `execve`.
+/// Prefers blocking DRBG output once full entropy credit (`READY_BITS`) is
+/// available. Otherwise it falls back to the insecure DRBG stream, which still
+/// comes from whatever weak or hardware entropy has been mixed (early boot
+/// metadata precedes the first image load), without marking the DRBG ready or
+/// claiming full unpredictability.
 pub fn at_random() -> [u8; 16] {
     let mut bytes = [0u8; 16];
     if !fill_random(&mut bytes) {
         fill_random_insecure(&mut bytes);
     }
     bytes
+}
+
+/// Generate a random `u64` for ASLR offsets.
+pub fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    if !fill_random(&mut bytes) {
+        fill_random_insecure(&mut bytes);
+    }
+    u64::from_le_bytes(bytes)
 }
 
 /// Generate a random version-4 UUID in network byte order.

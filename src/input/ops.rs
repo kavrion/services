@@ -1,17 +1,15 @@
 //! Neutral input device operations, event codec and ABI ioctl hooks.
 //!
-//! The Linux evdev ioctl surface and event/abs wire layouts live in the
-//! `abi-linux` personality. It installs an [`InputEventCodec`] for
-//! `read`/`write` and an [`InputIoctlHook`] for `ioctl`, then drives the typed
-//! [`InputDeviceOps`] methods exposed by the service layer.
+//! The ABI personality owns its ioctl surface and event/abs wire layouts. It
+//! installs an [`InputEventCodec`] for `read`/`write` and an [`InputIoctlHook`]
+//! for `ioctl`, then drives the typed [`InputDeviceOps`] methods exposed by
+//! the service layer.
 
 use kernel_core::KernelResult;
 use kernel_core::sync::SpinLock;
 use kernel_gfx::input::InputEvent;
 
-use super::evdev::{
-    AbsInfo, InputInfo, KEY_BITS_BYTES, LED_BITS_BYTES, SND_BITS_BYTES, SW_BITS_BYTES,
-};
+use super::model::{AxisInfo, CapabilityBitmap, InputDeviceInfo};
 
 /// Timestamp clock selected for an open input descriptor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,7 +58,7 @@ pub(crate) fn event_codec() -> Option<InputEventCodec> {
 /// them to `errno` values at the syscall boundary.
 pub trait InputDeviceOps: Send + Sync {
     /// Snapshot of the device metadata (ids, strings and capability bitmaps).
-    fn info(&self) -> KernelResult<InputInfo>;
+    fn info(&self) -> KernelResult<InputDeviceInfo>;
 
     /// Timestamp clock selected for this open file.
     fn clock(&self) -> TimestampClock;
@@ -69,22 +67,22 @@ pub trait InputDeviceOps: Send + Sync {
     fn set_clock(&self, clock: TimestampClock) -> KernelResult<()>;
 
     /// Current pressed-key/button bitmap.
-    fn key_state(&self) -> KernelResult<[u8; KEY_BITS_BYTES]>;
+    fn key_state(&self) -> KernelResult<CapabilityBitmap>;
 
     /// Current LED bitmap.
-    fn led_state(&self) -> KernelResult<[u8; LED_BITS_BYTES]>;
+    fn led_state(&self) -> KernelResult<CapabilityBitmap>;
 
     /// Current sound bitmap.
-    fn snd_state(&self) -> KernelResult<[u8; SND_BITS_BYTES]>;
+    fn snd_state(&self) -> KernelResult<CapabilityBitmap>;
 
     /// Current switch bitmap.
-    fn sw_state(&self) -> KernelResult<[u8; SW_BITS_BYTES]>;
+    fn sw_state(&self) -> KernelResult<CapabilityBitmap>;
 
     /// Absolute axis information for `axis`.
-    fn abs_info(&self, axis: usize) -> KernelResult<AbsInfo>;
+    fn abs_info(&self, axis: usize) -> KernelResult<AxisInfo>;
 
     /// Update absolute axis information for `axis`.
-    fn set_abs_info(&self, axis: usize, info: AbsInfo) -> KernelResult<()>;
+    fn set_abs_info(&self, axis: usize, info: AxisInfo) -> KernelResult<()>;
 
     /// Current software key-repeat delay and period in milliseconds.
     fn repeat(&self) -> KernelResult<(u32, u32)>;

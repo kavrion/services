@@ -24,12 +24,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kernel_core::arch::x86_64::syscall::{current_frame, reset_frame_for_exec};
+use kernel_core::arch::{current_frame, reset_frame_for_exec};
 use kernel_core::mem::PAGE_SIZE;
 use kernel_core::paging::{IdentityPageMemory, PageTableBuilder};
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::mount::MountFlags;
+use kernel_fs::vfs::{FileType, Inode};
 use kernel_libs::cpio::CpioArchive;
 use kernel_libs::elf::ElfError;
 
@@ -43,7 +44,7 @@ mod file;
 pub mod image;
 pub mod stack;
 
-use file::{read_interpreter, read_vfs_executable};
+use file::{load_vfs_executable, read_interpreter};
 pub use image::set_image_format_hook;
 pub use stack::set_auxv_profile_hook;
 
@@ -143,9 +144,14 @@ fn execve_with_meta_depth(
     // mounts contain the same files, and the cpio loader is the established
     // path for every early fixture.
     let vfs_image = if fs_root.as_str() != "/" {
-        match read_vfs_executable(path) {
+        match load_vfs_executable(path) {
             Ok(image) => Some(image),
-            Err(KernelError::NoMemory) => return Err(KernelError::NoMemory),
+            Err(
+                error @ (KernelError::NoMemory
+                | KernelError::PermissionDenied
+                | KernelError::SymlinkLoop
+                | KernelError::NameTooLong),
+            ) => return Err(error),
             Err(_) => None,
         }
     } else {
@@ -160,8 +166,9 @@ fn execve_with_meta_depth(
     } else {
         None
     };
-    let vfs_selected = vfs_image.as_deref().is_some_and(|data| !data.is_empty());
-    let data = select_executable_image(vfs_image.as_deref(), cpio_image)?;
+    let vfs_data = vfs_image.as_ref().map(|image| image.data.as_slice());
+    let vfs_selected = vfs_data.is_some_and(|data| !data.is_empty());
+    let data = select_executable_image(vfs_data, cpio_image)?;
     if let Some((interpreter_global, new_argv)) =
         script_invocation(data, path, fs_root.as_str(), argv, depth)?
     {
@@ -169,7 +176,8 @@ fn execve_with_meta_depth(
         return execve_with_meta_depth(&interpreter_global, &new_argv, envp, next_depth);
     }
     let credential_source = if vfs_selected {
-        load_exec_image(path)?
+        let executable = vfs_image.as_ref().ok_or(KernelError::NotFound)?;
+        exec_image_from_inode(executable.inode().as_ref(), path)?
     } else {
         ExecImage::default()
     };
@@ -183,8 +191,19 @@ fn execve_with_meta_depth(
         Some(path) => Some(load_interpreter(path)?),
         None => None,
     };
+    let interpreter = match interpreter {
+        Some((image, info, _)) => {
+            let plan = dynamic::plan_interp_image_aslr(&info, crate::crypto::random::random_u64())
+                .ok_or_else(enoexec)?;
+            Some((image, info, plan))
+        }
+        None => None,
+    };
     let main_plan = if needs_bias_loader(&main_info, interpreter.is_some()) {
-        Some(dynamic::plan_main_image(&main_info).ok_or_else(enoexec)?)
+        Some(
+            dynamic::plan_main_image_aslr(&main_info, crate::crypto::random::random_u64())
+                .ok_or_else(enoexec)?,
+        )
     } else {
         None
     };
@@ -192,14 +211,28 @@ fn execve_with_meta_depth(
         Some(plan) => {
             let auxv = auxv_for(plan, interpreter.as_ref().map(|(_, _, plan)| plan));
             // Validate the size before allocating the stack buffer.
-            dynamic::stack_size(argv, envp, path).ok_or(KernelError::ArgumentListTooLong)?;
+            let stack_size =
+                dynamic::stack_size(argv, envp, path).ok_or(KernelError::ArgumentListTooLong)?;
+            let free = user::USER_HIGH_STACK_SIZE
+                .checked_sub(stack_size)
+                .ok_or(KernelError::ArgumentListTooLong)?;
+            let pages = (free / PAGE_SIZE as u64).min(1024);
+            let slide_pages = if pages == 0 {
+                0
+            } else {
+                crate::crypto::random::random_u64() % (pages + 1)
+            };
+            let stack_top = user::USER_HIGH_STACK_TOP - slide_pages * PAGE_SIZE as u64;
             let random = crate::crypto::random::at_random();
-            Some(dynamic::build_stack(argv, envp, path, &auxv, &random)?)
+            Some(dynamic::build_stack_with_top(
+                argv, envp, path, &auxv, &random, stack_top,
+            )?)
         }
         None => None,
     };
 
     // Report an oversized static argv/envp before cloning the address space.
+    // The static stack reserve includes its 16-byte AT_RANDOM area.
     if high_stack.is_none() {
         match user::initial_stack_size(argv, envp) {
             Some(size) if size <= user::USER_STACK_SIZE => {}
@@ -313,11 +346,10 @@ fn execve_with_meta_depth(
     Ok(credential_source)
 }
 
-/// Collect neutral privilege and setuid/setgid metadata of the VFS executable.
-pub fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
-    let inode = crate::vfs::inode_at(path)?;
+/// Collect neutral privilege and setuid/setgid metadata from an opened inode.
+fn exec_image_from_inode(inode: &dyn Inode, path: &str) -> KernelResult<ExecImage> {
     let mode = inode.mode().get();
-    let file_privilege = read_file_privilege(inode.as_ref(), Some(path))?;
+    let file_privilege = read_file_privilege(inode, Some(path))?;
     Ok(ExecImage {
         file_privilege,
         setuid: mode & 0o4000 != 0,
@@ -326,6 +358,37 @@ pub fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
         gid: inode.gid(),
         nosuid: crate::vfs::mount_nosuid_for_path(path),
     })
+}
+
+/// Collect neutral privilege and setuid/setgid metadata of the VFS executable.
+pub fn load_exec_image(path: &str) -> KernelResult<ExecImage> {
+    let inode = crate::vfs::inode_at(path)?;
+    exec_image_from_inode(inode.as_ref(), path)
+}
+
+/// Inspect the VFS executable metadata from one opened inode.
+///
+/// This follows the same selection and execute-permission rules as `execve`:
+/// a usable candidate is a regular non-empty file whose opened inode passes
+/// the execute check. Missing, empty or non-regular candidates return
+/// `Ok(None)` so callers keep the initramfs fallback; permission, symlink and
+/// path errors propagate.
+pub fn inspect_vfs_executable(path: &str) -> KernelResult<Option<ExecImage>> {
+    let file = match crate::vfs::permissions::open_executable(path) {
+        Ok(file) => file,
+        Err(
+            error @ (KernelError::PermissionDenied
+            | KernelError::SymlinkLoop
+            | KernelError::NameTooLong
+            | KernelError::NoMemory),
+        ) => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let inode = file.inode_ref();
+    if inode.file_type() != FileType::File || inode.size() == 0 {
+        return Ok(None);
+    }
+    exec_image_from_inode(inode.as_ref(), path).map(Some)
 }
 
 /// Whether an image needs the bias-aware loader instead of the fixed low

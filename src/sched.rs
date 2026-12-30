@@ -1,45 +1,86 @@
-//! Fair scheduling policy helpers (CFS-like virtual runtime).
+//! Fair scheduling policy helpers (virtual-runtime fair scheduler).
 //!
 //! The policy is a virtual-runtime fair scheduler without EEVDF deadlines yet.
-//! Every task carries a weight derived from its nice value, and each tick it
-//! runs it accumulates virtual runtime proportional to
-//! `NICE_0_LOAD / weight`. Selection picks the `Runnable` task with the
-//! smallest `(vruntime, index)` pair; ties therefore stay stable and the
-//! caller decides whether choosing the current task again is worth a switch.
+//! Every task carries a neutral scheduler weight, and each tick it runs it
+//! accumulates virtual runtime proportional to `DEFAULT_WEIGHT / weight`.
+//! Selection picks the `Runnable` task with the smallest `(vruntime, index)`
+//! pair; ties therefore stay stable and the caller decides whether choosing
+//! the current task again is worth a switch.
+//!
+//! Priorities are expressed as neutral KNA-1 levels in
+//! `0..PRIORITY_LEVELS` (`PRIORITY_LEVELS = 40`, levels `0..=39`) where level
+//! 0 is the heaviest (largest CPU share) and the default level is
+//! `DEFAULT_PRIORITY_LEVEL = 20`. The default neutral weight is
+//! `DEFAULT_WEIGHT = 1024`; the default mapping adds 64 per level below the
+//! default and subtracts 32 per level above it, clamping levels `>= 40` to
+//! 39 (weights `2304` at level 0, `1024` at level 20 and `416` at level 39).
+//! This is the KNA-1 neutral scheduler policy; an ABI personality may install
+//! a different mapping through [`set_priority_weight_hook`] without leaking
+//! its wire priority scale (for example the Linux CFS table owned by
+//! `abi-linux`) into the service layer.
 //!
 //! The runqueue itself lives in `process`; this module is pure so the formulas
 //! and the selection order are unit-tested on the host.
 
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 
-/// Weight of a nice-0 task in the scheduler's internal fixed-point scale.
+/// Default scheduler weight in the scheduler's internal fixed-point scale.
 ///
 /// This is a neutral scheduling-policy constant, not an ABI value.
-pub const NICE_0_LOAD: u32 = 1024;
+pub const DEFAULT_WEIGHT: u32 = 1024;
 
-/// Scheduler-internal weight table for nice -20..=19, in nice order.
-///
-/// These weights are the fair-scheduler policy chosen by this kernel; they are
-/// deliberately kept in the policy layer instead of the ABI contract and do
-/// not promise compatibility with any external scheduler table.
-const NICE_TO_WEIGHT: [u32; 40] = [
-    88761, 71755, 56483, 46273, 36291, // -20 .. -16
-    29154, 23254, 18705, 14949, 11916, // -15 .. -11
-    9548, 7620, 6100, 4904, 3906, // -10 .. -6
-    3121, 2501, 1991, 1586, 1277, // -5 .. -1
-    1024, 820, 655, 526, 423, // 0 .. 4
-    335, 272, 215, 172, 137, // 5 .. 9
-    110, 87, 70, 56, 45, // 10 .. 14
-    36, 29, 23, 18, 15, // 15 .. 19
-];
+/// Number of neutral scheduler priority levels.
+pub const PRIORITY_LEVELS: u8 = 40;
 
-/// Scheduling weight of `nice`, clamped to -20..=19.
+/// Neutral priority level with the default scheduler weight.
+pub const DEFAULT_PRIORITY_LEVEL: u8 = 20;
+
+/// Hook mapping a neutral priority level to a scheduler weight.
 ///
-/// Lower nice values get a larger weight, so they accumulate virtual runtime
-/// more slowly and receive a larger share of the CPU.
-pub fn weight_for_nice(nice: i8) -> u32 {
-    let index = nice.clamp(-20, 19) + 20;
-    NICE_TO_WEIGHT[index as usize]
+/// Levels above `PRIORITY_LEVELS - 1` may be clamped by the hook or by the
+/// default policy; lower levels must yield larger weights.
+pub type PriorityWeightHook = fn(u8) -> u32;
+
+static PRIORITY_WEIGHT_HOOK: SpinLock<Option<PriorityWeightHook>> = SpinLock::new(None);
+
+/// Install the scheduler weight mapping for neutral priority levels.
+pub fn set_priority_weight_hook(hook: PriorityWeightHook) {
+    *PRIORITY_WEIGHT_HOOK.lock() = Some(hook);
+}
+
+/// Remove the installed scheduler weight mapping and restore the default one.
+pub fn clear_priority_weight_hook() {
+    *PRIORITY_WEIGHT_HOOK.lock() = None;
+}
+
+/// Default neutral weight mapping for `priority`.
+///
+/// The policy is local to this scheduler: each level below the default adds a
+/// fixed quantum and each level above subtracts one, so weights decrease
+/// monotonically with the priority level and stay positive across the scale.
+pub const fn default_weight_for_priority(priority: u8) -> u32 {
+    let level = if priority >= PRIORITY_LEVELS {
+        PRIORITY_LEVELS - 1
+    } else {
+        priority
+    };
+    if level <= DEFAULT_PRIORITY_LEVEL {
+        DEFAULT_WEIGHT + (DEFAULT_PRIORITY_LEVEL - level) as u32 * 64
+    } else {
+        DEFAULT_WEIGHT - (level - DEFAULT_PRIORITY_LEVEL) as u32 * 32
+    }
+}
+
+/// Scheduling weight of neutral priority `priority`.
+///
+/// Uses the installed ABI hook when present, otherwise the neutral default
+/// mapping.
+pub fn weight_for_priority(priority: u8) -> u32 {
+    match *PRIORITY_WEIGHT_HOOK.lock() {
+        Some(hook) => hook(priority),
+        None => default_weight_for_priority(priority),
+    }
 }
 
 /// Virtual runtime charged for `ticks` at `weight`.
@@ -51,7 +92,7 @@ pub fn vruntime_delta(ticks: u64, weight: u32) -> u64 {
     if ticks == 0 {
         return 0;
     }
-    let numerator = ticks as u128 * NICE_0_LOAD as u128;
+    let numerator = ticks as u128 * DEFAULT_WEIGHT as u128;
     let delta = numerator / weight.max(1) as u128;
     let delta = delta.min(u64::MAX as u128) as u64;
     if weight > 0 { delta.max(1) } else { delta }
@@ -95,65 +136,115 @@ mod tests {
     use super::*;
     use kernel_core::task::TaskState::*;
 
-    #[test]
-    fn weight_table_has_the_documented_fairness_values() {
-        assert_eq!(weight_for_nice(-20), 88761);
-        assert_eq!(weight_for_nice(-10), 9548);
-        assert_eq!(weight_for_nice(-1), 1277);
-        assert_eq!(weight_for_nice(0), NICE_0_LOAD);
-        assert_eq!(weight_for_nice(1), 820);
-        assert_eq!(weight_for_nice(10), 110);
-        assert_eq!(weight_for_nice(19), 15);
+    static WEIGHT_HOOK_TEST_LOCK: SpinLock<()> = SpinLock::new(());
+
+    fn test_weight(priority: u8) -> u32 {
+        10_000u32.saturating_sub(u32::from(priority) * 100)
     }
 
     #[test]
-    fn weight_decreases_with_nice_and_clamps() {
-        for nice in -20..19 {
+    fn kna1_neutral_scheduler_defaults_are_explicit_contract() {
+        assert_eq!(DEFAULT_WEIGHT, 1024);
+        assert_eq!(PRIORITY_LEVELS, 40);
+        assert_eq!(DEFAULT_PRIORITY_LEVEL, 20);
+        assert_eq!(
+            default_weight_for_priority(DEFAULT_PRIORITY_LEVEL),
+            DEFAULT_WEIGHT
+        );
+        assert_eq!(default_weight_for_priority(0), 2304);
+        assert_eq!(default_weight_for_priority(PRIORITY_LEVELS - 1), 416);
+        assert_eq!(
+            default_weight_for_priority(PRIORITY_LEVELS),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(
+            default_weight_for_priority(u8::MAX),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(vruntime_delta(1, DEFAULT_WEIGHT), 1);
+        assert_eq!(vruntime_delta(10, 0), 10 * DEFAULT_WEIGHT as u64);
+    }
+
+    #[test]
+    fn default_weight_mapping_is_documented_and_monotonic() {
+        assert_eq!(weight_for_priority(DEFAULT_PRIORITY_LEVEL), DEFAULT_WEIGHT);
+        assert_eq!(weight_for_priority(0), 2304);
+        assert_eq!(weight_for_priority(10), 1664);
+        assert_eq!(weight_for_priority(19), 1088);
+        assert_eq!(weight_for_priority(21), 992);
+        assert_eq!(weight_for_priority(30), 704);
+        assert_eq!(weight_for_priority(39), 416);
+    }
+
+    #[test]
+    fn default_weight_decreases_with_priority_and_clamps() {
+        for level in 0..PRIORITY_LEVELS - 1 {
             assert!(
-                weight_for_nice(nice) > weight_for_nice(nice + 1),
-                "weight must decrease at nice {nice}"
+                default_weight_for_priority(level) > default_weight_for_priority(level + 1),
+                "weight must decrease at level {level}"
             );
         }
-        assert_eq!(weight_for_nice(-128), weight_for_nice(-20));
-        assert_eq!(weight_for_nice(127), weight_for_nice(19));
-        assert_eq!(weight_for_nice(20), weight_for_nice(19));
+        assert_eq!(
+            default_weight_for_priority(PRIORITY_LEVELS),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(
+            default_weight_for_priority(u8::MAX),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(
+            weight_for_priority(PRIORITY_LEVELS),
+            weight_for_priority(39)
+        );
+        assert_eq!(weight_for_priority(u8::MAX), weight_for_priority(39));
+    }
+
+    #[test]
+    fn priority_weight_hook_overrides_and_clears() {
+        let _guard = WEIGHT_HOOK_TEST_LOCK.lock();
+        clear_priority_weight_hook();
+        set_priority_weight_hook(test_weight);
+        assert_eq!(weight_for_priority(0), 10_000);
+        assert_eq!(weight_for_priority(5), 9_500);
+        clear_priority_weight_hook();
+        assert_eq!(weight_for_priority(5), default_weight_for_priority(5));
     }
 
     #[test]
     fn delta_scales_inversely_with_weight() {
-        assert_eq!(vruntime_delta(10, NICE_0_LOAD), 10);
-        assert_eq!(vruntime_delta(10, 2 * NICE_0_LOAD), 5);
-        assert_eq!(vruntime_delta(10, NICE_0_LOAD / 2), 20);
-        assert_eq!(vruntime_delta(100, weight_for_nice(-20)), 1);
-        assert_eq!(vruntime_delta(100, weight_for_nice(19)), 6826);
+        assert_eq!(vruntime_delta(10, DEFAULT_WEIGHT), 10);
+        assert_eq!(vruntime_delta(10, 2 * DEFAULT_WEIGHT), 5);
+        assert_eq!(vruntime_delta(10, DEFAULT_WEIGHT / 2), 20);
+        assert_eq!(vruntime_delta(100, default_weight_for_priority(0)), 44);
+        assert_eq!(vruntime_delta(100, default_weight_for_priority(39)), 246);
     }
 
     #[test]
     fn delta_has_a_floor_and_handles_edge_weights() {
         // A one-tick quantum on an extremely heavy task still ages by one.
         assert_eq!(vruntime_delta(1, u32::MAX), 1);
-        assert_eq!(vruntime_delta(0, NICE_0_LOAD), 0);
+        assert_eq!(vruntime_delta(0, DEFAULT_WEIGHT), 0);
         assert_eq!(vruntime_delta(0, 0), 0);
         // Weight zero must not divide by zero; it behaves as weight one.
-        assert_eq!(vruntime_delta(3, 0), 3 * NICE_0_LOAD as u64);
+        assert_eq!(vruntime_delta(3, 0), 3 * DEFAULT_WEIGHT as u64);
     }
 
     #[test]
     fn delta_saturates_instead_of_overflowing() {
         assert_eq!(vruntime_delta(u64::MAX, 1), u64::MAX);
-        assert_eq!(vruntime_delta(u64::MAX, NICE_0_LOAD), u64::MAX);
+        assert_eq!(vruntime_delta(u64::MAX, DEFAULT_WEIGHT), u64::MAX);
         assert_eq!(
-            vruntime_delta(u64::MAX / NICE_0_LOAD as u64, NICE_0_LOAD),
-            u64::MAX / NICE_0_LOAD as u64
+            vruntime_delta(u64::MAX / DEFAULT_WEIGHT as u64, DEFAULT_WEIGHT),
+            u64::MAX / DEFAULT_WEIGHT as u64
         );
     }
 
     #[test]
     fn advance_adds_and_saturates() {
-        assert_eq!(advance(0, 1, NICE_0_LOAD), 1);
-        assert_eq!(advance(7, 3, NICE_0_LOAD), 10);
-        assert_eq!(advance(u64::MAX - 1, 10, NICE_0_LOAD), u64::MAX);
-        assert_eq!(advance(u64::MAX, 0, NICE_0_LOAD), u64::MAX);
+        assert_eq!(advance(0, 1, DEFAULT_WEIGHT), 1);
+        assert_eq!(advance(7, 3, DEFAULT_WEIGHT), 10);
+        assert_eq!(advance(u64::MAX - 1, 10, DEFAULT_WEIGHT), u64::MAX);
+        assert_eq!(advance(u64::MAX, 0, DEFAULT_WEIGHT), u64::MAX);
     }
 
     #[test]
@@ -194,17 +285,17 @@ mod tests {
         let mut vruntimes = [0, 0];
         let first = pick_next(&states, &vruntimes, 0).unwrap();
         assert_eq!(first, 0);
-        vruntimes[first] = advance(vruntimes[first], 1, NICE_0_LOAD);
+        vruntimes[first] = advance(vruntimes[first], 1, DEFAULT_WEIGHT);
         assert_eq!(pick_next(&states, &vruntimes, first), Some(1));
-        vruntimes[1] = advance(vruntimes[1], 1, NICE_0_LOAD);
+        vruntimes[1] = advance(vruntimes[1], 1, DEFAULT_WEIGHT);
         assert_eq!(pick_next(&states, &vruntimes, 1), Some(0));
     }
 
     #[test]
     fn different_weights_age_at_different_rates() {
-        let light = vruntime_delta(10, weight_for_nice(10));
-        let heavy = vruntime_delta(10, weight_for_nice(-10));
+        let light = vruntime_delta(10, weight_for_priority(30));
+        let heavy = vruntime_delta(10, weight_for_priority(10));
         assert!(heavy < light);
-        assert_eq!(advance(0, 10, weight_for_nice(-10)), heavy);
+        assert_eq!(advance(0, 10, weight_for_priority(10)), heavy);
     }
 }

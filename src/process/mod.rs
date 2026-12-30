@@ -1,4 +1,4 @@
-//! Process table and CFS-like fair scheduler.
+//! Process table and virtual-runtime fair scheduler.
 //!
 //! Two hooks drive scheduling: `on_syscall_exit` runs after every native
 //! syscall and `on_timer` runs on every LAPIC tick that interrupted ring 3.
@@ -6,7 +6,7 @@
 //! smallest virtual runtime, so a CPU-bound task without syscalls is preempted
 //! by the timer. The timer charges one tick to the interrupted process before
 //! selecting; syscall exit selects without charging. A process keeps a private
-//! user address space, a kernel stack and the canonical [`InterruptFrame`](kernel_core::arch::x86_64::exceptions::InterruptFrame) it
+//! user address space, a kernel stack and the canonical [`TaskFrame`](kernel_core::arch::TaskFrame) it
 //! must resume from.
 //!
 //! The frame is stored by value in the process table, not on a per-child
@@ -79,12 +79,16 @@ pub use limits::{
 pub use mm::MEM_LOCK;
 #[cfg(not(any(test, feature = "test-support")))]
 pub use mm::fault_in_user_range;
+pub use mm::memory;
+pub use mm::memory::{MapFlags, Protection, RemapFlags};
 pub use mm::{brk, mmap, mprotect, munmap};
 pub use mm::{fault_in_user_range_try, madvise_drop};
 #[cfg(any(test, feature = "test-support"))]
 pub use pending::PENDING_TEST_LOCK;
 pub use pending::{
-    Pending, SignalWaitInfo, SignalWaitWriter, clear_pending, has_pending, pending, set_pending,
+    Pending, PendingAddressWriter, PendingPeerAddress, SignalWaitInfo, SignalWaitWriter,
+    clear_pending, clear_pending_address_writer, has_pending, pending,
+    pending_address_writer_registered, set_pending, set_pending_address_writer,
     set_signal_wait_writer, signal_wait_info, signal_wait_writer_registered, take_pending,
     write_signal_wait_info,
 };
@@ -105,7 +109,7 @@ pub use prctl::{
     dumpable_for_pid, get_child_subreaper, get_pdeathsig, is_subreaper_pid, pdeathsig_for_pid,
     reset_dumpable_after_exec, set_child_subreaper, set_dumpable, set_pdeathsig,
 };
-pub use priority::{inherit_priority, nice_for_pid, set_nice_for_pid};
+pub use priority::{inherit_priority, priority_for_pid, set_priority_for_pid};
 pub use result::{
     AbiResultEncoder, complete_slot_result, complete_slot_value, encode_result, set_result_encoder,
 };
@@ -124,18 +128,22 @@ pub use table::{
     AltStack, Cwd, ProcessExitStatus, ProcessInfo, account_system_nanos, cpu_time_ns,
     current_abi_id, current_brk, current_cwd, current_fs_base, current_fs_root, current_index,
     current_mmap_base, current_pid, current_ppid, current_resource_limit, current_resource_slot,
-    current_root, current_tgid, current_umask, cwd_of, external_limits_for_pid, fs_root_of, init,
-    merge_limits, process_info, process_snapshot, process_table_ready, resource_limit_for_slot,
-    resource_limit_for_table, set_current_abi_id, set_current_brk, set_current_clear_child_tid,
-    set_current_cwd, set_current_fs_base, set_current_fs_root, set_current_mmap_base,
-    set_current_resource_limit, set_current_root, set_current_umask,
+    current_root, current_tgid, current_umask, cwd_of, default_umask, external_limits_for_pid,
+    fs_root_of, init, merge_limits, process_info, process_snapshot, process_table_ready,
+    resource_limit_for_slot, resource_limit_for_table, set_current_abi_id, set_current_brk,
+    set_current_clear_child_tid, set_current_cwd, set_current_fs_base, set_current_fs_root,
+    set_current_mmap_base, set_current_resource_limit, set_current_root, set_current_umask,
+    set_default_umask,
 };
 pub use tty::{
     clear_current_tty, current_is_session_leader, current_tty, pgrp_in_session, set_current_tty,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use vma::VMA_TEST_LOCK;
-pub use vma::{MAX_VMAS, Vma, VmaKind, VmaTable, copy_slot, reset_slot, with_table};
+pub use vma::{
+    MAX_VMAS, Vma, VmaKind, VmaTable, allows_write_execute, allows_write_execute_for,
+    clear_exec_map_policy, copy_slot, reset_slot, set_exec_map_policy, with_table,
+};
 pub use wait::{
     Wait4Options, WaitOutcome, WaitStatusWriter, set_wait_status_writer,
     wait_status_writer_registered, wait4, write_wait_status,
@@ -229,8 +237,8 @@ const _: () = assert!(KERNEL_STACK_SIZE.is_multiple_of(16));
 /// Maximum length of a per-process working directory or logical root
 /// in bytes.
 pub const CWD_MAX: usize = 4096;
-/// Default file-creation mask, matching a conventional root umask.
-pub const DEFAULT_UMASK: u32 = 0o022;
+/// Neutral initial file-creation mask before an ABI installs its policy.
+pub const DEFAULT_UMASK: u32 = 0;
 
 /// Test-only helpers for syscalls that need a live global process table.
 ///
@@ -239,16 +247,15 @@ pub const DEFAULT_UMASK: u32 = 0o022;
 /// the table afterwards without a booted address space.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use kernel_core::arch::x86_64::exceptions::InterruptFrame;
+    use kernel_core::arch::TaskFrame;
     use kernel_core::fpu;
     use kernel_core::mem::Frame;
     use kernel_core::sync::SpinLock;
     use kernel_core::task::TaskState;
 
-    use crate::sched::NICE_0_LOAD;
+    use crate::sched::DEFAULT_WEIGHT;
     use crate::user::USER_STACK_BOTTOM;
 
-    use super::DEFAULT_UMASK;
     use super::MAX_PROCESSES;
     use super::cred::Credentials;
     use super::limits::Resource;
@@ -257,6 +264,7 @@ pub mod test_support {
     use super::signal::{
         DeliveryOutcome, deliver_pending, reset_action_leaders, set_action_leader,
     };
+    use super::table::default_umask;
     use super::table::{AltStack, Cwd, PROCESSES, Process, ProcessExitStatus, ProcessTable};
 
     /// Serializes tests that temporarily mutate the global process table.
@@ -280,13 +288,13 @@ pub mod test_support {
             continue_pending: false,
             root: Frame::from_number(0x100 + pid),
             kstack_top: 0x8000,
-            user: InterruptFrame::zeroed(),
+            user: TaskFrame::zeroed(),
             fs_base: 0,
             fpu: fpu::default_state(),
             vruntime: 0,
             utime_ns: 0,
             stime_ns: 0,
-            weight: NICE_0_LOAD,
+            weight: DEFAULT_WEIGHT,
             brk: 0x0060_0000,
             mmap_base: USER_STACK_BOTTOM,
             cwd: Cwd::root(),
@@ -296,7 +304,7 @@ pub mod test_support {
             in_sigsuspend: false,
             sigsuspend_old_mask: 0,
             altstack: AltStack::disabled(),
-            umask: DEFAULT_UMASK,
+            umask: default_umask(),
             cred: Credentials::root(),
             limits: super::DEFAULT_LIMITS,
             robust_list: RobustList::EMPTY,
@@ -469,13 +477,13 @@ pub mod test_support {
     }
 
     /// Run the real completion path for `slot`.
-    pub fn complete(slot: usize, frame: *mut InterruptFrame) -> bool {
+    pub fn complete(slot: usize, frame: *mut TaskFrame) -> bool {
         let mut table = PROCESSES.lock();
         complete_pending(&mut table, slot, frame) == PendingOutcome::Ready
     }
 
     /// Run the real signal delivery path for `slot`; returns whether it died.
-    pub fn deliver(slot: usize, frame: *mut InterruptFrame) -> bool {
+    pub fn deliver(slot: usize, frame: *mut TaskFrame) -> bool {
         let mut table = PROCESSES.lock();
         deliver_pending(&mut table, slot, frame) == DeliveryOutcome::Died
     }

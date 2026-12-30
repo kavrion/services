@@ -127,7 +127,7 @@ impl UnixSocket {
         if self.local_addr().is_some() || self.is_connected() || self.is_listening() {
             return self.bind(addr);
         }
-        crate::vfs::create_socket_node(node_path)?;
+        crate::vfs::create_socket_node(node_path, crate::vfs::socket_node_mode())?;
         match self.bind(addr) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -407,7 +407,8 @@ mod tests {
             .unwrap();
         let meta = vfs::stat_path(path).unwrap();
         assert_eq!(meta.mode & kernel_fs::vfs::S_IFMT, kernel_fs::vfs::S_IFSOCK);
-        assert_eq!(meta.mode & 0o777, 0o755);
+        // The neutral default socket-node mode does not apply a process umask.
+        assert_eq!(meta.mode & 0o777, 0o777);
 
         // chmod works on the materialised socket inode.
         vfs::chmod(path, kavrion_abi::types::Mode::new(0o777)).unwrap();

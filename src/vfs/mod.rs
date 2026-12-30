@@ -35,21 +35,20 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub use crate::fd::{DIRENT64_ALIGN, DIRENT64_HEADER};
 pub use crate::fd::{
     FD_MAX, FdObject, FdSlot, access, close, dup, dup_min, dup2, dup3, eventfd, fd_access,
     fd_close, fd_close_all, fd_close_cloexec, fd_copy, fd_dup, fd_dup2, fd_dup3, fd_flock_target,
-    fd_flock_unlock, fd_get_cloexec, fd_getdents, fd_getdents_classic, fd_init, fd_inode,
-    fd_is_console, fd_is_tty, fd_lseek, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_read,
-    fd_set_cloexec, fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec, getdents,
-    getdents64, is_console, is_open, is_tty, lseek, open, pipe, pipe_read_end, pipe_write_end,
-    read, set_cloexec, set_status_flags, stat_fd, status_flags, write,
+    fd_flock_unlock, fd_get_cloexec, fd_init, fd_inode, fd_is_console, fd_is_tty, fd_lseek,
+    fd_next_dir_entry, fd_open, fd_pipe, fd_pipe_read, fd_pipe_write, fd_read, fd_set_cloexec,
+    fd_set_status_flags, fd_stat, fd_status_flags, fd_write, get_cloexec, is_console, is_open,
+    is_tty, lseek, next_dir_entry, open, pipe, pipe_read_end, pipe_write_end, read, set_cloexec,
+    set_status_flags, stat_fd, status_flags, write,
 };
 
 pub use mutate::{
     access_path, access_path_mode, chmod, chmod_nofollow, chown, chown_nofollow,
-    create_socket_node, link, mkdir, mknod, rename, rmdir, set_times, set_times_nofollow, symlink,
+    clear_socket_node_mode_hook, create_socket_node, link, mkdir, mknod, rename, rmdir,
+    set_socket_node_mode_hook, set_times, set_times_nofollow, socket_node_mode, symlink,
     truncate_path, unlink,
 };
 pub use path::readlink_inode;
@@ -57,8 +56,9 @@ pub use path::{inode_at, lstat_path, readlink, stat_path};
 pub use state::{Metadata, init, is_detached_mount_path, mount_generation};
 
 pub use mount::{
-    MountRequest, UmountRequest, mount, mount_9p, mount_ext4, mount_ext4_disk,
-    mount_persistent_overlay, mount_table, mount_table_try, mount_with_data, mount_with_request,
+    MountRequest, UmountRequest, clear_unmount_hook, clear_virtual_mount_hook, mount, mount_9p,
+    mount_ext4, mount_ext4_disk, mount_filesystem, mount_persistent_overlay, mount_table,
+    mount_table_try, mount_with_data, mount_with_request, set_unmount_hook, set_virtual_mount_hook,
     umount, umount_with_request,
 };
 
@@ -93,8 +93,9 @@ pub use permissions::{
     check_chown as check_chown_inode,
 };
 pub use security::{
-    NamespaceTarget, extend_managed_xattr_list, namespace_magic_link, namespace_magic_meta,
-    namespace_magic_ref, read_managed_xattr, remove_managed_xattr, require_setfcap,
+    MagicPathHook, MagicPathResolution, NamespaceTarget, clear_magic_path_hook,
+    extend_managed_xattr_list, namespace_magic_link, namespace_magic_meta, namespace_magic_ref,
+    read_managed_xattr, remove_managed_xattr, require_setfcap, set_magic_path_hook,
     store_managed_xattr, stored_managed_xattr,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -103,7 +104,10 @@ pub use state::TEST_LOCK;
 pub use state::VFS;
 #[cfg(any(test, feature = "test-support"))]
 pub use state::mount_readlink_fixture;
-pub use state::take_pending_notify_paths;
+pub use state::{
+    clear_root_layout_hook, queue_pending_notify_path, set_root_layout_hook,
+    take_pending_notify_paths,
+};
 
 #[cfg(test)]
 use alloc::sync::Arc;

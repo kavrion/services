@@ -12,11 +12,11 @@ use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_libs::elf::Elf64Header;
 use kernel_libs::elf::{
-    EHDR_SIZE, EI_CLASS, EI_DATA, EI_VERSION, ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN,
+    EHDR_SIZE, EI_CLASS, EI_DATA, EI_VERSION, ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_DYN, ET_EXEC,
     EV_CURRENT, PF_R, PF_W, PF_X, PHDR_SIZE, PT_GNU_STACK, PT_LOAD,
 };
 
-use crate::exec::image::{ImageFormat, ImageInfo};
+use crate::exec::image::{ImageFormat, ImageInfo, ImageKind, ImageSegment, SegmentPermissions};
 use crate::exec::stack::{AuxvInput, AuxvPair, AuxvProfile, StackKind};
 
 /// `PT_GNU_RELRO` is not part of the minimal parser constants but appears in
@@ -148,6 +148,63 @@ pub fn static_pie_image() -> Vec<u8> {
 /// Serializes tests that temporarily mutate the global exec hooks.
 pub static TEST_HOOK_LOCK: SpinLock<()> = SpinLock::new(());
 
+fn parse_test_image_info(header: &Elf64Header, elf: &[u8]) -> Option<ImageInfo> {
+    header.validate_image(elf).ok()?;
+    let kind = match header.e_type {
+        ET_EXEC => ImageKind::Fixed,
+        ET_DYN => ImageKind::PositionIndependent,
+        _ => return None,
+    };
+    let mut segments = Vec::new();
+    for index in 0..usize::from(header.e_phnum) {
+        let phase = header.program_header(elf, index).ok()?;
+        if !phase.is_load() || phase.p_memsz == 0 {
+            continue;
+        }
+        segments.push(ImageSegment {
+            offset: phase.p_offset,
+            file_size: phase.p_filesz,
+            vaddr: phase.p_vaddr,
+            mem_size: phase.p_memsz,
+            permissions: SegmentPermissions {
+                read: phase.is_readable(),
+                write: phase.is_writable(),
+                execute: phase.is_executable(),
+            },
+        });
+    }
+    let table_len = u64::from(header.e_phnum).checked_mul(PHDR_SIZE as u64)?;
+    let table_end = header.e_phoff.checked_add(table_len)?;
+    let mut phdr_vaddr = None;
+    for index in 0..usize::from(header.e_phnum) {
+        let phase = header.program_header(elf, index).ok()?;
+        if !phase.is_load() || !phase.is_readable() || phase.p_memsz == 0 {
+            continue;
+        }
+        let file_end = phase.p_offset.checked_add(phase.p_filesz)?;
+        if phase.p_offset > header.e_phoff || table_end > file_end {
+            continue;
+        }
+        let delta = header.e_phoff.checked_sub(phase.p_offset)?;
+        let vaddr = phase.p_vaddr.checked_add(delta)?;
+        let memory_end = phase.p_vaddr.checked_add(phase.p_memsz)?;
+        if vaddr.checked_add(table_len)? > memory_end {
+            continue;
+        }
+        phdr_vaddr = Some(vaddr);
+        break;
+    }
+    Some(ImageInfo {
+        kind,
+        entry: header.e_entry,
+        segments,
+        interpreter: None,
+        phdr_vaddr,
+        phnum: u64::from(header.e_phnum),
+        executable_stack: false,
+    })
+}
+
 /// Parse a synthetic image into neutral [`ImageInfo`] using the neutral ELF
 /// parser (test-only adapter).
 pub fn parsed_image(image: &[u8]) -> Option<ImageInfo> {
@@ -155,7 +212,7 @@ pub fn parsed_image(image: &[u8]) -> Option<ImageInfo> {
         return None;
     }
     let header = Elf64Header::parse(image).ok()?;
-    crate::exec::image::image_info_from_elf(&header, image)
+    parse_test_image_info(&header, image)
 }
 
 fn test_parse_image(data: &[u8]) -> KernelResult<Option<ImageInfo>> {
@@ -163,7 +220,7 @@ fn test_parse_image(data: &[u8]) -> KernelResult<Option<ImageInfo>> {
         return Ok(None);
     }
     let header = Elf64Header::parse(data).map_err(|_| KernelError::ExecFormatError)?;
-    crate::exec::image::image_info_from_elf(&header, data)
+    parse_test_image_info(&header, data)
         .map(Some)
         .ok_or(KernelError::ExecFormatError)
 }

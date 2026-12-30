@@ -1,11 +1,16 @@
-//! Neutral internal event-notification codes for the unified interrupt-frame
-//! scheduler.
+//! Neutral signal event codes for the unified interrupt-frame scheduler
+//! (KNA-1 internal event contract).
 //!
-//! Codes `1..=64` identify service-internal notifications queued in a 64-bit
-//! pending mask (event `n` is bit `n - 1`) and delivered when a process is
-//! about to return to ring 3. They are not the wire signal numbers of any ABI
-//! personality: the ABI adapter translates its userspace signal numbers and
-//! action flags into these neutral codes and back.
+//! Codes `1..=64` identify neutral signal events queued in a 64-bit pending
+//! mask (event `n` is bit `n - 1`) and delivered when a process is about to
+//! return to ring 3. The KNA-1 contract fixes these codes to the POSIX/Linux
+//! signal numbering (`HANGUP=1`, `INTERRUPT=2`, ..., `CHILD=17`, ...,
+//! `SYSCALL_TRAP=31`, and the realtime range `34..=64`), so the native
+//! personality uses them directly. The optional ABI personalities still
+//! translate their own userspace signal numbers and action flags into these
+//! neutral codes and back through explicit tables at their syscall boundary;
+//! code `0` is reserved as the no-signal/sentinel value and is not a valid
+//! pending event.
 //!
 //! The service models `DEFAULT_ACTION`, `IGNORE_ACTION` and a user handler
 //! with restorer; the per-process action table lives in [`crate::process`].
@@ -59,6 +64,8 @@ pub const PIPE: u64 = 13;
 pub const ALARM: u64 = 14;
 /// Termination-request event.
 pub const TERMINATE: u64 = 15;
+/// Stack-fault event (POSIX `SIGSTKFLT` code 16).
+pub const STACK_FAULT: u64 = 16;
 /// Child state-change event.
 pub const CHILD: u64 = 17;
 /// Continue-execution event.
@@ -77,10 +84,22 @@ pub const URGENT: u64 = 23;
 pub const CPU_LIMIT: u64 = 24;
 /// File-size-limit event.
 pub const FILE_LIMIT: u64 = 25;
+/// Virtual-alarm timer event (POSIX `SIGVTALRM` code 26).
+pub const VIRTUAL_ALARM: u64 = 26;
+/// Profiling-timer event (POSIX `SIGPROF` code 27).
+pub const PROFILING: u64 = 27;
 /// Window-size change event.
 pub const WINDOW_CHANGE: u64 = 28;
+/// Asynchronous I/O event (POSIX `SIGIO` code 29).
+pub const ASYNC_IO: u64 = 29;
+/// Power-failure event (POSIX `SIGPWR` code 30).
+pub const POWER: u64 = 30;
 /// Internal event delivered for security-policy syscall traps.
 pub const SYSCALL_TRAP: u64 = 31;
+/// First realtime event code reserved by C libraries below [`REALTIME_MIN`].
+pub const REALTIME_RESERVED_LOW: u64 = 32;
+/// Second realtime event code reserved by C libraries below [`REALTIME_MIN`].
+pub const REALTIME_RESERVED_HIGH: u64 = 33;
 /// Lowest realtime-range internal event code.
 pub const REALTIME_MIN: u64 = 34;
 /// Highest internal event code.
@@ -189,7 +208,8 @@ pub fn lowest_signal(mask: u64) -> Option<u64> {
 ///
 /// Terminating events: `HANGUP`, `INTERRUPT`, `QUIT`, `ILLEGAL`, `TRAP`,
 /// `ABORT`, `BUS_ERROR`, `FPU_ERROR`, `KILL`, `SEGV`, `PIPE`, `TERMINATE`,
-/// `CPU_LIMIT`, `FILE_LIMIT`, `SYSCALL_TRAP` and the realtime range. `QUIT`,
+/// `STACK_FAULT`, `CPU_LIMIT`, `FILE_LIMIT`, `VIRTUAL_ALARM`, `PROFILING`,
+/// `ASYNC_IO`, `POWER`, `SYSCALL_TRAP` and the realtime range. `QUIT`,
 /// `ILLEGAL`, `TRAP`, `ABORT`, `BUS_ERROR`, `FPU_ERROR`, `SEGV`, `CPU_LIMIT`,
 /// `FILE_LIMIT` and `SYSCALL_TRAP` dump core.
 ///
@@ -684,5 +704,83 @@ mod tests {
         let mut weak = frame;
         weak.rflags = 0;
         assert!(valid_user_context(&weak));
+    }
+
+    #[test]
+    fn kna1_internal_event_codes_are_explicit_and_posix_compatible() {
+        let fixed = [
+            (HANGUP, 1),
+            (INTERRUPT, 2),
+            (QUIT, 3),
+            (ILLEGAL, 4),
+            (TRAP, 5),
+            (ABORT, 6),
+            (BUS_ERROR, 7),
+            (FPU_ERROR, 8),
+            (KILL, 9),
+            (USER1, 10),
+            (SEGV, 11),
+            (USER2, 12),
+            (PIPE, 13),
+            (ALARM, 14),
+            (TERMINATE, 15),
+            (STACK_FAULT, 16),
+            (CHILD, 17),
+            (CONTINUE, 18),
+            (STOP, 19),
+            (TSTP, 20),
+            (TTIN, 21),
+            (TTOU, 22),
+            (URGENT, 23),
+            (CPU_LIMIT, 24),
+            (FILE_LIMIT, 25),
+            (VIRTUAL_ALARM, 26),
+            (PROFILING, 27),
+            (WINDOW_CHANGE, 28),
+            (ASYNC_IO, 29),
+            (POWER, 30),
+            (SYSCALL_TRAP, 31),
+            (REALTIME_RESERVED_LOW, 32),
+            (REALTIME_RESERVED_HIGH, 33),
+            (REALTIME_MIN, 34),
+            (REALTIME_MAX, 64),
+        ];
+        for (code, expected) in fixed {
+            assert_eq!(code, expected);
+        }
+        for code in 1..=SIGNAL_COUNT as u64 {
+            assert!(valid_signal(code));
+            assert_eq!(signal_bit(code), 1u64 << (code - 1));
+        }
+        assert!(!valid_signal(0));
+        assert!(!valid_signal(SIGNAL_COUNT as u64 + 1));
+        assert!(!valid_signal(u64::MAX));
+        assert_eq!(
+            default_disposition(STACK_FAULT),
+            Disposition::Terminate { core: false }
+        );
+        assert_eq!(
+            default_disposition(VIRTUAL_ALARM),
+            Disposition::Terminate { core: false }
+        );
+        assert_eq!(
+            default_disposition(PROFILING),
+            Disposition::Terminate { core: false }
+        );
+        assert_eq!(
+            default_disposition(ASYNC_IO),
+            Disposition::Terminate { core: false }
+        );
+        assert_eq!(
+            default_disposition(POWER),
+            Disposition::Terminate { core: false }
+        );
+        assert_eq!(
+            default_disposition(SYSCALL_TRAP),
+            Disposition::Terminate { core: true }
+        );
+        assert_eq!(signal_bit(KILL), KILL_BIT);
+        assert_eq!(signal_bit(STOP), STOP_BIT);
+        assert_eq!(signal_bit(CHILD), CHILD_BIT);
     }
 }

@@ -101,22 +101,6 @@ impl DrmBackendOps for SimpleFramebufferBackend {
         self.inner.unique_id()
     }
 
-    fn acquire_master(&self, owner: u64) -> Result<(), DrmError> {
-        self.inner.acquire_master(owner)
-    }
-
-    fn release_master(&self, owner: u64) -> Result<(), DrmError> {
-        self.inner.release_master(owner)
-    }
-
-    fn is_master(&self, owner: u64) -> bool {
-        self.inner.is_master(owner)
-    }
-
-    fn revoke_master(&self) {
-        self.inner.revoke_master();
-    }
-
     fn connector_dpms(&self) -> Dpms {
         self.inner.connector_dpms()
     }
@@ -131,14 +115,6 @@ impl DrmBackendOps for SimpleFramebufferBackend {
 
     fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError> {
         self.inner.set_gamma_ramp(ramp)
-    }
-
-    fn get_magic(&self) -> u32 {
-        self.inner.get_magic()
-    }
-
-    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError> {
-        self.inner.auth_magic(owner, magic)
     }
 
     fn vblank_sequence(&self) -> u32 {

@@ -554,3 +554,39 @@ fn unmount_queues_unmount_and_ignored() {
     let _ = crate::vfs::rmdir("/ino-unmount");
     cleanup();
 }
+
+#[test]
+fn registry_tracks_watch_keys_and_cleans_up_on_close() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup();
+    fresh_dir("/ino-registry-a");
+    fresh_dir("/ino-registry-b");
+    create_empty("/ino-registry-b/file");
+    let _ = crate::vfs::take_pending_notify_paths();
+    let base_keys = crate::fd::inotify::registry_key_count();
+    let base_dirs = crate::fd::inotify::active_dir_watch_count();
+
+    let first = fd_inotify_init(SLOT, true, false).unwrap();
+    let second = fd_inotify_init(SLOT, true, false).unwrap();
+    let wd = fd_inotify_add_watch(SLOT, first, "/ino-registry-a", EVENT_SET).unwrap();
+    let _ = fd_inotify_add_watch(SLOT, second, "/ino-registry-b/file", MODIFY).unwrap();
+    assert!(crate::fd::inotify::registry_key_count() >= base_keys + 2);
+    assert_eq!(crate::fd::inotify::active_dir_watch_count(), base_dirs + 1);
+
+    // An unrelated event sees the registry miss and queues nothing.
+    create_empty("/ino-registry-b/unrelated");
+    assert!(drain(first).is_empty());
+    assert!(drain(second).is_empty());
+
+    create_empty("/ino-registry-a/child");
+    let events = drain(first);
+    assert!(events.iter().any(|(event_wd, mask, _, name)| {
+        *event_wd == wd && *mask & CREATE != 0 && name.as_deref() == Some("child")
+    }));
+
+    fd_close(SLOT, first).unwrap();
+    fd_close(SLOT, second).unwrap();
+    assert_eq!(crate::fd::inotify::registry_key_count(), base_keys);
+    assert_eq!(crate::fd::inotify::active_dir_watch_count(), base_dirs);
+    cleanup();
+}

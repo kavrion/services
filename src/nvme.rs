@@ -375,7 +375,6 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
         let address = find_nvme(config)?;
         let bars = read_bars(config, address)?;
         let (bar, bar_size) = bar0(&bars)?;
-        enable_pci(config, address)?;
         let region = MmioRegion::map(&mut mapper, bar, bar_size)?;
         let admin = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, ADMIN_FRAMES))
             .ok_or(KernelError::NoMemory)?;
@@ -383,6 +382,15 @@ pub fn init() -> KernelResult<(u16, u16, u64)> {
             .ok_or(KernelError::NoMemory)?;
         let data = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DATA_FRAMES))
             .ok_or(KernelError::NoMemory)?;
+        crate::iommu::restrict_device_dma_areas(
+            address.bdf(),
+            &[
+                (admin.phys().get(), admin.len() as u64),
+                (io.phys().get(), io.len() as u64),
+                (data.phys().get(), data.len() as u64),
+            ],
+        )?;
+        enable_pci(config, address)?;
         let controller =
             start_controller(region, admin, io, data, config, address, &bars, &mut mapper)?;
         let _ = (admin, io, data);

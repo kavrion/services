@@ -111,9 +111,14 @@ pub fn set_dumpable(pid: u64, value: u8) -> KernelResult<()> {
     Ok(())
 }
 
-/// Set the parent-death signal for `pid` (valid signals are 0..=64).
+/// Set the parent-death signal for `pid`.
+///
+/// `0` clears the setting; any other value must be a neutral KNA-1 signal
+/// event code accepted by [`crate::signals::valid_signal`] (1..=64). ABI
+/// personalities translate their Linux signal numbers into neutral event
+/// codes before calling this service.
 pub fn set_pdeathsig(pid: u64, signal: u64) -> KernelResult<()> {
-    if signal > 64 {
+    if signal != 0 && !crate::signals::valid_signal(signal) {
         return Err(KernelError::InvalidArgument);
     }
     update_prctl_state(pid, |state| state.pdeathsig = signal);
@@ -132,4 +137,27 @@ pub fn reset_dumpable_after_exec(privileged: bool) {
     update_prctl_state(pid, |state| {
         state.dumpable = if privileged { 0 } else { 1 };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdeathsig_uses_neutral_signal_range_validation() {
+        let pid = u64::MAX - 17;
+        assert_eq!(set_pdeathsig(pid, 0), Ok(()));
+        assert_eq!(set_pdeathsig(pid, 1), Ok(()));
+        assert_eq!(set_pdeathsig(pid, crate::signals::TERMINATE), Ok(()));
+        assert_eq!(set_pdeathsig(pid, 64), Ok(()));
+        assert_eq!(pdeathsig_for_pid(pid), 64);
+        assert_eq!(set_pdeathsig(pid, 65), Err(KernelError::InvalidArgument));
+        assert_eq!(
+            set_pdeathsig(pid, u64::MAX),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(pdeathsig_for_pid(pid), 64);
+        assert_eq!(set_pdeathsig(pid, 0), Ok(()));
+        assert_eq!(pdeathsig_for_pid(pid), 0);
+    }
 }

@@ -1,8 +1,7 @@
 //! Host tests for the per-slot pending table and wake helpers.
 
 use kernel_core::KernelError;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
-use kernel_core::arch::x86_64::timer;
+use kernel_core::arch::{TaskFrame, ticks};
 use kernel_core::task::TaskState;
 
 use super::*;
@@ -174,7 +173,7 @@ fn expired_poll_completion_returns_zero_and_epoll_does_too() {
     let _pending_guard = PENDING_TEST_LOCK.lock();
     clear_all();
     test_support::clear();
-    let now = timer::ticks();
+    let now = ticks();
 
     test_support::install(1, 20, TaskState::Blocked);
     assert!(set_pending(
@@ -185,7 +184,7 @@ fn expired_poll_completion_returns_zero_and_epoll_does_too() {
             deadline: Some(now),
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(1, &mut frame));
     assert_eq!(frame.rax as i64, 0);
     assert_eq!(test_support::state(1), Some(TaskState::Running));
@@ -201,7 +200,7 @@ fn expired_poll_completion_returns_zero_and_epoll_does_too() {
             deadline: Some(now),
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(2, &mut frame));
     assert_eq!(frame.rax as i64, 0);
     assert_eq!(test_support::state(2), Some(TaskState::Running));
@@ -219,7 +218,7 @@ fn unexpired_poll_completion_reblocks_and_restores_the_pending_entry() {
     test_support::clear();
 
     test_support::install(0, 30, TaskState::Blocked);
-    let deadline = timer::ticks().saturating_add(10_000);
+    let deadline = ticks().saturating_add(10_000);
     assert!(set_pending(
         0,
         Pending::Poll {
@@ -228,7 +227,7 @@ fn unexpired_poll_completion_reblocks_and_restores_the_pending_entry() {
             deadline: Some(deadline),
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(!test_support::complete(0, &mut frame));
     assert_eq!(test_support::state(0), Some(TaskState::Blocked));
     assert!(has_pending(0));
@@ -375,7 +374,7 @@ fn deliverable_signal_cancels_poll_and_epoll_with_eintr() {
             deadline: None,
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(0, &mut frame));
     assert_eq!(frame.rax as i64, KernelError::Interrupted.as_status());
     assert_eq!(test_support::state(0), Some(TaskState::Running));
@@ -392,7 +391,7 @@ fn deliverable_signal_cancels_poll_and_epoll_with_eintr() {
             deadline: None,
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(1, &mut frame));
     assert_eq!(frame.rax as i64, KernelError::Interrupted.as_status());
     assert_eq!(test_support::state(1), Some(TaskState::Running));
@@ -554,7 +553,7 @@ fn net_read_completion_cancels_with_eintr_before_copying() {
             from: None,
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(0, &mut frame));
     assert_eq!(frame.rax as i64, KernelError::Interrupted.as_status());
     assert_eq!(test_support::state(0), Some(TaskState::Running));
@@ -581,7 +580,7 @@ fn net_read_completion_validates_the_user_buffer() {
             from: Some((0, 0)),
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(1, &mut frame));
     assert_eq!(frame.rax as i64, KernelError::Fault.as_status());
     assert_eq!(test_support::state(1), Some(TaskState::Running));
@@ -608,7 +607,7 @@ fn net_read_completion_reports_a_missing_stack() {
             from: None,
         }
     ));
-    let mut frame = InterruptFrame::zeroed();
+    let mut frame = TaskFrame::zeroed();
     assert!(test_support::complete(1, &mut frame));
     assert_eq!(frame.rax as i64, KernelError::NetworkDown.as_status());
     assert_eq!(test_support::state(1), Some(TaskState::Running));

@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kavrion_abi::mount as mount_attrs;
 use kavrion_abi::types::Mode;
 use kernel_core::console::Console;
+use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::block::{BlockDevice, PartitionDevice};
 use kernel_fs::ext4_fs::Ext4Fs;
@@ -16,10 +17,8 @@ use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint, MountPropagati
 use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
-use kernel_fs::vfs::InodeRef;
-use kernel_fs::{
-    Cgroup2Fs, DevFs, DevPtsFs, Iso9660Fs, OverlayFs, ProcFs, SquashFs, SysFs, VFatFs,
-};
+use kernel_fs::vfs::{FileSystem, InodeRef};
+use kernel_fs::{Iso9660Fs, OverlayFs, SquashFs, VFatFs};
 
 use crate::vfs::backing::OverlayBackingInode;
 use crate::vfs::mutate::mkdir;
@@ -30,7 +29,7 @@ use crate::vfs::namespace::{
 use crate::vfs::path::inode_at;
 use crate::vfs::path::stat_path;
 use crate::vfs::permissions;
-use crate::vfs::state::{CGROUP_MOUNT_TARGET, bump_result};
+use crate::vfs::state::bump_result;
 
 /// Neutral operation requested by a mount call.
 ///
@@ -62,6 +61,61 @@ pub enum UmountRequest {
 /// Next identifier for synthetic detached-mount targets.
 static NEXT_DETACHED_MOUNT: AtomicU64 = AtomicU64::new(1);
 
+/// Hook handling ABI-specific virtual filesystems during a mount request.
+///
+/// Returns `Ok(true)` when the hook mounted the filesystem and `Ok(false)`
+/// when the request should fall through to the neutral storage drivers.
+pub type VirtualMountHook = fn(&str, &str, &str, MountFlags, &str) -> KernelResult<bool>;
+
+static VIRTUAL_MOUNT_HOOK: SpinLock<Option<VirtualMountHook>> = SpinLock::new(None);
+
+/// Install the ABI virtual-filesystem mount hook.
+pub fn set_virtual_mount_hook(hook: VirtualMountHook) {
+    *VIRTUAL_MOUNT_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI virtual-filesystem mount hook.
+pub fn clear_virtual_mount_hook() {
+    *VIRTUAL_MOUNT_HOOK.lock() = None;
+}
+
+/// Hook invoked after a successful unmount with the target and whether the
+/// request detached nested mounts.
+pub type UnmountHook = fn(&str, bool);
+
+static UNMOUNT_HOOK: SpinLock<Option<UnmountHook>> = SpinLock::new(None);
+
+/// Install the ABI cleanup hook run after a successful unmount.
+pub fn set_unmount_hook(hook: UnmountHook) {
+    *UNMOUNT_HOOK.lock() = Some(hook);
+}
+
+/// Remove the ABI cleanup hook run after a successful unmount.
+pub fn clear_unmount_hook() {
+    *UNMOUNT_HOOK.lock() = None;
+}
+
+/// Attach `filesystem` at `target` in the calling namespace.
+///
+/// Neutral helper used by ABI virtual-filesystem hooks to mount provider
+/// backends through the ordinary VFS mount table.
+pub fn mount_filesystem(
+    target: &str,
+    source: &str,
+    filesystem: &dyn FileSystem,
+    flags: MountFlags,
+    data: &str,
+) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
+    with_vfs(|vfs| {
+        if data.is_empty() {
+            vfs.mount_fs(target, filesystem, source, flags)
+        } else {
+            vfs.mount_fs_with_data(target, filesystem, source, flags, data)
+        }
+    })
+}
+
 /// Prefix of synthetic detached mount targets created before attaching a
 /// mount to a user-visible path.
 pub const DETACHED_MOUNT_PREFIX: &str = "/@kavrion-mnt-";
@@ -81,10 +135,15 @@ pub fn mount_flags_from_attr(attrs: u32) -> KernelResult<MountFlags> {
 }
 
 /// Attach a freshly created filesystem root at a hidden detached-mount target.
-pub fn attach_detached_mount(root: InodeRef, flags: MountFlags) -> KernelResult<String> {
+pub fn attach_detached_mount(
+    root: InodeRef,
+    flags: MountFlags,
+    fs_name: &'static str,
+) -> KernelResult<String> {
+    permissions::require_mount_authorization()?;
     let id = NEXT_DETACHED_MOUNT.fetch_add(1, Ordering::Relaxed);
     let target = format!("{DETACHED_MOUNT_PREFIX}{id}");
-    let mount = MountPoint::new(&target, root, flags, "tmpfs")?;
+    let mount = MountPoint::new(&target, root, flags, fs_name)?;
     with_vfs(|vfs| vfs.mount(mount))?;
     Ok(target)
 }
@@ -99,12 +158,14 @@ pub fn remove_detached_mount(path: &str) {
 
 /// Update the internal flags of the mount currently attached at `target`.
 pub fn set_mount_flags(target: &str, flags: MountFlags) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     bump_result(with_vfs(|vfs| vfs.remount(target, flags, false)))
 }
 
 /// Validate a user-visible mount target and move the detached mount `source`
 /// there.
 pub fn move_detached_mount(source: &str, target: &str) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     if !crate::vfs::is_detached_mount_path(source) {
         return Err(KernelError::InvalidArgument);
     }
@@ -121,6 +182,7 @@ pub fn move_detached_mount(source: &str, target: &str) -> KernelResult<()> {
 
 /// Move an already attached mount referenced by path to `target`.
 pub fn move_mount_path(source: &str, target: &str) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     let source = absolute_mount_path(source)?;
     let target = absolute_mount_path(target)?;
     if target == "/" || crate::vfs::is_detached_mount_path(&target) {
@@ -171,7 +233,7 @@ pub fn mount_with_request(
     flags: MountFlags,
     data: &str,
 ) -> KernelResult<()> {
-    permissions::require_sys_admin()?;
+    permissions::require_mount_authorization()?;
     match request {
         MountRequest::Remount { merge } => {
             let target = absolute_mount_path(target)?;
@@ -220,49 +282,19 @@ fn mount_new(
         return Err(KernelError::NotADirectory);
     }
 
-    bump_result(match fstype {
-        "proc" => {
-            crate::proc_backend::install();
-            with_vfs(|vfs| vfs.mount_fs(&target, &ProcFs::new(), source, mount_flags))
+    if let Some(hook) = *VIRTUAL_MOUNT_HOOK.lock() {
+        match hook(&target, source, fstype, mount_flags, data) {
+            Ok(true) => return bump_result(Ok(())),
+            Ok(false) => {}
+            Err(error) => return Err(error),
         }
-        "tmpfs" => with_vfs(|vfs| {
-            vfs.mount_fs_with_data(&target, &Tmpfs::new(), source, mount_flags, data)
-        }),
-        "devtmpfs" => with_vfs(|vfs| vfs.mount_fs(&target, &DevFs::new(), source, mount_flags)),
-        "devpts" => with_vfs(|vfs| {
-            vfs.mount_fs(
-                &target,
-                &DevPtsFs::new(),
-                source,
-                mount_flags | MountFlags::NOSUID | MountFlags::NOEXEC,
-            )
-        }),
-        "sysfs" => with_vfs(|vfs| vfs.mount_fs(&target, &SysFs::new(), source, mount_flags)),
-        "cgroup2" => {
-            kernel_fs::cgroup2::set_process_hooks(crate::process::current_pid, |pid| {
-                pid == 1
-                    || crate::process::process_info(pid).is_some_and(|info| {
-                        !matches!(
-                            info.state,
-                            kernel_core::task::TaskState::Zombie
-                                | kernel_core::task::TaskState::Dead
-                        )
-                    })
-            });
-            let result = with_vfs(|vfs| {
-                vfs.mount_fs(
-                    &target,
-                    &Cgroup2Fs::new(),
-                    source,
-                    mount_flags | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
-                )
-            });
-            if result.is_ok() {
-                *CGROUP_MOUNT_TARGET.lock() = Some(target.clone());
-                kernel_fs::cgroup2::set_event_hook(crate::vfs::state::cgroup_event_hook);
-                kernel_fs::cgroup2::set_pid_cgroup_hook(crate::proc_backend::set_process_cgroup);
-            }
-            result
+    }
+
+    bump_result(match fstype {
+        "tmpfs" => {
+            let options = kernel_fs::tmpfs::parse_mount_options(data)?;
+            let filesystem = Tmpfs::with_options(options);
+            with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
         }
         "ext4" => {
             let device = block_device_from_source(source)?;
@@ -293,61 +325,12 @@ fn mount_new(
                 )
             })
         }
-        "overlay" => {
-            let options = parse_overlay_options(data)?;
-            let lower = inode_at(&options.lower)?;
-            let upper = inode_at(&options.upper)?;
-            let work = inode_at(&options.work)?;
-            let overlay = OverlayFs::new(
-                OverlayBackingInode::wrap(lower),
-                OverlayBackingInode::wrap(upper),
-                OverlayBackingInode::wrap(work),
-            )?;
-            with_vfs(|vfs| vfs.mount_fs(&target, &overlay, source, mount_flags))
-        }
         "vfat" | "msdos" | "fat" => {
             let device = block_device_from_source(source)?;
             let filesystem = VFatFs::new(device)?;
             with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
         }
         _ => Err(KernelError::DeviceNotFound),
-    })
-}
-
-struct OverlayOptions {
-    lower: String,
-    upper: String,
-    work: String,
-}
-
-fn parse_overlay_options(data: &str) -> KernelResult<OverlayOptions> {
-    let mut lower = None;
-    let mut upper = None;
-    let mut work = None;
-    for item in data.split(',') {
-        if item.is_empty() {
-            continue;
-        }
-        let (key, value) = item.split_once('=').ok_or(KernelError::InvalidArgument)?;
-        if value.is_empty() {
-            return Err(KernelError::InvalidArgument);
-        }
-        match key {
-            "lowerdir" => {
-                if value.contains(':') {
-                    return Err(KernelError::NotSupported);
-                }
-                lower = Some(String::from(value));
-            }
-            "upperdir" => upper = Some(String::from(value)),
-            "workdir" => work = Some(String::from(value)),
-            _ => return Err(KernelError::NotSupported),
-        }
-    }
-    Ok(OverlayOptions {
-        lower: lower.ok_or(KernelError::InvalidArgument)?,
-        upper: upper.ok_or(KernelError::InvalidArgument)?,
-        work: work.ok_or(KernelError::InvalidArgument)?,
     })
 }
 
@@ -451,25 +434,6 @@ fn mount_ids_for_umount(target: &str, detach: bool) -> Vec<u64> {
         .collect()
 }
 
-pub fn clear_cgroup_mount(target: &str, detach: bool) -> bool {
-    let Ok(target) = path::normalize(target) else {
-        return false;
-    };
-    let mut slot = CGROUP_MOUNT_TARGET.lock();
-    let covered = match slot.as_deref() {
-        Some(current) => {
-            current == target || (detach && kernel_fs::mount::path_covers(&target, current))
-        }
-        None => false,
-    };
-    if covered {
-        *slot = None;
-        kernel_fs::cgroup2::clear_pid_cgroup_hook();
-        crate::proc_backend::clear_process_cgroups();
-    }
-    covered
-}
-
 /// Detach the mount at `target`.
 pub fn umount(target: &str) -> KernelResult<()> {
     umount_with_request(target, UmountRequest::Normal)
@@ -477,7 +441,7 @@ pub fn umount(target: &str) -> KernelResult<()> {
 
 /// Execute a neutral unmount request in the calling namespace.
 pub fn umount_with_request(target: &str, request: UmountRequest) -> KernelResult<()> {
-    permissions::require_sys_admin()?;
+    permissions::require_mount_authorization()?;
     let detach = matches!(request, UmountRequest::Detach);
     let ids = mount_ids_for_umount(target, detach);
     let result = if detach {
@@ -486,7 +450,9 @@ pub fn umount_with_request(target: &str, request: UmountRequest) -> KernelResult
         bump_result(with_vfs(|vfs| vfs.umount(target)))
     };
     if result.is_ok() {
-        clear_cgroup_mount(target, detach);
+        if let Some(hook) = *UNMOUNT_HOOK.lock() {
+            hook(target, detach);
+        }
         crate::fd::Inotify::notify_unmount(&ids);
     }
     result
@@ -500,7 +466,7 @@ pub fn mount_id_of_path(path: &str) -> Option<u64> {
         .map(|(mount, _)| mount.id())
 }
 
-/// Clone the live mount table for `/proc/mounts`.
+/// Clone the live mount table.
 pub fn mount_table() -> Vec<MountPoint> {
     mounts_current()
 }
@@ -566,7 +532,7 @@ pub fn set_mount_attrs(
     attr_clr: u32,
     recursive: bool,
 ) -> KernelResult<()> {
-    permissions::require_sys_admin()?;
+    permissions::require_mount_authorization()?;
     let target = absolute_mount_path(target)?;
     kernel_fs::mount::MountAttrUpdate::new(attr_set, attr_clr).validate()?;
     let nosymfollow = mount_attrs::NOSYMFOLLOW;
@@ -594,13 +560,16 @@ pub fn mount_nosuid_for_path(path: &str) -> bool {
 
 /// Open a mount tree in the calling namespace.
 pub fn open_tree_current(target: &str, clone: bool, recursive: bool) -> KernelResult<OpenTree> {
+    if clone {
+        permissions::require_mount_authorization()?;
+    }
     let target = absolute_mount_path(target)?;
     with_vfs_read(|vfs| vfs.open_tree(&target, clone, recursive))
 }
 
 /// Attach a detached mount tree to a user-visible target.
 pub fn attach_detached_tree(tree: &DetachedMountTree, target: &str) -> KernelResult<()> {
-    permissions::require_sys_admin()?;
+    permissions::require_mount_authorization()?;
     let target = absolute_mount_path(target)?;
     if target == "/" || crate::vfs::is_detached_mount_path(&target) {
         return Err(KernelError::Busy);

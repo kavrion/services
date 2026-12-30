@@ -27,14 +27,18 @@ use kernel_core::{KernelError, KernelResult};
 /// Largest interface name stored by `BindToDevice`.
 pub const MAX_DEVICE_NAME: usize = 16;
 
-/// Default send/receive buffer size for a new socket.
+/// Default send/receive buffer size for a new socket (KNA-1 neutral default).
+///
+/// This is the stored neutral buffer size before any `SO_SNDBUF`/`SO_RCVBUF`
+/// change; the compatibility personality reports/accepts it using its own
+/// wire policy.
 pub const DEFAULT_SOCKET_BUF: i32 = 212_992;
-/// Minimum stored receive buffer size.
+/// Minimum stored receive buffer size (KNA-1 neutral floor, 2304 bytes).
 const MIN_RECEIVE_BUFFER: i32 = 2_304;
-/// Minimum stored send buffer size.
+/// Minimum stored send buffer size (KNA-1 neutral floor, 4608 bytes).
 const MIN_SEND_BUFFER: i32 = 4_608;
-/// Basic unprivileged input cap for buffer-resize options; the stored value is
-/// twice this input cap, matching the Linux storage policy.
+/// Basic unprivileged input cap for buffer-resize options (4 MiB); the stored
+/// value is twice this input cap (8 MiB), matching the Linux storage policy.
 const MAX_SOCKET_BUF_INPUT: i32 = 4 * 1024 * 1024;
 
 /// Receive timestamp precision.
@@ -180,7 +184,11 @@ pub struct SockOptions {
 }
 
 impl SockOptions {
-    /// Neutral defaults before the socket sets anything.
+    /// Neutral KNA-1 defaults before the socket sets anything.
+    ///
+    /// Both buffers default to [`DEFAULT_SOCKET_BUF`] (212992 bytes), timeouts
+    /// are infinite (`Duration::ZERO`), flags are off, `Priority` is 0, and
+    /// TCP keepalive defaults are 7200/75/9 (idle/interval/count).
     pub const fn new() -> Self {
         Self {
             reuse_addr: false,
@@ -519,6 +527,12 @@ fn flag(value: SocketOptionValue) -> KernelResult<bool> {
     }
 }
 
+/// Apply the neutral KNA-1 socket buffer storage policy.
+///
+/// Negative inputs are invalid. Non-force requests cap the input at
+/// [`MAX_SOCKET_BUF_INPUT`] (4 MiB) before doubling to an 8 MiB stored value;
+/// force requests cap only at `i32::MAX / 2` before doubling. The doubled
+/// value is clamped up to `minimum` (2304 for receive, 4608 for send).
 fn doubled_buffer(value: SocketOptionValue, force: bool, minimum: i32) -> KernelResult<i32> {
     let value = integer(value)?;
     if value < 0 {
@@ -546,3 +560,114 @@ fn timeout_ms(value: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn int(value: i32) -> SocketOptionValue {
+        SocketOptionValue::Integer(value)
+    }
+
+    #[test]
+    fn kna1_socket_option_defaults_are_explicit_contract() {
+        assert_eq!(DEFAULT_SOCKET_BUF, 212_992);
+        assert_eq!(MIN_RECEIVE_BUFFER, 2_304);
+        assert_eq!(MIN_SEND_BUFFER, 4_608);
+        assert_eq!(MAX_SOCKET_BUF_INPUT, 4 * 1024 * 1024);
+        let options = SockOptions::new();
+        assert_eq!(options.recv_buf(), 212_992);
+        assert_eq!(options.send_buf(), 212_992);
+        assert_eq!(options.priority(), 0);
+        assert_eq!(options.recv_timeout_ms(), 0);
+        assert_eq!(options.send_timeout_ms(), 0);
+        assert!(!options.passcred());
+        assert!(!options.keepalive());
+        assert_eq!(options.keepalive_idle_ms(), 7_200_000);
+        assert_eq!(options.keepalive_interval_ms(), 75_000);
+        assert_eq!(options.keepalive_count(), 9);
+        assert_eq!(options.tos(), 0);
+        assert!(!options.tcp_nodelay());
+        assert!(options.bind_device().is_empty());
+        assert_eq!(options.timestamp_state(), TimestampState::default());
+    }
+
+    #[test]
+    fn kna1_socket_buffer_doubling_minimum_and_cap_policy() {
+        // Minimum stored buffers: receive 2304, send 4608.
+        assert_eq!(doubled_buffer(int(0), false, MIN_RECEIVE_BUFFER), Ok(2_304));
+        assert_eq!(
+            doubled_buffer(int(1_152), false, MIN_RECEIVE_BUFFER),
+            Ok(2_304)
+        );
+        assert_eq!(
+            doubled_buffer(int(1_153), false, MIN_RECEIVE_BUFFER),
+            Ok(2_306)
+        );
+        assert_eq!(
+            doubled_buffer(int(2_303), false, MIN_SEND_BUFFER),
+            Ok(4_608)
+        );
+        assert_eq!(
+            doubled_buffer(int(2_304), false, MIN_SEND_BUFFER),
+            Ok(4_608)
+        );
+        assert_eq!(
+            doubled_buffer(int(2_305), false, MIN_SEND_BUFFER),
+            Ok(4_610)
+        );
+        // Regular doubling.
+        assert_eq!(
+            doubled_buffer(int(65_536), false, MIN_RECEIVE_BUFFER),
+            Ok(131_072)
+        );
+        // Unprivileged input cap is 4 MiB, stored doubled to 8 MiB.
+        assert_eq!(
+            doubled_buffer(int(MAX_SOCKET_BUF_INPUT), false, MIN_RECEIVE_BUFFER),
+            Ok(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            doubled_buffer(int(8 * 1024 * 1024), false, MIN_RECEIVE_BUFFER),
+            Ok(8 * 1024 * 1024)
+        );
+        assert_eq!(
+            doubled_buffer(int(i32::MAX), false, MIN_SEND_BUFFER),
+            Ok(8 * 1024 * 1024)
+        );
+        // Force skips the unprivileged input cap but still clamps safely.
+        assert_eq!(
+            doubled_buffer(int(MAX_SOCKET_BUF_INPUT + 1), true, MIN_RECEIVE_BUFFER),
+            Ok(8 * 1024 * 1024 + 2)
+        );
+        assert_eq!(
+            doubled_buffer(int(i32::MAX), true, MIN_SEND_BUFFER),
+            Ok(i32::MAX - 1)
+        );
+        // Negative input is rejected.
+        assert_eq!(
+            doubled_buffer(int(-1), false, MIN_RECEIVE_BUFFER),
+            Err(KernelError::InvalidArgument)
+        );
+        // End-to-end set/get applies the same policy.
+        let mut options = SockOptions::new();
+        assert_eq!(
+            options.set(SocketOption::ReceiveBuffer, int(65_536), false),
+            Ok(())
+        );
+        assert_eq!(options.recv_buf(), 131_072);
+        assert_eq!(
+            options.set(SocketOption::SendBuffer, int(2_000), false),
+            Ok(())
+        );
+        assert_eq!(options.send_buf(), 4_608);
+        assert_eq!(
+            options.set(
+                SocketOption::ReceiveBufferForce,
+                int(MAX_SOCKET_BUF_INPUT + 1),
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(options.recv_buf(), 8 * 1024 * 1024 + 2);
+    }
+}

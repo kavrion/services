@@ -881,7 +881,7 @@ fn is_partition_of(name: &str, disk: &str) -> bool {
 }
 
 /// Re-read the partition table of disk `index`, replacing its `/dev/<disk>N`
-/// nodes. Called from `BLKRRPART` (`partprobe`/`blockdev --rereadpt`).
+/// nodes. Called by the block-device partition reread operation.
 pub fn reread_partitions(index: usize) -> KernelResult<()> {
     let capacity = capacity_sectors(index)?;
     let Some(disk) = disk_name(index) else {

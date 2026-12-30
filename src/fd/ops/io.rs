@@ -11,7 +11,7 @@ use kernel_fs::vfs::{CacheId, FileType, InodeRef};
 
 use crate::signals::{FILE_LIMIT, PIPE};
 
-use super::super::table::{FdObject, FileObject, fd_object};
+use super::super::table::{FdObject, FileObject, SealSet, fd_object};
 use super::meta::blocking_char_read;
 
 /// Read length from which `read(2)`/`pread(2)` bypass the page cache.
@@ -356,7 +356,7 @@ pub fn fd_pwrite(slot: usize, fd: u64, data: &[u8], offset: u64) -> KernelResult
             if file.path_only() || file.access_flags() == 0 {
                 return Err(KernelError::BadHandle);
             }
-            if file.seals() & super::super::table::F_SEAL_WRITE != 0 {
+            if file.seals().contains(SealSet::WRITE) {
                 return Err(KernelError::NotPermitted);
             }
             let result = file.inode().write(offset, data);
@@ -446,7 +446,7 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
         if file.path_only() || file.access_flags() == 0 {
             return Err(KernelError::BadHandle);
         }
-        if file.seals() & super::super::table::F_SEAL_WRITE != 0 {
+        if file.seals().contains(SealSet::WRITE) {
             return Err(KernelError::NotPermitted);
         }
         let result = file.write(data);
@@ -479,7 +479,7 @@ pub fn fd_write(slot: usize, fd: u64, data: &[u8]) -> KernelResult<usize> {
             if file.path_only() {
                 return Err(KernelError::BadHandle);
             }
-            if file.seals() & super::super::table::F_SEAL_WRITE != 0 {
+            if file.seals().contains(SealSet::WRITE) {
                 return Err(KernelError::NotPermitted);
             }
             file.write(data)

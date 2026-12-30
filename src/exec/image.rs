@@ -7,10 +7,9 @@
 //! A native-only build installs no format hook and therefore never interprets
 //! another personality's executable format.
 //!
-//! The neutral ELF64 parser in `kernel-libs` remains available to the
-//! compatibility `dynamic::plan_main` helper used by existing adapter tests,
-//! but the interpreter path, stack/auxv contracts and Linux-specific headers
-//! are owned by `abi-linux`.
+//! Concrete executable-format parsing (including any compatibility ELF64
+//! adapter) belongs to the ABI personality; this module only carries the
+//! neutral image description and hook contract.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -139,72 +138,4 @@ pub(crate) fn required_prefix_bytes(
         Some(format) => (format.required_prefix)(prefix, file_size, max_bytes),
         None => Ok(None),
     }
-}
-
-/// Convert a validated neutral ELF64 header and image bytes into an
-/// [`ImageInfo`] without interpreting ABI-specific headers.
-///
-/// Used by the `dynamic::plan_main` compatibility wrapper required by the
-/// existing adapter tests; the Linux personality performs its own validation
-/// and interpreter extraction in `abi-linux`.
-pub(crate) fn image_info_from_elf(
-    header: &kernel_libs::elf::Elf64Header,
-    elf: &[u8],
-) -> Option<ImageInfo> {
-    use kernel_libs::elf::{ET_DYN, ET_EXEC, PHDR_SIZE};
-
-    header.validate_image(elf).ok()?;
-    let kind = match header.e_type {
-        ET_EXEC => ImageKind::Fixed,
-        ET_DYN => ImageKind::PositionIndependent,
-        _ => return None,
-    };
-    let mut segments = Vec::new();
-    for index in 0..usize::from(header.e_phnum) {
-        let phase = header.program_header(elf, index).ok()?;
-        if !phase.is_load() || phase.p_memsz == 0 {
-            continue;
-        }
-        segments.push(ImageSegment {
-            offset: phase.p_offset,
-            file_size: phase.p_filesz,
-            vaddr: phase.p_vaddr,
-            mem_size: phase.p_memsz,
-            permissions: SegmentPermissions {
-                read: phase.is_readable(),
-                write: phase.is_writable(),
-                execute: phase.is_executable(),
-            },
-        });
-    }
-    let table_len = u64::from(header.e_phnum).checked_mul(PHDR_SIZE as u64)?;
-    let table_end = header.e_phoff.checked_add(table_len)?;
-    let mut phdr_vaddr = None;
-    for index in 0..usize::from(header.e_phnum) {
-        let phase = header.program_header(elf, index).ok()?;
-        if !phase.is_load() || !phase.is_readable() || phase.p_memsz == 0 {
-            continue;
-        }
-        let file_end = phase.p_offset.checked_add(phase.p_filesz)?;
-        if phase.p_offset > header.e_phoff || table_end > file_end {
-            continue;
-        }
-        let delta = header.e_phoff.checked_sub(phase.p_offset)?;
-        let vaddr = phase.p_vaddr.checked_add(delta)?;
-        let memory_end = phase.p_vaddr.checked_add(phase.p_memsz)?;
-        if vaddr.checked_add(table_len)? > memory_end {
-            continue;
-        }
-        phdr_vaddr = Some(vaddr);
-        break;
-    }
-    Some(ImageInfo {
-        kind,
-        entry: header.e_entry,
-        segments,
-        interpreter: None,
-        phdr_vaddr,
-        phnum: u64::from(header.e_phnum),
-        executable_stack: false,
-    })
 }

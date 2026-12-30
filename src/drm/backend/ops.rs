@@ -50,11 +50,6 @@ pub trait DrmBackendOps: Send + Sync {
     fn get_cap(&self, capability: Capability) -> Result<CapValue, DrmError>;
     fn unique_id(&self) -> &'static str;
 
-    fn acquire_master(&self, owner: u64) -> Result<(), DrmError>;
-    fn release_master(&self, owner: u64) -> Result<(), DrmError>;
-    fn is_master(&self, owner: u64) -> bool;
-    /// Drop the current master without owner validation (VT switch).
-    fn revoke_master(&self);
     /// Connector DPMS state.
     fn connector_dpms(&self) -> Dpms;
     /// Synthesized EDID blob of the connector.
@@ -64,8 +59,6 @@ pub trait DrmBackendOps: Send + Sync {
     /// Program the legacy CRTC gamma ramp.
     fn set_gamma_ramp(&self, ramp: Vec<u16>) -> Result<(), DrmError>;
 
-    fn get_magic(&self) -> u32;
-    fn auth_magic(&self, owner: u64, magic: u32) -> Result<(), DrmError>;
     fn vblank_sequence(&self) -> u32;
 
     fn get_resources(

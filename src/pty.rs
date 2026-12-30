@@ -1,4 +1,4 @@
-//! Minimal pseudo-terminal pairs for `/dev/ptmx` and `/dev/pts/N`.
+//! Minimal pseudo-terminal pairs for master and slave device paths.
 //!
 //! A [`PtyPair`] owns two 4 KiB queues: `master -> slave` line-discipline
 //! input and `slave -> master` terminal output. The pair also carries its own
@@ -17,19 +17,20 @@
 //! - Output post-processing with newline-to-CRLF turns output newlines into
 //!   CRLF for the master side.
 //!
-//! Pairs are numbered from a small static table. `/dev/ptmx` allocates the next
-//! free number and starts locked; `/dev/pts/N` opens the slave only while the
-//! pair exists and is unlocked. The Linux PTY ioctls live in the `abi-linux`
-//! personality; this module exposes the state they need.
+//! Pairs are numbered from a small static table. The configured master path
+//! allocates the next free number and starts locked; the configured slave
+//! prefix opens a slave only while the pair exists and is unlocked. ABI PTY
+//! ioctls live in the ABI personality; this module exposes the state they
+//! need.
 //!
 //! Empty and full queues report [`KernelError::WouldBlock`]; the syscall layer
 //! maps that to a blocking `Pending::PtyRead`/`PtyWrite` operation or `EAGAIN`
 //! for non-blocking descriptors. The controlling terminal is stored per
-//! session in `process::tty`, so `/dev/tty` resolves to this slave while the
-//! pair is attached. The slave enforces background read/write stop rules and
-//! a window-size change raises the window-change event for the foreground
-//! group. Writes to a closed peer use `EIO` (Linux PTY semantics); `EPIPE` is
-//! reserved for anonymous pipes.
+//! session in `process::tty`, so the configured controlling-terminal path
+//! resolves to this slave while the pair is attached. The slave enforces
+//! background read/write stop rules and a window-size change raises the
+//! window-change event for the foreground group. Writes to a closed peer use
+//! `EIO` (POSIX PTY semantics); `EPIPE` is reserved for anonymous pipes.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -51,34 +52,108 @@ pub const PTY_MAX: usize = 256;
 /// Paths intercepted by the descriptor layer before the VFS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtyPath {
-    /// `/dev/ptmx`: allocate a new pair and open its master.
+    /// Master device path: allocate a new pair and open its master.
     Master,
-    /// `/dev/pts/N`: open the slave of pair `N`.
+    /// Slave device path: open the slave of pair `N`.
     Slave(u32),
 }
 
-/// Classify an absolute path as a PTY node.
+/// Hook parsing a logical path into a descriptor alias number.
+pub type FdAliasHook = fn(&str, u64) -> Option<u64>;
+
+/// Device path aliases recognized by the descriptor layer.
 ///
-/// The check is purely syntactic: `/dev/ptmx` and `/dev/pts/<decimal digits>`
-/// match, while directories, relative paths, extra components and non-digit
-/// suffixes do not. Existence and the lock flag are checked by [`open_slave`].
+/// ABI personalities install their own policy; the neutral default recognizes
+/// no aliases so native configurations keep ordinary VFS semantics.
+#[derive(Clone, Copy, Debug)]
+pub struct DevPathPolicy {
+    /// Exact paths that allocate a PTY master.
+    pub pty_masters: &'static [&'static str],
+    /// Prefix for numbered PTY slave paths (`<prefix><number>`).
+    pub pty_slaves: Option<&'static str>,
+    /// Exact path selecting the process controlling terminal.
+    pub controlling_tty: Option<&'static str>,
+    /// Exact descriptor aliases and their descriptor numbers.
+    pub stdio_aliases: &'static [(&'static str, u64)],
+    /// Prefix for numeric descriptor aliases (`<prefix><number>`).
+    pub fd_alias_prefix: Option<&'static str>,
+    /// ABI-specific descriptor alias parser for paths outside the prefixes.
+    pub extra_fd_alias: Option<FdAliasHook>,
+}
+
+/// Neutral device path policy with no aliases.
+pub const DEFAULT_DEV_PATH_POLICY: DevPathPolicy = DevPathPolicy {
+    pty_masters: &[],
+    pty_slaves: None,
+    controlling_tty: None,
+    stdio_aliases: &[],
+    fd_alias_prefix: None,
+    extra_fd_alias: None,
+};
+
+static DEV_PATH_POLICY: SpinLock<DevPathPolicy> = SpinLock::new(DEFAULT_DEV_PATH_POLICY);
+
+/// Install the device path alias policy used by descriptor opens.
+pub fn set_dev_path_policy(policy: DevPathPolicy) {
+    *DEV_PATH_POLICY.lock() = policy;
+}
+
+/// Restore the neutral default with no device path aliases.
+pub fn clear_dev_path_policy() {
+    *DEV_PATH_POLICY.lock() = DEFAULT_DEV_PATH_POLICY;
+}
+
+/// Snapshot of the active device path policy.
+pub fn dev_path_policy() -> DevPathPolicy {
+    *DEV_PATH_POLICY.lock()
+}
+
+/// Classify an absolute path as a PTY node using the installed policy.
+///
+/// The check is purely syntactic; existence and the lock flag are checked by
+/// [`open_slave`].
 pub fn classify_path(path: &str) -> Option<PtyPath> {
-    if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
+    let policy = dev_path_policy();
+    if policy.pty_masters.contains(&path) {
         return Some(PtyPath::Master);
     }
-    let number = path.strip_prefix("/dev/pts/")?;
+    let number = path.strip_prefix(policy.pty_slaves?)?;
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     number.parse::<u32>().ok().map(PtyPath::Slave)
 }
 
+/// True when `path` is the installed controlling-terminal alias.
+pub fn is_controlling_tty(path: &str) -> bool {
+    dev_path_policy().controlling_tty == Some(path)
+}
+
+/// Resolve a logical descriptor alias using the installed policy.
+pub fn parse_fd_alias(logical: &str, current_pid: u64) -> Option<u64> {
+    let policy = dev_path_policy();
+    if let Some((_, fd)) = policy
+        .stdio_aliases
+        .iter()
+        .find(|(path, _)| *path == logical)
+    {
+        return Some(*fd);
+    }
+    if let Some(prefix) = policy.fd_alias_prefix
+        && let Some(rest) = logical.strip_prefix(prefix)
+        && !rest.is_empty()
+        && rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return rest.parse::<u64>().ok();
+    }
+    (policy.extra_fd_alias?)(logical, current_pid)
+}
+
 /// Express a canonical global path relative to the process's logical root.
 ///
-/// Systemd and its children run after the initramfs `chroot("/mnt")`, so their
-/// descriptor-layer paths are canonical global names such as
-/// `/mnt/dev/ptmx` and `/mnt/dev/pts/3`. The logical root `/` keeps paths
-/// unchanged; paths outside the root return `None`.
+/// Processes with a logical root prefix keep their descriptor-layer paths as
+/// canonical global names such as `<root>/...`. The logical root `/` keeps
+/// paths unchanged; paths outside the root return `None`.
 pub fn dev_path_in_root<'a>(root: &str, path: &'a str) -> Option<&'a str> {
     if root == "/" {
         return Some(path);
@@ -604,7 +679,7 @@ impl Drop for PtyEnd {
 /// Static pair table; numbers are reused once both ends close.
 static PTYS: SpinLock<[Option<Arc<PtyPair>>; PTY_MAX]> = SpinLock::new([const { None }; PTY_MAX]);
 
-/// Allocate and lock a new pair for `/dev/ptmx`.
+/// Allocate and lock a new pair for a configured PTY master path.
 pub fn open_master() -> KernelResult<Arc<PtyPair>> {
     let mut table = PTYS.lock();
     let Some(number) = table.iter().position(Option::is_none) else {

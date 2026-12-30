@@ -6,10 +6,11 @@ use crate::process::pending::{PENDING_TEST_LOCK, has_pending, take_pending};
 use crate::process::table::{
     AltStack, Cwd, INIT, PROCESSES, Process, ProcessExitStatus, ProcessTable, process_ids,
 };
-use crate::sched::NICE_0_LOAD;
+use crate::sched::DEFAULT_WEIGHT;
 use crate::signals::{CHILD_BIT, KILL, STOP, TERMINATE, TSTP, signal_bit};
 use crate::user::USER_STACK_BOTTOM;
 use kernel_core::KernelError;
+use kernel_core::arch::TaskFrame as InterruptFrame;
 use kernel_core::fpu;
 use kernel_core::mem::Frame;
 use kernel_core::task::TaskState;
@@ -40,7 +41,7 @@ fn fake_process(pid: u64, ppid: u64, state: TaskState, exit_status: ProcessExitS
         vruntime: 0,
         utime_ns: 0,
         stime_ns: 0,
-        weight: NICE_0_LOAD,
+        weight: DEFAULT_WEIGHT,
         brk: 0x0060_0000,
         mmap_base: USER_STACK_BOTTOM,
         cwd: Cwd::root(),

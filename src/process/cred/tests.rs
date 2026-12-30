@@ -10,7 +10,7 @@ use super::{
 use crate::process::fork::child_credentials;
 use crate::process::table::{Process, ProcessTable};
 use crate::process::test_support;
-use kavrion_abi::caps::{CHOWN, KILL, LAST_CAP, SETGID, SETUID, SYS_ADMIN};
+use kavrion_abi::caps::{CHOWN, KILL, LAST_CAP, SYS_ADMIN};
 use kernel_core::KernelError;
 use kernel_core::task::TaskState;
 
@@ -232,170 +232,6 @@ fn unprivileged() -> Credentials {
 }
 
 #[test]
-fn privileged_setuid_moves_real_effective_and_saved() {
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(
-        (creds.uid, creds.euid, creds.suid, creds.fsuid),
-        (1000, 1000, 1000, 1000)
-    );
-    assert_eq!(
-        (creds.gid, creds.egid, creds.sgid, creds.fsgid),
-        (0, 0, 0, 0)
-    );
-}
-
-#[test]
-fn unprivileged_setuid_only_matches_current_ids() {
-    let mut creds = unprivileged();
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(creds.apply_setuid(2000), Err(KernelError::NotPermitted));
-    assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 1000, 1000));
-
-    // Only the effective ID changes, the real and saved IDs stay put.
-    let mut creds = unprivileged();
-    creds.suid = 2000;
-    assert_eq!(creds.apply_setuid(2000), Ok(()));
-    assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 2000, 2000));
-}
-
-#[test]
-fn setreuid_uses_sentinels_and_updates_the_saved_id() {
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setreuid(Some(100), Some(200)), Ok(()));
-    assert_eq!((creds.uid, creds.euid, creds.suid), (100, 200, 200));
-    assert_eq!(creds.fsuid, 200);
-
-    // The `-1` effective sentinel keeps the effective ID and lets a real-ID
-    // change refresh the saved ID from it.
-    let mut creds = unprivileged();
-    creds.suid = 0;
-    assert_eq!(creds.apply_setreuid(Some(1000), None), Ok(()));
-    assert_eq!((creds.uid, creds.euid, creds.suid), (1000, 1000, 1000));
-}
-
-#[test]
-fn setresuid_sentinel_leaves_ids_untouched() {
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setresuid(None, Some(1000), None), Ok(()));
-    assert_eq!((creds.uid, creds.euid, creds.suid), (0, 1000, 0));
-    assert_eq!(creds.fsuid, 1000);
-
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setresgid(None, Some(1000), Some(2000)), Ok(()));
-    assert_eq!((creds.gid, creds.egid, creds.sgid), (0, 1000, 2000));
-    assert_eq!(creds.fsgid, 1000);
-}
-
-#[test]
-fn setresuid_rejects_unprivileged_foreign_ids_without_partial_updates() {
-    let mut creds = unprivileged();
-    assert_eq!(
-        creds.apply_setresuid(Some(2000), None, None),
-        Err(KernelError::NotPermitted)
-    );
-    assert_eq!(
-        creds.apply_setresgid(None, Some(2000), None),
-        Err(KernelError::NotPermitted)
-    );
-    assert_eq!(creds, unprivileged());
-
-    // A request inside the current {real, effective, saved} set is accepted.
-    assert_eq!(creds.apply_setresuid(Some(1000), None, None), Ok(()));
-    assert_eq!(creds.apply_setresgid(Some(1000), None, None), Ok(()));
-}
-
-#[test]
-fn setregid_updates_the_saved_group_and_filesystem_id() {
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setregid(Some(100), Some(200)), Ok(()));
-    assert_eq!((creds.gid, creds.egid, creds.sgid), (100, 200, 200));
-    assert_eq!(creds.fsgid, 200);
-}
-
-#[test]
-fn setuid_away_from_root_drops_permitted_and_effective() {
-    let mut creds = Credentials::root();
-    creds.caps.ambient = 1 << CHOWN;
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(creds.caps.permitted, 0);
-    assert_eq!(creds.caps.effective, 0);
-    assert_eq!(creds.caps.ambient, 0);
-}
-
-#[test]
-fn keepcap_flags_preserve_permitted_but_clear_effective() {
-    let mut creds = Credentials::root();
-    creds.policy.insert(PrivilegePolicy::KEEP_CAPS);
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
-    assert_eq!(creds.caps.effective, 0);
-
-    let mut creds = Credentials::root();
-    creds
-        .policy
-        .insert(PrivilegePolicy::RETAIN_CAPS_ON_ID_CHANGE);
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
-    assert_eq!(creds.caps.effective, 0);
-}
-
-#[test]
-fn frozen_id_fixup_preserves_every_capability_set() {
-    let mut creds = Credentials::root();
-    creds.policy.insert(PrivilegePolicy::FREEZE_ID_FIXUP);
-    creds.caps.ambient = 1 << CHOWN;
-    assert_eq!(creds.apply_setuid(1000), Ok(()));
-    assert_eq!(creds.caps.permitted, CapabilitySets::ALL_KNOWN);
-    assert_eq!(creds.caps.effective, CapabilitySets::ALL_KNOWN);
-    assert_eq!(creds.caps.ambient, 1 << CHOWN);
-}
-
-#[test]
-fn returning_to_root_promotes_permitted_into_effective() {
-    let mut creds = unprivileged();
-    creds.caps.permitted = (1 << CHOWN) | (1 << SETUID);
-    creds.caps.effective = 1 << SETUID;
-    assert_eq!(creds.apply_setresuid(None, Some(0), None), Ok(()));
-    assert_eq!(creds.euid, 0);
-    assert_eq!(creds.fsuid, 0);
-    assert_eq!(creds.caps.effective, creds.caps.permitted);
-}
-
-#[test]
-fn ambient_is_cleared_when_euid_or_fsuid_leave_root() {
-    let mut creds = Credentials::root();
-    creds.caps.ambient = 1 << CHOWN;
-    assert_eq!(creds.apply_setresuid(None, Some(1000), None), Ok(()));
-    assert_eq!(creds.caps.ambient, 0);
-
-    let mut creds = Credentials::root();
-    creds.caps.ambient = 1 << CHOWN;
-    assert_eq!(creds.apply_setfsuid(1000), 0);
-    assert_eq!(creds.fsuid, 1000);
-    assert_eq!(creds.caps.ambient, 0);
-}
-
-#[test]
-fn setfsuid_returns_the_previous_id_and_respects_the_allowed_set() {
-    let mut creds = Credentials::root();
-    assert_eq!(creds.apply_setfsuid(1000), 0);
-    assert_eq!(creds.fsuid, 1000);
-    assert_eq!(creds.apply_setfsuid(1000), 1000);
-
-    let mut creds = unprivileged();
-    creds.suid = 0;
-    assert_eq!(creds.apply_setfsuid(2000), 1000);
-    assert_eq!(creds.fsuid, 1000);
-    assert_eq!(creds.apply_setfsuid(2000), 1000);
-    // The saved ID and the sentinel both allow the change.
-    assert_eq!(creds.apply_setfsuid(0), 1000);
-    assert_eq!(creds.fsuid, 0);
-    assert_eq!(creds.apply_setfsuid(u32::MAX), 0);
-    assert_eq!(creds.fsuid, 0);
-}
-
-#[test]
 fn after_exec_keeps_root_functional() {
     let mut creds = Credentials::root();
     creds.caps.ambient = 1 << CHOWN;
@@ -441,16 +277,6 @@ fn after_exec_honours_disabled_root_bypass() {
     assert_eq!(creds.euid, 0);
     assert_eq!(creds.caps.permitted, 0);
     assert_eq!(creds.caps.effective, 0);
-}
-
-#[test]
-fn gid_changes_do_not_touch_capabilities() {
-    let mut creds = Credentials::root();
-    creds.caps.effective = 1 << SETGID;
-    creds.caps.permitted = 1 << SETGID;
-    assert_eq!(creds.apply_setgid(1000), Ok(()));
-    assert_eq!(creds.caps.effective, 1 << SETGID);
-    assert_eq!(creds.caps.permitted, 1 << SETGID);
 }
 
 #[test]

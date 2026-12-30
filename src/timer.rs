@@ -7,7 +7,7 @@
 //! state is neutral nanoseconds or `Timespec`; user-layout marshalling lives in
 //! the active ABI personality.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kavrion_abi::types::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
@@ -51,6 +51,12 @@ const EMPTY_REAL_TIMER: RealTimer = RealTimer {
 
 static REAL_TIMERS: SpinLock<[RealTimer; ALARM_SLOTS]> =
     SpinLock::new([EMPTY_REAL_TIMER; ALARM_SLOTS]);
+static REAL_ARMED: AtomicUsize = AtomicUsize::new(0);
+
+fn publish_real_armed(timers: &[RealTimer; ALARM_SLOTS]) {
+    let armed = timers.iter().filter(|entry| entry.pid != 0).count();
+    REAL_ARMED.store(armed, Ordering::Release);
+}
 
 /// Current nanoseconds-per-tick estimate (calibrated or nominal fallback).
 pub fn calibrated_nanos_per_tick() -> u64 {
@@ -124,6 +130,9 @@ pub fn tick_deadline_for(now_ns: u64, deadline_ns: u64, now_ticks: u64) -> u64 {
 
 /// Remaining nanoseconds and interval of `pid`'s real timer at `now_ns`.
 pub fn real_timer_state(pid: u64, now_ns: u64) -> Option<(u64, u64)> {
+    if REAL_ARMED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let timers = REAL_TIMERS.lock();
     let entry = timers.iter().find(|entry| entry.pid == pid)?;
     Some((entry.deadline_ns.saturating_sub(now_ns), entry.interval_ns))
@@ -146,6 +155,7 @@ pub fn set_real_timer(pid: u64, now_ns: u64, value_ns: u64, interval_ns: u64) {
                 *entry = EMPTY_REAL_TIMER;
             }
         }
+        publish_real_armed(&timers);
         return;
     }
     let index = timers
@@ -158,12 +168,17 @@ pub fn set_real_timer(pid: u64, now_ns: u64, value_ns: u64, interval_ns: u64) {
         deadline_ns: now_ns.saturating_add(value_ns),
         interval_ns,
     };
+    publish_real_armed(&timers);
 }
 
 /// Collect real timers expired at `now_ns` into `out` and rearm periodic ones.
 pub fn take_expired_real_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
+    if REAL_ARMED.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let mut timers = REAL_TIMERS.lock();
     let mut count = 0;
+    let mut removed = false;
     for entry in timers.iter_mut() {
         if entry.pid == 0 || entry.deadline_ns > now_ns {
             continue;
@@ -174,6 +189,7 @@ pub fn take_expired_real_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
         }
         if entry.interval_ns == 0 {
             *entry = EMPTY_REAL_TIMER;
+            removed = true;
         } else {
             let behind = now_ns
                 .saturating_sub(entry.deadline_ns)
@@ -187,6 +203,9 @@ pub fn take_expired_real_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
             }
         }
     }
+    if removed {
+        publish_real_armed(&timers);
+    }
     count
 }
 
@@ -195,6 +214,9 @@ pub fn take_expired_real_timers_at(now_ns: u64, out: &mut [u64]) -> usize {
 /// Also expires POSIX timers. Called from the timer hook without holding
 /// `PROCESSES`.
 pub fn take_expired_timers(out: &mut [u64]) -> usize {
+    if REAL_ARMED.load(Ordering::Acquire) == 0 && !posix::has_armed_timers() {
+        return 0;
+    }
     let now_ns = monotonic_nanos();
     let count = take_expired_real_timers_at(now_ns, out);
     posix::expire_timers(now_ns);
@@ -203,7 +225,12 @@ pub fn take_expired_timers(out: &mut [u64]) -> usize {
 
 /// Earliest deadline among armed real and POSIX timers as an absolute tick.
 pub fn next_alarm_deadline() -> Option<u64> {
-    let real_deadline = {
+    let real_armed = REAL_ARMED.load(Ordering::Acquire) != 0;
+    let posix_armed = posix::has_armed_timers();
+    if !real_armed && !posix_armed {
+        return None;
+    }
+    let real_deadline = if real_armed {
         let timers = REAL_TIMERS.lock();
         let mut earliest: Option<u64> = None;
         for entry in timers.iter().filter(|entry| entry.pid != 0) {
@@ -211,8 +238,15 @@ pub fn next_alarm_deadline() -> Option<u64> {
                 Some(earliest.map_or(entry.deadline_ns, |current| current.min(entry.deadline_ns)));
         }
         earliest
+    } else {
+        None
     };
-    let deadline_ns = match (real_deadline, posix::next_deadline_ns()) {
+    let posix_deadline = if posix_armed {
+        posix::next_deadline_ns()
+    } else {
+        None
+    };
+    let deadline_ns = match (real_deadline, posix_deadline) {
         (Some(real), Some(posix)) => Some(real.min(posix)),
         (real, posix) => real.or(posix),
     }?;
@@ -332,3 +366,66 @@ pub fn absolute_deadline(now_ns: u64, now_clock_ns: u64, target_ns: u64) -> Opti
 pub use posix::{
     TimerUpdate, create_timer, delete_timer, set_timer_time, timer_overrun, timer_time,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn perf_timer_empty_100k() {
+        let mut out = [0u64; ALARM_SLOTS];
+        let mut expire_samples = [0u128; 3];
+        let mut deadline_samples = [0u128; 3];
+        let mut checksum = 0usize;
+        for sample in 0..3 {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                checksum = checksum.wrapping_add(take_expired_timers(&mut out));
+            }
+            expire_samples[sample] = start.elapsed().as_nanos();
+
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                checksum = checksum.wrapping_add(next_alarm_deadline().is_some() as usize);
+            }
+            deadline_samples[sample] = start.elapsed().as_nanos();
+        }
+        expire_samples.sort_unstable();
+        deadline_samples.sort_unstable();
+        assert_eq!(checksum, 0);
+        println!(
+            "perf_timer_empty_100k take_expired median_ns={} samples={:?} next_alarm_deadline median_ns={} samples={:?}",
+            expire_samples[1], expire_samples, deadline_samples[1], deadline_samples
+        );
+    }
+
+    #[test]
+    fn real_timer_armed_count_tracks_expiry_rearm_and_disarm() {
+        let pid = 909_090;
+        set_real_timer(pid, 10_000, 0, 0);
+        assert_eq!(REAL_ARMED.load(Ordering::Acquire), 0);
+        assert_eq!(real_timer_state(pid, 10_000), None);
+        let mut out = [0u64; ALARM_SLOTS];
+        assert_eq!(take_expired_real_timers_at(20_000, &mut out), 0);
+
+        set_real_timer(pid, 10_000, 5_000, 0);
+        assert_eq!(REAL_ARMED.load(Ordering::Acquire), 1);
+        assert_eq!(real_timer_state(pid, 12_000), Some((3_000, 0)));
+        assert_eq!(take_expired_real_timers_at(14_000, &mut out), 0);
+        assert_eq!(take_expired_real_timers_at(15_000, &mut out), 1);
+        assert_eq!(out[0], pid);
+        assert_eq!(REAL_ARMED.load(Ordering::Acquire), 0);
+        assert_eq!(real_timer_state(pid, 15_000), None);
+
+        set_real_timer(pid, 10_000, 5_000, 4_000);
+        assert_eq!(take_expired_real_timers_at(15_000, &mut out), 1);
+        assert_eq!(real_timer_state(pid, 15_000), Some((4_000, 4_000)));
+        assert_eq!(take_expired_real_timers_at(18_000, &mut out), 0);
+        assert_eq!(take_expired_real_timers_at(19_000, &mut out), 1);
+        assert_eq!(REAL_ARMED.load(Ordering::Acquire), 1);
+        set_real_timer(pid, 19_000, 0, 0);
+        assert_eq!(REAL_ARMED.load(Ordering::Acquire), 0);
+    }
+}

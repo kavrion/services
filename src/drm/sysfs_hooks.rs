@@ -2,16 +2,15 @@
 //!
 //! `kernel-fs` cannot depend on `kernel`, so sysfs queries the live DRM
 //! backend through function-pointer hooks registered here from [`super::init`].
-//! The hooks also drive DRM master revocation when the active VT changes and
-//! publish the active VT number back to `/sys/class/tty/tty0/active`.
+//! The hooks publish neutral connector snapshots and the active VT number;
+//! ABI personality views render their own class names and attribute text.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kernel_core::sync::SpinLock;
-use kernel_fs::sysfs::DrmConnectorInfo;
+use kernel_fs::sysfs::{DrmConnectionState, DrmConnectorInfo, DrmConnectorType, DrmDpms};
 use kernel_gfx::drm::{ConnectionState, ConnectorType, DisplayMode, Dpms, MOCK_CRTC_ID};
 
 use super::backend::DrmBackendOps;
@@ -27,33 +26,54 @@ pub fn install(backend: &Arc<dyn DrmBackendOps>) {
 }
 
 fn on_vt_switch(_active: u16) {
-    let backend = BACKEND.lock().clone();
-    if let Some(backend) = backend {
-        backend.revoke_master();
-    }
+    super::notify_vt_switch();
 }
 
-fn vt_active_hook() -> String {
-    format!("tty{}", crate::console::console_vt_active())
+fn vt_active_hook() -> u16 {
+    crate::console::console_vt_active()
 }
 
-fn connector_type_name(kind: ConnectorType) -> &'static str {
+fn connector_type(kind: ConnectorType) -> DrmConnectorType {
     match kind {
-        ConnectorType::Virtual => "Virtual",
-        ConnectorType::DisplayPort => "DisplayPort",
-        ConnectorType::HdmiA => "HDMI-A",
-        ConnectorType::Edp => "eDP",
-        _ => "Unknown",
+        ConnectorType::Unknown => DrmConnectorType::Unknown,
+        ConnectorType::Vga => DrmConnectorType::Vga,
+        ConnectorType::DviI => DrmConnectorType::DviI,
+        ConnectorType::DviD => DrmConnectorType::DviD,
+        ConnectorType::DviA => DrmConnectorType::DviA,
+        ConnectorType::Composite => DrmConnectorType::Composite,
+        ConnectorType::SVideo => DrmConnectorType::SVideo,
+        ConnectorType::Lvds => DrmConnectorType::Lvds,
+        ConnectorType::Component => DrmConnectorType::Component,
+        ConnectorType::NinePinDin => DrmConnectorType::NinePinDin,
+        ConnectorType::DisplayPort => DrmConnectorType::DisplayPort,
+        ConnectorType::HdmiA => DrmConnectorType::HdmiA,
+        ConnectorType::HdmiB => DrmConnectorType::HdmiB,
+        ConnectorType::Tv => DrmConnectorType::Tv,
+        ConnectorType::Edp => DrmConnectorType::Edp,
+        ConnectorType::Virtual => DrmConnectorType::Virtual,
+        ConnectorType::Dsi => DrmConnectorType::Dsi,
+        ConnectorType::Dpi => DrmConnectorType::Dpi,
+        ConnectorType::Writeback => DrmConnectorType::Writeback,
+        ConnectorType::Spi => DrmConnectorType::Spi,
+        ConnectorType::Usb => DrmConnectorType::Usb,
     }
 }
 
-fn dpms_name(value: Dpms) -> String {
-    String::from(match value {
-        Dpms::On => "On",
-        Dpms::Standby => "Standby",
-        Dpms::Suspend => "Suspend",
-        Dpms::Off => "Off",
-    })
+fn connection_state(state: ConnectionState) -> DrmConnectionState {
+    match state {
+        ConnectionState::Connected => DrmConnectionState::Connected,
+        ConnectionState::Disconnected => DrmConnectionState::Disconnected,
+        ConnectionState::Unknown => DrmConnectionState::Unknown,
+    }
+}
+
+fn dpms_state(value: Dpms) -> DrmDpms {
+    match value {
+        Dpms::On => DrmDpms::On,
+        Dpms::Standby => DrmDpms::Standby,
+        Dpms::Suspend => DrmDpms::Suspend,
+        Dpms::Off => DrmDpms::Off,
+    }
 }
 
 fn drm_connectors_hook() -> Vec<DrmConnectorInfo> {
@@ -87,22 +107,13 @@ fn drm_connectors_hook() -> Vec<DrmConnectorInfo> {
             .as_ref()
             .is_some_and(|crtc| crtc.is_enabled() && crtc.connector_id == info.id);
         out.push(DrmConnectorInfo {
-            name: format!(
-                "card0-{}-{}",
-                connector_type_name(info.connector_type),
-                info.connector_type_id
-            ),
-            status: String::from(if info.connection == ConnectionState::Connected {
-                "connected"
-            } else if info.connection == ConnectionState::Disconnected {
-                "disconnected"
-            } else {
-                "unknown"
-            }),
+            connector_type: connector_type(info.connector_type),
+            connector_type_id: info.connector_type_id,
+            connection: connection_state(info.connection),
             modes: mode_names,
             edid: backend.connector_edid().unwrap_or_default(),
             enabled,
-            dpms: dpms_name(backend.connector_dpms()),
+            dpms: dpms_state(backend.connector_dpms()),
         });
     }
     out

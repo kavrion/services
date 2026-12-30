@@ -4,12 +4,11 @@
 //! delegates user-record serialization to the ABI personality through a
 //! [`SignalWaitWriter`] hook; without a hook the call reports `NotSupported`.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kernel_core::KernelError;
+use kernel_core::arch::TaskFrame;
 use kernel_core::arch::monotonic_nanos;
-use kernel_core::arch::x86_64::exceptions::InterruptFrame;
 use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 
 use crate::fd::QueuedSiginfo;
@@ -34,16 +33,16 @@ pub struct SignalWaitInfo {
 /// `root`. `None` represents the no-info case.
 pub type SignalWaitWriter = fn(root: Frame, info_ptr: u64, info: Option<SignalWaitInfo>) -> bool;
 
-static SIGNAL_WAIT_WRITER: AtomicUsize = AtomicUsize::new(0);
+static SIGNAL_WAIT_WRITER: SpinLock<Option<SignalWaitWriter>> = SpinLock::new(None);
 
 /// Install the ABI writer used to serialize signal-wait info records.
 pub fn set_signal_wait_writer(writer: SignalWaitWriter) {
-    SIGNAL_WAIT_WRITER.store(writer as usize, Ordering::Release);
+    *SIGNAL_WAIT_WRITER.lock() = Some(writer);
 }
 
 /// Whether an ABI signal-wait writer hook is currently installed.
 pub fn signal_wait_writer_registered() -> bool {
-    SIGNAL_WAIT_WRITER.load(Ordering::Acquire) != 0
+    SIGNAL_WAIT_WRITER.lock().is_some()
 }
 
 /// Serialize and write a neutral signal-wait payload through the ABI hook.
@@ -54,13 +53,10 @@ pub fn write_signal_wait_info(root: Frame, info_ptr: u64, info: Option<SignalWai
     if info_ptr == 0 {
         return true;
     }
-    let raw = SIGNAL_WAIT_WRITER.load(Ordering::Acquire);
-    if raw == 0 {
+    let writer = *SIGNAL_WAIT_WRITER.lock();
+    let Some(writer) = writer else {
         return false;
-    }
-    // SAFETY: only `set_signal_wait_writer` writes this atomic and it always
-    // stores a function pointer with the `SignalWaitWriter` signature.
-    let writer: SignalWaitWriter = unsafe { core::mem::transmute(raw) };
+    };
     writer(root, info_ptr, info)
 }
 
@@ -97,7 +93,7 @@ pub fn signal_wait_info(signal: u64, queued: Option<QueuedSiginfo>) -> SignalWai
 pub fn complete_signal_wait(
     table: &mut ProcessTable,
     slot: usize,
-    frame: *mut InterruptFrame,
+    frame: *mut TaskFrame,
     mask: u64,
     info_ptr: u64,
     deadline_ns: Option<u64>,
@@ -148,5 +144,42 @@ pub fn complete_signal_wait(
 fn set_state(table: &mut ProcessTable, slot: usize, state: TaskState) {
     if let Some(process) = table.slots.get_mut(slot).and_then(|slot| slot.as_mut()) {
         process.state = state;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITTEN_PTR: AtomicU64 = AtomicU64::new(0);
+
+    fn test_signal_wait_writer(root: Frame, info_ptr: u64, _info: Option<SignalWaitInfo>) -> bool {
+        WRITTEN_PTR.store(info_ptr, Ordering::Relaxed);
+        root.start().get() == 0 && info_ptr == 4
+    }
+
+    #[test]
+    fn signal_wait_writer_set_clear_and_fallback() {
+        let previous = *SIGNAL_WAIT_WRITER.lock();
+        *SIGNAL_WAIT_WRITER.lock() = None;
+
+        assert!(!signal_wait_writer_registered());
+        assert!(write_signal_wait_info(Frame::default(), 0, None));
+        assert!(!write_signal_wait_info(Frame::default(), 4, None));
+
+        set_signal_wait_writer(test_signal_wait_writer);
+        assert!(signal_wait_writer_registered());
+        assert!(write_signal_wait_info(Frame::default(), 4, None));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 4);
+        assert!(!write_signal_wait_info(Frame::default(), 8, None));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *SIGNAL_WAIT_WRITER.lock() = None;
+        assert!(!signal_wait_writer_registered());
+        assert!(!write_signal_wait_info(Frame::default(), 4, None));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *SIGNAL_WAIT_WRITER.lock() = previous;
     }
 }
