@@ -224,6 +224,49 @@ pub fn identity_at(path: &str, follow_final: bool) -> KernelResult<InodeIdentity
     Ok(inode_identity_with_mount(&*inode, mount.id()))
 }
 
+pub(crate) fn watch_identity(
+    path: &str,
+    follow_final: bool,
+    creds: &FsCredentials,
+) -> KernelResult<InodeIdentity> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    if follow_final {
+        if let Some(target) = dev_virtual_link_target(&absolute) {
+            let parent = absolute.rsplit_once('/').map_or("/", |(parent, _)| parent);
+            let resolved = path::resolve_at(parent, &target)?;
+            if resolved == absolute {
+                return Err(KernelError::SymlinkLoop);
+            }
+            return watch_identity(&resolved, true, creds);
+        }
+        if matches!(dev_virtual_path(&absolute), Some((_, None))) {
+            let meta = dev_virtual_dir_meta();
+            check_virtual_read(&meta, creds)?;
+            return Ok(virtual_identity(&absolute, &meta));
+        }
+    } else if let Some(meta) = dev_virtual_meta(&absolute) {
+        check_virtual_read(&meta, creds)?;
+        return Ok(virtual_identity(&absolute, &meta));
+    }
+    let (mount, normalized) = mount_snapshot_current(&absolute)?;
+    let inode = if follow_final {
+        walk_mount_as(&mount, &normalized, creds)?
+    } else {
+        walk_mount_nofollow_as(&mount, &normalized, creds)?
+    };
+    crate::vfs::permissions::check_access_with(inode.as_ref(), 4, creds)?;
+    Ok(inode_identity_with_mount(&*inode, mount.id()))
+}
+
+fn check_virtual_read(meta: &Metadata, creds: &FsCredentials) -> KernelResult<()> {
+    let mode = kavrion_abi::types::Mode::new(meta.mode);
+    kernel_fs::vfs::InodeMeta::new(mode, meta.uid, meta.gid)
+        .check_access(creds, kernel_fs::vfs::AccessMode(4))
+}
+
 /// Resolve the parent directory identity of `path` and the child basename.
 pub fn parent_identity(path: &str) -> KernelResult<(InodeIdentity, String)> {
     let absolute = path::resolve_at("/", path)?;
@@ -433,6 +476,17 @@ pub fn inode_at(path: &str) -> KernelResult<InodeRef> {
     let (mount, normalized) = mount_snapshot_current(&absolute)?;
     let creds = current_fs_credentials();
     walk_mount_as(&mount, &normalized, &creds)
+}
+
+/// Resolve `path` to its inode without following a final symlink.
+pub fn inode_at_nofollow(path: &str) -> KernelResult<InodeRef> {
+    if path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let absolute = path::resolve_at("/", path)?;
+    let (mount, normalized) = mount_snapshot_current(&absolute)?;
+    let creds = current_fs_credentials();
+    walk_mount_nofollow_as(&mount, &normalized, &creds)
 }
 
 /// Resolve `path` and require its mount to be writable.

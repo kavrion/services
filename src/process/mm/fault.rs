@@ -22,8 +22,6 @@ use super::{MEM_LOCK, PAGE, mapping_target, page_flags, with_table};
 const PF_PRESENT: u64 = 1 << 0;
 const PF_WRITE: u64 = 1 << 1;
 const PF_FETCH: u64 = 1 << 4;
-const PROT_WRITE_BIT: u8 = 1 << 1;
-const PROT_EXEC_BIT: u8 = 1 << 2;
 /// Per-slot sequential fault cursor for file read-ahead.
 ///
 /// The first fault of a run materializes one page after a small read-ahead;
@@ -100,13 +98,14 @@ fn vma_in_slice(slice: &[Option<Vma>], page: u64) -> Option<Vma> {
 }
 
 fn access_allowed(vma: &Vma, write: bool, fetch: bool) -> bool {
-    if vma.prot == 0 {
+    let protection = vma.protection();
+    if protection.is_none() {
         return false;
     }
-    if write && vma.prot & PROT_WRITE_BIT == 0 {
+    if write && !protection.writable() {
         return false;
     }
-    if fetch && vma.prot & PROT_EXEC_BIT == 0 {
+    if fetch && !protection.executable() {
         return false;
     }
     true
@@ -120,7 +119,7 @@ fn access_allowed(vma: &Vma, write: bool, fetch: bool) -> bool {
 /// fault; pages already present are left untouched and permission or memory
 /// failures for later read-ahead pages do not fail the faulting page.
 fn materialize_window(root: Frame, slot: usize, vma: &Vma, start: u64, write: bool) -> bool {
-    let flags = page_flags(u64::from(vma.prot));
+    let flags = page_flags(vma.protection());
     match vma.kind {
         VmaKind::Anon => crate::user::map_zero_page(root, start, flags).is_some(),
         VmaKind::File if !vma.pinned => {
@@ -155,7 +154,7 @@ fn materialize_file_window(
     let first_file_page = vma.file_page_for(start).ok()?;
     let pages_in_vma = vma.end.saturating_sub(start) / PAGE;
     let count = usize::try_from(pages_in_vma.min(max_pages as u64)).unwrap_or(0);
-    let flags = page_flags(u64::from(vma.prot));
+    let flags = page_flags(vma.protection());
     let pages = crate::page_cache::read_pages_window_with(
         id,
         &inode,
@@ -321,7 +320,7 @@ fn fault_in_locked(root: Frame, ptr: u64, len: usize, write: bool) -> bool {
     let low = ptr >= USER_BASE && end <= USER_LIMIT;
     let high = ptr >= USER_HIGH_BASE && end <= USER_HIGH_LIMIT;
     if !low && !high {
-        return true;
+        return false;
     }
     let Some(index) = super::super::vma::root_slot(root) else {
         return true;
@@ -399,13 +398,14 @@ pub fn fault_in_for_test(index: usize, root: Frame, address: u64, write: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::Protection;
 
     #[test]
     fn vma_binary_search_handles_sorted_entries_and_gaps() {
         let slice = [
-            Some(Vma::anon(0x1000, 0x2000, 1)),
-            Some(Vma::anon(0x4000, 0x8000, 1)),
-            Some(Vma::anon(0x9000, 0x9000 + PAGE, 1)),
+            Some(Vma::anon(0x1000, 0x2000, Protection::READ)),
+            Some(Vma::anon(0x4000, 0x8000, Protection::READ)),
+            Some(Vma::anon(0x9000, 0x9000 + PAGE, Protection::READ)),
         ];
         assert_eq!(
             vma_in_slice(&slice, 0x1000).map(|vma| vma.start),

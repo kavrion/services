@@ -21,6 +21,7 @@
 //! only separates the context entries and domain IDs.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kernel_boot::{MemoryKind, MemoryRegion};
 use kernel_core::console::Console;
@@ -77,6 +78,25 @@ static INTERRUPT_ROUTE: SpinLock<Option<ActiveInterruptRoute>> = SpinLock::new(N
 static INTERRUPT_HANDLE_TABLE: SpinLock<HandleTable<MAX_INTERRUPT_HANDLES>> =
     SpinLock::new(HandleTable::new());
 
+/// One active remapping unit kept for runtime fault polling and strict
+/// per-device domain replacement.
+struct IommuUnit {
+    regs: MmioRegion,
+    info: vtd::VtdInfo,
+    unit: usize,
+    active: vtd::IommuDomain,
+    next_domain: u16,
+}
+
+/// Programmed remapping units. Empty when no DMAR table is present.
+static UNITS: SpinLock<Vec<IommuUnit>> = SpinLock::new(Vec::new());
+/// Lock-free presence flag for the common no-IOMMU path.
+static HAS_IOMMU: AtomicBool = AtomicBool::new(false);
+/// Throttles fault-record MMIO polling from the timer path.
+static FAULT_POLL_TICKS: AtomicUsize = AtomicUsize::new(0);
+/// Poll remapping-unit fault registers every N timer ticks.
+const FAULT_POLL_INTERVAL: usize = 16;
+
 /// Interrupt-remapping route for `sid`, or `None` when direct MSI is in use.
 pub fn interrupt_route(sid: u16) -> Option<InterruptRoute> {
     match *INTERRUPT_ROUTE.lock() {
@@ -96,10 +116,7 @@ impl VtdMemory for FrameMemory {
         if start.get() == 0 {
             return Err(KernelError::NoMemory);
         }
-        // SAFETY: the frame came from the boot frame allocator and every
-        // physical page is identity-mapped for the lifetime of the kernel.
-        let page = unsafe { core::slice::from_raw_parts_mut(start.get() as *mut u8, 4096) };
-        page.fill(0);
+        kernel_core::phys::zero_identity(start.get(), 4096)?;
         Ok(start)
     }
 
@@ -113,33 +130,12 @@ impl VtdMemory for FrameMemory {
     }
 
     fn write(&mut self, phys: PhysAddr, data: &[u8]) -> KernelResult<()> {
-        let destination = phys_mut(phys, data.len())?;
-        destination.copy_from_slice(data);
-        Ok(())
+        kernel_core::phys::write_identity(phys.get(), data)
     }
 
     fn read(&self, phys: PhysAddr, out: &mut [u8]) -> KernelResult<()> {
-        let source = phys_slice(phys, out.len())?;
-        out.copy_from_slice(source);
-        Ok(())
+        kernel_core::phys::read_identity(phys.get(), out)
     }
-}
-
-fn phys_mut(phys: PhysAddr, len: usize) -> KernelResult<&'static mut [u8]> {
-    if phys.get() == 0 || len == 0 || phys.get() > u64::MAX - len as u64 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // SAFETY: physical memory is identity-mapped and the caller owns the
-    // frame for the duration of the write.
-    Ok(unsafe { core::slice::from_raw_parts_mut(phys.get() as *mut u8, len) })
-}
-
-fn phys_slice(phys: PhysAddr, len: usize) -> KernelResult<&'static [u8]> {
-    if phys.get() == 0 || len == 0 || phys.get() > u64::MAX - len as u64 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // SAFETY: physical memory is identity-mapped and immutable here.
-    Ok(unsafe { core::slice::from_raw_parts(phys.get() as *const u8, len) })
 }
 
 /// PCI device classes that get a private VT-d context domain.
@@ -179,6 +175,11 @@ pub fn init(regions: &[MemoryRegion], console: &KernelConsole) {
     if platform.dmar_count == 0 {
         return;
     }
+    console.write_str("kernel: iommu rmrr=");
+    console.write_u64(platform.dmar_rmrr as u64);
+    console.write_str(" atsr=");
+    console.write_u64(platform.dmar_atsr as u64);
+    console.write_str("\n");
     let ranges = identity_ranges(regions);
     if ranges.is_empty() {
         console.write_str("kernel: iommu remap error no-ranges\n");
@@ -251,7 +252,15 @@ pub fn init(regions: &[MemoryRegion], console: &KernelConsole) {
                         &mut ir_handle,
                     );
                 }
-                core::mem::forget(regs);
+                let next_domain = u16::try_from(targets.len().saturating_add(1)).unwrap_or(1);
+                UNITS.lock().push(IommuUnit {
+                    regs,
+                    info,
+                    unit: index,
+                    active: domain,
+                    next_domain,
+                });
+                HAS_IOMMU.store(true, Ordering::Release);
             }
             Err(error) => {
                 log_error(console, crate::acpi::error_tag(error), index);
@@ -423,6 +432,146 @@ fn enable_interrupt_remapping(
     Ok(())
 }
 
+/// Drain and log pending VT-d fault records on every programmed unit.
+///
+/// Called from the timer path (throttled) and after domain programming. A
+/// fault record reports the source ID, reason and faulting page address before
+/// the record is cleared so new faults can be queued.
+pub fn poll_faults() {
+    if !HAS_IOMMU.load(Ordering::Acquire) {
+        return;
+    }
+    let tick = FAULT_POLL_TICKS.fetch_add(1, Ordering::Relaxed);
+    if !tick.is_multiple_of(FAULT_POLL_INTERVAL) {
+        return;
+    }
+    let mut units = UNITS.lock();
+    for unit in units.iter_mut() {
+        drain_unit_faults(unit);
+    }
+}
+
+fn drain_unit_faults(unit: &mut IommuUnit) {
+    for _ in 0..8 {
+        let count = match vtd::fault_count(&unit.regs) {
+            Ok(count) => count,
+            Err(_) => return,
+        };
+        if count == 0 {
+            return;
+        }
+        if let Ok(Some(fault)) = vtd::read_fault(&unit.regs, &unit.info) {
+            let console = &crate::console::EARLY_CONSOLE;
+            console.write_str("kernel: iommu fault unit=");
+            console.write_u64(unit.unit as u64);
+            console.write_str(" sid=");
+            console.write_hex(u64::from(fault.source_id()));
+            console.write_str(" reason=");
+            console.write_hex(u64::from(fault.reason()));
+            console.write_str(" addr=");
+            console.write_hex(fault.page_address().get());
+            console.write_str("\n");
+        }
+        if vtd::clear_faults(&mut unit.regs).is_err() {
+            return;
+        }
+    }
+}
+
+/// Replace a device's identity VT-d domain with a strict DMA window.
+///
+/// When no remapping unit is present this only validates the arguments and
+/// returns `Ok(())`. With an active IOMMU it installs a fresh private domain
+/// whose second-level table maps only `[phys, phys + len)` for `sid`,
+/// invalidates the context cache and fails if the restricted domain cannot be
+/// programmed. Callers must invoke this before enabling bus-master DMA so the
+/// device can never fall back to a full-RAM identity domain.
+pub fn restrict_device_dma(sid: u16, phys: u64, len: u64) -> KernelResult<()> {
+    restrict_device_dma_areas(sid, &[(phys, len)])
+}
+
+/// Replace a device's identity VT-d domain with strict DMA windows.
+///
+/// `areas` lists `(physical_address, length)` DMA regions owned by the
+/// device. With an active IOMMU every range is mapped in a fresh private
+/// domain and the context cache is invalidated; without an IOMMU this only
+/// validates the arguments and returns `Ok(())`.
+pub fn restrict_device_dma_areas(sid: u16, areas: &[(u64, u64)]) -> KernelResult<()> {
+    if areas.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut ranges = Vec::with_capacity(areas.len());
+    for &(phys, len) in areas {
+        if phys == 0 || len == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let start = phys & !(PAGE_SIZE - 1);
+        let end = phys
+            .checked_add(len)
+            .ok_or(KernelError::InvalidArgument)?
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(KernelError::InvalidArgument)?
+            & !(PAGE_SIZE - 1);
+        if end <= start {
+            return Err(KernelError::InvalidArgument);
+        }
+        ranges.push(PhysRange::new(start, end - start));
+    }
+    ranges.sort_by_key(|range| range.start);
+    if !HAS_IOMMU.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut units = UNITS.lock();
+    if units.is_empty() {
+        return Err(KernelError::NotFound);
+    }
+    let mut programmed = 0usize;
+    for unit in units.iter_mut() {
+        let id = vtd::DomainId::new(unit.next_domain);
+        if unit.info.validate_domain(id).is_err() {
+            return Err(KernelError::NoMemory);
+        }
+        let device =
+            vtd::IommuDomain::identity_for_sid(&mut FrameMemory, id, &ranges, &unit.info, sid)?;
+        match vtd::program_device_domain(
+            &mut FrameMemory,
+            &unit.active,
+            &device,
+            core::slice::from_ref(&sid),
+        ) {
+            Ok(()) => {
+                if let Err(error) = vtd::invalidate_context_cache_global(&mut unit.regs) {
+                    let _ = device.teardown(&mut FrameMemory);
+                    return Err(error);
+                }
+                unit.next_domain = unit
+                    .next_domain
+                    .checked_add(1)
+                    .ok_or(KernelError::NoMemory)?;
+                programmed += 1;
+            }
+            Err(error) => {
+                let _ = device.teardown(&mut FrameMemory);
+                return Err(error);
+            }
+        }
+    }
+    if programmed == 0 {
+        return Err(KernelError::NotFound);
+    }
+    let console = &crate::console::EARLY_CONSOLE;
+    console.write_str("kernel: iommu dma restricted sid=");
+    console.write_hex(u64::from(sid));
+    console.write_str(" ranges=");
+    console.write_u64(ranges.len() as u64);
+    console.write_str(" base=");
+    console.write_hex(ranges[0].start);
+    console.write_str(" len=");
+    console.write_u64(ranges[0].len);
+    console.write_str("\n");
+    Ok(())
+}
+
 fn log_info(console: &KernelConsole, info: &vtd::VtdInfo, ranges: usize) {
     console.write_str("kernel: iommu info ver=");
     console.write_hex(u64::from(info.version()));
@@ -499,4 +648,22 @@ fn identity_ranges(regions: &[MemoryRegion]) -> Vec<PhysRange> {
         merged.push(range);
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restrict_device_dma_validates_bounds_and_is_noop_without_iommu() {
+        assert_eq!(
+            restrict_device_dma(0x0010, 0, 0x1000),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            restrict_device_dma(0x0010, 0x1000, 0),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(restrict_device_dma(0x0010, 0x1000, 0x1000), Ok(()));
+    }
 }

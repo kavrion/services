@@ -2,6 +2,7 @@ use super::*;
 
 use alloc::vec::Vec;
 use kavrion_abi::types::Mode;
+use kernel_fs::vfs::Inode;
 
 use support::*;
 
@@ -582,4 +583,168 @@ fn slab_pool_reuses_slots_across_eviction_churn() {
         max_slabs,
         slabs.len()
     );
+}
+
+struct VersionedInode {
+    ino: kavrion_abi::types::Ino,
+    version: core::sync::atomic::AtomicU8,
+    reads: core::sync::atomic::AtomicUsize,
+}
+
+impl VersionedInode {
+    fn new(ino: u64, version: u8) -> Self {
+        Self {
+            ino: kavrion_abi::types::Ino::new(ino),
+            version: core::sync::atomic::AtomicU8::new(version),
+            reads: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Inode for VersionedInode {
+    fn ino(&self) -> kavrion_abi::types::Ino {
+        self.ino
+    }
+
+    fn mode(&self) -> Mode {
+        Mode::new(kernel_fs::vfs::S_IFREG | 0o644)
+    }
+
+    fn size(&self) -> u64 {
+        PAGE as u64
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> KernelResult<usize> {
+        self.reads
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= PAGE {
+            return Ok(0);
+        }
+        let count = core::cmp::min(buf.len(), PAGE - start);
+        let value = self.version.load(core::sync::atomic::Ordering::Acquire);
+        buf[..count].fill(value);
+        Ok(count)
+    }
+}
+
+#[test]
+fn global_invalidate_skips_lock_when_inode_has_no_pages() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::page_cache::invalidate_all();
+    let mut uncached = (0xFEED, 910);
+    for ino in 910..1010 {
+        let candidate = (0xFEED, ino);
+        if !super::tracked_id_present(candidate) {
+            uncached = candidate;
+            break;
+        }
+    }
+    assert!(!super::tracked_id_present(uncached));
+    let locks_before = super::global::invalidate_lock_count();
+    crate::page_cache::invalidate(uncached);
+    assert_eq!(
+        super::global::invalidate_lock_count(),
+        locks_before,
+        "uncached invalidation must avoid the global page-cache lock"
+    );
+}
+
+#[test]
+fn global_invalidate_refills_from_new_inode_data() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let id = (0xFEED, 911);
+    crate::page_cache::invalidate(id);
+    let first = MockInode::new(911, PAGE, 7);
+    let cached = crate::page_cache::read_page(id, &as_ref(&first), 0).unwrap();
+    assert_eq!(cached[0], 7);
+    assert!(super::tracked_id_present(id));
+
+    let second = MockInode::new(911, PAGE, 9);
+    crate::page_cache::invalidate(id);
+    assert!(crate::page_cache::resident_page(id, 0).is_none());
+    let refreshed = crate::page_cache::read_page(id, &as_ref(&second), 0).unwrap();
+    assert_eq!(refreshed[0], 9);
+    assert_eq!(first.reads(), 1);
+    assert_eq!(second.reads(), 1);
+    crate::page_cache::invalidate(id);
+}
+
+#[test]
+fn truncate_invalidates_cached_file_pages() {
+    use crate::fd::{
+        fd_close, fd_init, fd_inode, fd_lseek, fd_open, fd_read, fd_truncate, fd_write,
+    };
+    use kavrion_abi::flags::OpenFlags;
+    use kavrion_abi::types::seek;
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    crate::vfs::init().unwrap();
+    fd_init(0).unwrap();
+    let path = "/tmp/page-cache-truncate";
+    let fd = fd_open(
+        0,
+        path,
+        OpenFlags::CREAT | OpenFlags::RDWR | OpenFlags::TRUNC,
+        Mode::new(0o600),
+    )
+    .unwrap();
+    let payload = alloc::vec![0x5au8; PAGE * 2];
+    assert_eq!(fd_write(0, fd, &payload).unwrap(), payload.len());
+    assert_eq!(fd_lseek(0, fd, 0, seek::SET).unwrap(), 0);
+    let mut buffer = alloc::vec![0u8; PAGE + 64];
+    assert_eq!(fd_read(0, fd, &mut buffer).unwrap(), buffer.len());
+    let inode = fd_inode(0, fd).unwrap();
+    let id = inode.cache_id().unwrap();
+    assert!(crate::page_cache::resident_page(id, 0).is_some());
+    assert!(crate::page_cache::resident_page(id, 1).is_some());
+
+    fd_truncate(0, fd, (PAGE + 10) as u64).unwrap();
+    assert!(crate::page_cache::resident_page(id, 0).is_none());
+    assert!(crate::page_cache::resident_page(id, 1).is_none());
+    fd_close(0, fd).unwrap();
+    let _ = crate::vfs::unlink(path);
+}
+
+#[test]
+fn concurrent_reads_and_invalidates_recover_after_version_change() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    let id = (0xFEED, 912);
+    let inode = Arc::new(VersionedInode::new(912, 1));
+    let inode_ref: InodeRef = Arc::clone(&inode) as InodeRef;
+    crate::page_cache::invalidate(id);
+    let _ = crate::page_cache::read_page(id, &inode_ref, 0).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for worker in 0..4u64 {
+        let inode_ref = Arc::clone(&inode_ref);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let page = crate::page_cache::read_page(id, &inode_ref, 0).unwrap();
+                let value = page[0];
+                assert!(
+                    value == 1 || value == 2,
+                    "torn or invalid page byte {value}"
+                );
+                crate::page_cache::invalidate((0xFEED, 950 + worker));
+            }
+        }));
+    }
+
+    inode.version.store(2, Ordering::Release);
+    for _ in 0..200 {
+        crate::page_cache::invalidate(id);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    crate::page_cache::invalidate(id);
+    let page = crate::page_cache::read_page(id, &inode_ref, 0).unwrap();
+    assert_eq!(page[0], 2);
+    crate::page_cache::invalidate(id);
 }

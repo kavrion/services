@@ -43,7 +43,7 @@ mod stack;
 pub use crate::exec::stack::{AuxvInput, AuxvPair, AuxvProfile, StackKind, StackLayout};
 pub use loader::{load, register_vmas};
 pub(crate) use loader::{load_low_image, map_stack_region};
-pub use stack::{build_stack, random_bytes, stack_size};
+pub use stack::{build_stack, build_stack_with_top, random_bytes, stack_size};
 
 /// Maximum interpreter file size, equal to the 8 MiB interpreter window.
 pub const MAX_INTERP_BYTES: u64 = USER_HIGH_INTERP_LIMIT - USER_HIGH_BASE;
@@ -89,6 +89,30 @@ pub struct InterpPlan {
 /// W^X segments, an executable stack request and missing program-header
 /// tables are rejected.
 pub fn plan_main_image(info: &ImageInfo) -> Option<MainPlan> {
+    plan_main_image_aslr(info, 0)
+}
+
+/// Maximum ASLR slide applied to one main/interpreter image.
+const MAX_IMAGE_ASLR: u64 = 64 * 1024 * 1024;
+/// Page size used for sliding image plans.
+const ASLR_PAGE: u64 = 4096;
+
+fn aslr_slide(entropy: u64, available: u64) -> u64 {
+    let pages = (available.min(MAX_IMAGE_ASLR)) / ASLR_PAGE;
+    if pages == 0 {
+        return 0;
+    }
+    let slot = if pages == u64::MAX {
+        0
+    } else {
+        entropy % (pages + 1)
+    };
+    slot * ASLR_PAGE
+}
+
+/// Compute the load bias, entry, break and program-header address with an
+/// ASLR slide derived from `entropy` (zero preserves the deterministic plan).
+pub fn plan_main_image_aslr(info: &ImageInfo, entropy: u64) -> Option<MainPlan> {
     let (min_page, max_end) = load_window(info)?;
     let (bias, brk, high, end) = match info.kind {
         ImageKind::Fixed => {
@@ -108,6 +132,10 @@ pub fn plan_main_image(info: &ImageInfo) -> Option<MainPlan> {
             });
             match low {
                 Some((bias, end)) => {
+                    let available = USER_LOW_DYN_LIMIT.saturating_sub(end);
+                    let slide = aslr_slide(entropy, available);
+                    let bias = bias.checked_add(slide)?;
+                    let end = end.checked_add(slide)?;
                     let brk = user::page_align_up(end)?;
                     if brk > USER_LOW_DYN_LIMIT {
                         return None;
@@ -118,11 +146,15 @@ pub fn plan_main_image(info: &ImageInfo) -> Option<MainPlan> {
                     if min_page > USER_HIGH_MAIN_BASE {
                         return None;
                     }
-                    let bias = USER_HIGH_MAIN_BASE.checked_sub(min_page)?;
-                    let end = bias.checked_add(max_end)?;
-                    if end > USER_HIGH_MAIN_LIMIT {
+                    let base_bias = USER_HIGH_MAIN_BASE.checked_sub(min_page)?;
+                    let base_end = base_bias.checked_add(max_end)?;
+                    if base_end > USER_HIGH_MAIN_LIMIT {
                         return None;
                     }
+                    let available = USER_HIGH_MAIN_LIMIT.saturating_sub(base_end);
+                    let slide = aslr_slide(entropy, available);
+                    let bias = base_bias.checked_add(slide)?;
+                    let end = base_end.checked_add(slide)?;
                     (bias, USER_BASE, true, end)
                 }
             }
@@ -160,6 +192,11 @@ pub fn plan_main_image(info: &ImageInfo) -> Option<MainPlan> {
 /// interpreter or executable stack, and must fit between `USER_HIGH_BASE` and
 /// `USER_HIGH_INTERP_LIMIT` (8 MiB).
 pub fn plan_interp_image(info: &ImageInfo) -> Option<InterpPlan> {
+    plan_interp_image_aslr(info, 0)
+}
+
+/// Validate and place the interpreter with an ASLR slide inside its window.
+pub fn plan_interp_image_aslr(info: &ImageInfo, entropy: u64) -> Option<InterpPlan> {
     if info.kind != ImageKind::PositionIndependent
         || info.interpreter.is_some()
         || info.executable_stack
@@ -170,13 +207,17 @@ pub fn plan_interp_image(info: &ImageInfo) -> Option<InterpPlan> {
     if min_page > USER_HIGH_BASE {
         return None;
     }
-    let bias = USER_HIGH_BASE.checked_sub(min_page)?;
-    let end = bias.checked_add(max_end)?;
-    if end > USER_HIGH_INTERP_LIMIT {
+    let base_bias = USER_HIGH_BASE.checked_sub(min_page)?;
+    let base_end = base_bias.checked_add(max_end)?;
+    if base_end > USER_HIGH_INTERP_LIMIT {
         return None;
     }
+    let available = USER_HIGH_INTERP_LIMIT.saturating_sub(base_end);
+    let slide = aslr_slide(entropy, available);
+    let bias = base_bias.checked_add(slide)?;
+    let end = base_end.checked_add(slide)?;
     let entry = bias.checked_add(info.entry)?;
-    if entry < USER_HIGH_BASE || entry >= end {
+    if entry < USER_HIGH_BASE || entry >= end || end > USER_HIGH_INTERP_LIMIT {
         return None;
     }
 

@@ -73,3 +73,26 @@ fn tcp_socket_without_stack_reports_enetdown_and_no_peer() {
         KernelError::NetworkDown
     );
 }
+
+#[test]
+fn neutral_net_source_has_no_linux_ping_group_policy() {
+    let socket_source = include_str!("icmp_socket.rs");
+    let net_source = include_str!("../net.rs");
+    for needle in [
+        "ping_group_range",
+        "PING_GROUP_RANGE",
+        "0x7fff_ffff",
+        "systemd",
+        "sysctl",
+        "50-default.conf",
+    ] {
+        assert!(
+            !socket_source.contains(needle),
+            "services icmp_socket.rs contains Linux policy {needle}"
+        );
+        assert!(
+            !net_source.contains(needle),
+            "services net.rs contains Linux policy {needle}"
+        );
+    }
+}

@@ -4,6 +4,8 @@
 //! completion. Host builds have no UART and return an immediate zero read.
 
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
+use kernel_core::arch::x86_64::port::inb;
+#[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 
@@ -204,16 +206,7 @@ fn console_try_byte() -> Option<u8> {
 pub fn console_has_input() -> bool {
     #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
     {
-        let status: u8;
-        // SAFETY: COM1 LSR is a read-only UART register.
-        unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                in("dx") 0x3fdu16,
-                out("al") status,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
+        let status = inb(0x3fdu16);
         status & 1 != 0 || crate::console::keyboard_has_input()
     }
     #[cfg(not(all(target_arch = "x86_64", not(any(test, feature = "test-support")))))]
@@ -225,29 +218,9 @@ pub fn console_has_input() -> bool {
 /// Non-blocking read of the COM1 receive register.
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
 fn uart_try_read() -> Option<u8> {
-    let status: u8;
-    // SAFETY: COM1 LSR is a read-only UART register.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") 0x3fdu16,
-            out("al") status,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
+    let status = inb(0x3fdu16);
     if status & 1 == 0 {
         return None;
     }
-    let byte: u8;
-    // SAFETY: the data-ready bit is set, so reading RBR has no side effects
-    // beyond consuming the received byte.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") 0x3f8u16,
-            out("al") byte,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    Some(byte)
+    Some(inb(0x3f8u16))
 }

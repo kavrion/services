@@ -42,7 +42,6 @@
 
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
 use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,7 +56,7 @@ use kernel_fs::devfs;
 use kernel_gfx::input::{EventQueue, EventType, InputEvent, PushOutcome, key_state};
 
 mod clients;
-mod evdev;
+mod model;
 mod ops;
 mod probe;
 mod ps2;
@@ -65,11 +64,10 @@ mod queue;
 mod xhci;
 
 use clients::{ClientQueue, EventBroadcast, QueueSink, XhciQueueSink};
-pub use evdev::{
-    ABS_CNT, AbsInfo, EVENT_BITS_BYTES, FF_MAX_EFFECTS, InputClass, InputInfo, KEY_BITS_BYTES,
-    LED_BITS_BYTES, MAX_NAME_BYTES, MT_SLOTS, SND_BITS_BYTES, SW_BITS_BYTES,
+use model::split_monotonic_nanos;
+pub use model::{
+    AxisInfo, CapabilityBitmap, DeviceState, InputClass, InputDeviceInfo, absolute_axis_count,
 };
-use evdev::{EvdevState, split_monotonic_nanos};
 pub use ops::{
     InputDeviceOps, InputEventCodec, InputIoctlHook, TimestampClock, clear_event_codec,
     clear_ioctl_hook, event_codec_installed, ioctl_hook_installed, set_event_codec, set_ioctl_hook,
@@ -159,19 +157,19 @@ struct Input {
     backend: Option<Backend>,
     queue: EventQueue,
     clients: Vec<Arc<ClientQueue>>,
-    info: InputInfo,
-    state: EvdevState,
+    info: InputDeviceInfo,
+    state: DeviceState,
     grab: Option<u64>,
 }
 
 impl Input {
-    fn new(backend: Backend, info: InputInfo) -> Self {
+    fn new(backend: Backend, info: InputDeviceInfo) -> Self {
         Self {
             backend: Some(backend),
             queue: EventQueue::with_who(INPUT_WHO),
             clients: Vec::new(),
             info,
-            state: EvdevState::new(),
+            state: DeviceState::new(),
             grab: None,
         }
     }
@@ -240,9 +238,9 @@ impl Input {
                     let events = device.poll();
                     let mut any = false;
                     for event in events {
-                        evdev::observe_event_at(&event, state, &mut info.abs_info, now_ns);
+                        model::observe_event_at(&event, state, &mut info.abs_info, now_ns);
                         if route_console
-                            && let Some(sequence) = evdev::route_console_event(&event, state)
+                            && let Some(sequence) = model::route_console_event(&event, state)
                         {
                             let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
                         }
@@ -260,7 +258,7 @@ impl Input {
         let mut queued = queued;
         while let Some(code) = state.next_repeat(now_ns) {
             let event = InputEvent::new(EventType::Key, code, key_state::REPEAT);
-            if route_console && let Some(sequence) = evdev::route_console_event(&event, state) {
+            if route_console && let Some(sequence) = model::route_console_event(&event, state) {
                 let _ = crate::console::push_keyboard_bytes(sequence.as_bytes());
             }
             let mut broadcast = EventBroadcast {
@@ -278,52 +276,40 @@ impl Input {
 }
 
 /// Convert one driver snapshot into the public `kernel-fs` sysfs model.
-fn to_sysfs_info(info: &InputInfo) -> kernel_fs::sysfs::InputDeviceInfo {
-    let mut sysfs = kernel_fs::sysfs::InputDeviceInfo::new(&info_string(&info.name, info.name_len));
-    sysfs.phys = info_string(&info.phys, info.phys_len);
-    sysfs.uniq = info_string(&info.uniq, info.uniq_len);
+fn to_sysfs_info(info: &InputDeviceInfo) -> kernel_fs::sysfs::InputDeviceInfo {
+    let mut sysfs = kernel_fs::sysfs::InputDeviceInfo::new(&info.name);
+    sysfs.phys = info.phys.clone();
+    sysfs.uniq = info.uniq.clone();
     sysfs.bustype = info.ids.bustype;
     sysfs.vendor = info.ids.vendor;
     sysfs.product = info.ids.product;
     sysfs.version = info.ids.version;
-    sysfs.ev_bits = u64::from_le_bytes(info.ev_bits);
-    sysfs.key_bits = key_words(&info.key_bits);
-    sysfs.rel_bits = u64::from_le_bytes(info.rel_bits);
-    sysfs.abs_bits = u64::from_le_bytes(info.abs_bits);
-    sysfs.msc_bits = u64::from_le_bytes(info.msc_bits);
-    sysfs.sw_bits = u64::from_le_bytes(info.sw_bits);
-    sysfs.led_bits = u64::from_le_bytes(info.led_bits);
-    sysfs.snd_bits = u64::from_le_bytes(info.snd_bits);
-    let mut ff_bits = [0u8; 8];
-    ff_bits.copy_from_slice(&info.ff_bits[..8]);
-    sysfs.ff_bits = u64::from_le_bytes(ff_bits);
-    sysfs.prop_bits = u64::from_le_bytes(info.prop_bits);
-    for (index, axis) in info.abs_info.iter().enumerate() {
-        if let Some(target) = sysfs.abs_info.get_mut(index) {
-            target.minimum = axis.minimum;
-            target.maximum = axis.maximum;
-            target.fuzz = axis.fuzz;
-            target.flat = axis.flat;
-            target.resolution = axis.resolution;
-        }
-    }
+    sysfs.ev_bits = to_sysfs_bitmap(&info.ev_bits);
+    sysfs.key_bits = to_sysfs_bitmap(&info.key_bits);
+    sysfs.rel_bits = to_sysfs_bitmap(&info.rel_bits);
+    sysfs.abs_bits = to_sysfs_bitmap(&info.abs_bits);
+    sysfs.msc_bits = to_sysfs_bitmap(&info.msc_bits);
+    sysfs.sw_bits = to_sysfs_bitmap(&info.sw_bits);
+    sysfs.led_bits = to_sysfs_bitmap(&info.led_bits);
+    sysfs.snd_bits = to_sysfs_bitmap(&info.snd_bits);
+    sysfs.ff_bits = to_sysfs_bitmap(&info.ff_bits);
+    sysfs.prop_bits = to_sysfs_bitmap(&info.prop_bits);
+    sysfs.abs_info = info
+        .abs_info
+        .iter()
+        .map(|axis| kernel_fs::sysfs::InputAbsInfo {
+            minimum: axis.minimum,
+            maximum: axis.maximum,
+            fuzz: axis.fuzz,
+            flat: axis.flat,
+            resolution: axis.resolution,
+        })
+        .collect();
     sysfs
 }
 
-fn info_string(bytes: &[u8], len: usize) -> String {
-    let end = len.min(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn key_words(bytes: &[u8; evdev::KEY_BITS_BYTES]) -> [u64; evdev::KEY_BITS_BYTES / 8] {
-    let (chunks, _) = bytes.as_chunks::<8>();
-    let mut words = [0u64; evdev::KEY_BITS_BYTES / 8];
-    for (index, chunk) in chunks.iter().enumerate() {
-        if let Some(slot) = words.get_mut(index) {
-            *slot = u64::from_le_bytes(*chunk);
-        }
-    }
-    words
+fn to_sysfs_bitmap(bitmap: &CapabilityBitmap) -> kernel_fs::sysfs::InputBitmap {
+    kernel_fs::sysfs::InputBitmap::from_bytes(bitmap.as_bytes())
 }
 
 /// Live input inventory served to `/sys/class/input/eventN`.
@@ -356,7 +342,7 @@ pub fn init() -> KernelResult<()> {
         match probe::probe_all() {
             Ok(probed) => {
                 let selected = select_devices(probed);
-                let devices: Vec<(Backend, InputInfo)> = selected
+                let devices: Vec<(Backend, InputDeviceInfo)> = selected
                     .into_iter()
                     .map(|(device, info)| (Backend::Virtio(device), info))
                     .collect();
@@ -423,7 +409,7 @@ fn init_ps2() -> KernelResult<()> {
         }
     };
     let count = devices.len();
-    let devices: Vec<(Backend, InputInfo)> = devices
+    let devices: Vec<(Backend, InputDeviceInfo)> = devices
         .into_iter()
         .map(|(device, info)| (Backend::Ps2(device), info))
         .collect();
@@ -436,8 +422,8 @@ fn init_ps2() -> KernelResult<()> {
 
 /// Order probed devices so the first keyboard becomes `event0`, the first
 /// pointer `event1`, and any remaining devices follow in probe order.
-fn select_devices<T>(probed: Vec<(T, InputInfo)>) -> Vec<(T, InputInfo)> {
-    let mut items: Vec<Option<(T, InputInfo)>> = probed.into_iter().map(Some).collect();
+fn select_devices<T>(probed: Vec<(T, InputDeviceInfo)>) -> Vec<(T, InputDeviceInfo)> {
+    let mut items: Vec<Option<(T, InputDeviceInfo)>> = probed.into_iter().map(Some).collect();
     let mut kinds = Vec::with_capacity(items.len());
     for (_, info) in items.iter().flatten() {
         kinds.push(info.classify());
@@ -474,7 +460,7 @@ fn select_devices<T>(probed: Vec<(T, InputInfo)>) -> Vec<(T, InputInfo)> {
 /// A failed registration rolls back every node published by this call and
 /// leaves the device table empty.
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "test-support"))))]
-fn install_all(devices: Vec<(Backend, InputInfo)>) -> KernelResult<()> {
+fn install_all(devices: Vec<(Backend, InputDeviceInfo)>) -> KernelResult<()> {
     use kernel_core::console::Console;
 
     if devices.is_empty() {
@@ -489,8 +475,7 @@ fn install_all(devices: Vec<(Backend, InputInfo)>) -> KernelResult<()> {
         if let Backend::Virtio(_) = backend {
             let console = &crate::console::EARLY_CONSOLE;
             console.write_str("kernel: virtio-input name=");
-            let name = core::str::from_utf8(&info.name[..info.name_len]).unwrap_or("?");
-            console.write_str(name);
+            console.write_str(&info.name);
             console.write_str("\n");
         }
         let (major, minor) = node_numbers_for(index);
@@ -751,7 +736,7 @@ fn with_device_mut<R>(device: usize, f: impl FnOnce(&mut Input) -> R) -> KernelR
 }
 
 impl InputDeviceOps for InputFile {
-    fn info(&self) -> KernelResult<InputInfo> {
+    fn info(&self) -> KernelResult<InputDeviceInfo> {
         with_device(self.device, |input| input.info.clone())
     }
 
@@ -764,43 +749,48 @@ impl InputDeviceOps for InputFile {
         Ok(())
     }
 
-    fn key_state(&self) -> KernelResult<[u8; KEY_BITS_BYTES]> {
-        with_device(self.device, |input| input.state.key)
+    fn key_state(&self) -> KernelResult<CapabilityBitmap> {
+        with_device(self.device, |input| input.state.key.clone())
     }
 
-    fn led_state(&self) -> KernelResult<[u8; LED_BITS_BYTES]> {
-        with_device(self.device, |input| input.state.led)
+    fn led_state(&self) -> KernelResult<CapabilityBitmap> {
+        with_device(self.device, |input| input.state.led.clone())
     }
 
-    fn snd_state(&self) -> KernelResult<[u8; SND_BITS_BYTES]> {
-        with_device(self.device, |input| input.state.snd)
+    fn snd_state(&self) -> KernelResult<CapabilityBitmap> {
+        with_device(self.device, |input| input.state.snd.clone())
     }
 
-    fn sw_state(&self) -> KernelResult<[u8; SW_BITS_BYTES]> {
-        with_device(self.device, |input| input.state.sw)
+    fn sw_state(&self) -> KernelResult<CapabilityBitmap> {
+        with_device(self.device, |input| input.state.sw.clone())
     }
 
-    fn abs_info(&self, axis: usize) -> KernelResult<AbsInfo> {
+    fn abs_info(&self, axis: usize) -> KernelResult<AxisInfo> {
         with_device(self.device, |input| {
             if input.info.supports_abs(axis) {
-                Ok(input.info.abs_info[axis])
+                input
+                    .info
+                    .abs_info
+                    .get(axis)
+                    .copied()
+                    .ok_or(KernelError::InvalidArgument)
             } else {
                 Err(KernelError::InvalidArgument)
             }
         })?
     }
 
-    fn set_abs_info(&self, axis: usize, info: AbsInfo) -> KernelResult<()> {
-        if axis >= ABS_CNT {
-            return Err(KernelError::InvalidArgument);
-        }
+    fn set_abs_info(&self, axis: usize, info: AxisInfo) -> KernelResult<()> {
         with_device_mut(self.device, |input| {
             if !input.info.supports_abs(axis) {
                 return Err(KernelError::InvalidArgument);
             }
+            let Some(current) = input.info.abs_info.get_mut(axis) else {
+                return Err(KernelError::InvalidArgument);
+            };
             let mut incoming = info;
-            incoming.value = input.info.abs_info[axis].value;
-            input.info.abs_info[axis] = incoming;
+            incoming.value = current.value;
+            *current = incoming;
             Ok(())
         })?
     }
@@ -822,11 +812,11 @@ impl InputDeviceOps for InputFile {
     }
 
     fn multitouch_value(&self, code: u16, slot: usize) -> KernelResult<i32> {
-        if !evdev::is_mt_code(code) {
+        if !model::is_mt_code(code) {
             return Err(KernelError::InvalidArgument);
         }
         with_device(self.device, |input| {
-            evdev::mt_slot_value(&input.state, code, slot)
+            model::mt_slot_value(&input.state, code, slot)
         })
     }
 
@@ -853,7 +843,7 @@ impl InputDeviceOps for InputFile {
     fn force_feedback_capacity(&self) -> KernelResult<usize> {
         with_device(self.device, |input| {
             if input.info.supports_kind(EventType::Ff) {
-                FF_MAX_EFFECTS
+                model::FORCE_FEEDBACK_SLOTS
             } else {
                 0
             }
@@ -868,7 +858,7 @@ impl InputDeviceOps for InputFile {
             let slot = match id {
                 Some(id) => {
                     let slot = usize::try_from(id).map_err(|_| KernelError::InvalidArgument)?;
-                    if slot >= FF_MAX_EFFECTS {
+                    if slot >= model::FORCE_FEEDBACK_SLOTS {
                         return Err(KernelError::InvalidArgument);
                     }
                     slot
@@ -880,9 +870,15 @@ impl InputDeviceOps for InputFile {
                     .position(|used| !*used)
                     .ok_or(KernelError::NoSpaceLeft)?,
             };
-            input.state.ff_effects[slot].clear();
-            input.state.ff_effects[slot].extend_from_slice(payload);
-            input.state.ff_used[slot] = true;
+            let Some(effect) = input.state.ff_effects.get_mut(slot) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            effect.clear();
+            effect.extend_from_slice(payload);
+            let Some(used) = input.state.ff_used.get_mut(slot) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            *used = true;
             u32::try_from(slot).map_err(|_| KernelError::InvalidArgument)
         })?
     }
@@ -890,9 +886,9 @@ impl InputDeviceOps for InputFile {
     fn force_feedback_erase(&self, id: u32) -> KernelResult<()> {
         with_device_mut(self.device, |input| {
             if let Ok(slot) = usize::try_from(id)
-                && slot < FF_MAX_EFFECTS
+                && let Some(used) = input.state.ff_used.get_mut(slot)
             {
-                input.state.ff_used[slot] = false;
+                *used = false;
             }
             Ok(())
         })?
@@ -914,7 +910,7 @@ fn write_events_for(device: usize, data: &[u8]) -> KernelResult<usize> {
     while offset + codec.record_size <= data.len() {
         let record = &data[offset..offset + codec.record_size];
         let event = (codec.decode)(record).ok_or(KernelError::InvalidArgument)?;
-        if !evdev::handle_output_event(&event, &mut input.state) {
+        if !model::handle_output_event(&event, &mut input.state) {
             return Err(KernelError::InvalidArgument);
         }
         offset += codec.record_size;

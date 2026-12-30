@@ -5,10 +5,9 @@
 //! the event into its userspace record layout; without a hook the call reports
 //! `NotSupported`.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kernel_core::arch::TaskFrame;
 use kernel_core::mem::Frame;
+use kernel_core::sync::SpinLock;
 use kernel_core::task::TaskState;
 use kernel_core::{KernelError, KernelResult};
 
@@ -78,32 +77,29 @@ pub struct WaitEvent {
 /// the user buffer and returns `false` when the write fails.
 pub type WaitIdWriter = fn(root: Frame, infop: u64, event: Option<WaitEvent>) -> bool;
 
-static WAITID_WRITER: AtomicUsize = AtomicUsize::new(0);
+static WAITID_WRITER: SpinLock<Option<WaitIdWriter>> = SpinLock::new(None);
 
 /// Install the ABI writer used to serialize `waitid` results.
 ///
 /// Boot composition installs the writer once; replacing it updates subsequent
 /// calls.
 pub fn set_waitid_writer(writer: WaitIdWriter) {
-    WAITID_WRITER.store(writer as usize, Ordering::Release);
+    *WAITID_WRITER.lock() = Some(writer);
 }
 
 /// Whether an ABI writer hook is currently installed.
 pub fn waitid_writer_registered() -> bool {
-    WAITID_WRITER.load(Ordering::Acquire) != 0
+    WAITID_WRITER.lock().is_some()
 }
 
 /// Serialize and write a neutral `waitid` result through the ABI hook.
 ///
 /// Returns `false` when no hook is installed or the hook rejects the copy.
 pub fn write_waitid_event(root: Frame, infop: u64, event: Option<WaitEvent>) -> bool {
-    let raw = WAITID_WRITER.load(Ordering::Acquire);
-    if raw == 0 {
+    let writer = *WAITID_WRITER.lock();
+    let Some(writer) = writer else {
         return false;
-    }
-    // SAFETY: only `set_waitid_writer` writes this atomic and it always stores
-    // a function pointer with the `WaitIdWriter` signature.
-    let writer: WaitIdWriter = unsafe { core::mem::transmute(raw) };
+    };
     writer(root, infop, event)
 }
 
@@ -476,4 +472,48 @@ pub fn waitid_test(
     // unmapped page tables. Production `waitid` releases the root itself.
     let _ = reaped;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITTEN_PTR: AtomicU64 = AtomicU64::new(0);
+
+    fn test_waitid_writer(_root: Frame, infop: u64, _event: Option<WaitEvent>) -> bool {
+        WRITTEN_PTR.store(infop, Ordering::Relaxed);
+        infop == 4
+    }
+
+    #[test]
+    fn waitid_writer_set_clear_and_fallback() {
+        let previous = *WAITID_WRITER.lock();
+        *WAITID_WRITER.lock() = None;
+
+        assert!(!waitid_writer_registered());
+        assert!(!write_waitid_event(Frame::default(), 4, None));
+
+        set_waitid_writer(test_waitid_writer);
+        assert!(waitid_writer_registered());
+        assert!(write_waitid_event(Frame::default(), 4, None));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 4);
+        assert!(!write_waitid_event(
+            Frame::default(),
+            8,
+            Some(WaitEvent {
+                pid: 9,
+                kind: WaitEventKind::Exited,
+                status: 0,
+            })
+        ));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *WAITID_WRITER.lock() = None;
+        assert!(!waitid_writer_registered());
+        assert!(!write_waitid_event(Frame::default(), 4, None));
+        assert_eq!(WRITTEN_PTR.load(Ordering::Relaxed), 8);
+
+        *WAITID_WRITER.lock() = previous;
+    }
 }

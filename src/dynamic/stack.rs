@@ -23,6 +23,21 @@ pub fn build_stack(
     auxv: &AuxvInput,
     random: &[u8; 16],
 ) -> KernelResult<StackFrame> {
+    build_stack_with_top(argv, envp, execfn, auxv, random, USER_HIGH_STACK_TOP)
+}
+
+/// Build the dynamic initial stack with an explicit randomized top address.
+pub fn build_stack_with_top(
+    argv: &[String],
+    envp: &[String],
+    execfn: &str,
+    auxv: &AuxvInput,
+    random: &[u8; 16],
+    stack_top: u64,
+) -> KernelResult<StackFrame> {
+    if !(USER_HIGH_STACK_BOTTOM..=USER_HIGH_STACK_TOP).contains(&stack_top) {
+        return Err(kernel_core::KernelError::InvalidArgument);
+    }
     stack::build_registered(
         StackKind::Dynamic,
         argv,
@@ -30,7 +45,7 @@ pub fn build_stack(
         Some(execfn),
         Some(random),
         *auxv,
-        USER_HIGH_STACK_TOP,
+        stack_top,
         USER_HIGH_STACK_BOTTOM,
     )
 }

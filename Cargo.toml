@@ -7,7 +7,10 @@ license = "GPL-3.0-or-later OR LicenseRef-Kavrion-Commercial"
 description = "Kavrion neutral kernel services: processes, VFS glue, console, devices and drivers integration"
 
 [features]
-test-support = []
+test-support = ["kernel-core/host-test"]
+
+[dev-dependencies]
+kernel-core = { path = "../core", features = ["host-test"] }
 
 [dependencies]
 kavrion-abi = { path = "../abi" }

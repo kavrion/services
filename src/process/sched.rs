@@ -410,6 +410,7 @@ pub fn on_timer(frame: *mut TaskFrame) -> *mut TaskFrame {
     // scheduler then picks them. Both locks are released before the wake
     // helpers take PROCESSES.
     crate::net::poll();
+    crate::iommu::poll_faults();
     let _ = poll_input_throttled();
     let (expired, expired_count) = collect_expired_alarms();
 

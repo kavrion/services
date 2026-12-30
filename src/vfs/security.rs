@@ -7,7 +7,6 @@
 //! magic entries provide the procfs namespace descriptors used by namespace
 //! entry operations.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -158,104 +157,62 @@ impl NamespaceTarget {
             Self::Uts(reference) => reference.id(),
         }
     }
-
-    fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Mount(_) => "mnt",
-            Self::Uts(_) => "uts",
-        }
-    }
 }
 
-/// Target decoded from a `/proc/.../ns/<kind>` magic path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NamespaceMagic {
-    Current,
-    Pid(u64),
+/// Resolved ABI magic path: namespace target plus readlink payload.
+#[derive(Clone)]
+pub struct MagicPathResolution {
+    pub target: NamespaceTarget,
+    pub link: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NamespaceKind {
-    Mount,
-    Uts,
+/// Hook resolving an ABI-specific magic path to a namespace target and its
+/// formatted readlink payload. Returning `None` leaves the path unresolved.
+pub type MagicPathHook = fn(&str) -> Option<KernelResult<MagicPathResolution>>;
+
+static MAGIC_PATH_HOOK: SpinLock<Option<MagicPathHook>> = SpinLock::new(None);
+
+/// Install the ABI magic-path parser and formatter.
+pub fn set_magic_path_hook(hook: MagicPathHook) {
+    *MAGIC_PATH_HOOK.lock() = Some(hook);
 }
 
-fn parse_proc_ns(path: &str) -> Option<(NamespaceMagic, NamespaceKind)> {
-    let position = path.rfind("/proc/")?;
-    let rest = &path[position + 6..];
-    let mut parts = rest.split('/');
-    let pid = parts.next()?;
-    if parts.next()? != "ns" {
-        return None;
-    }
-    let kind = match parts.next()? {
-        "mnt" => NamespaceKind::Mount,
-        "uts" => NamespaceKind::Uts,
-        _ => return None,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    let magic = if pid == "self" || pid == "thread-self" {
-        NamespaceMagic::Current
-    } else {
-        let pid = pid.parse::<u64>().ok()?;
-        if pid == 0 {
-            return None;
-        }
-        NamespaceMagic::Pid(pid)
-    };
-    Some((magic, kind))
+/// Remove the ABI magic-path parser, restoring the neutral default where no
+/// magic paths are recognized.
+pub fn clear_magic_path_hook() {
+    *MAGIC_PATH_HOOK.lock() = None;
 }
 
-/// Resolve a `/proc/.../ns/{mnt,uts}` magic path to a namespace reference.
+fn resolve_magic_path(path: &str) -> Option<KernelResult<MagicPathResolution>> {
+    let hook = (*MAGIC_PATH_HOOK.lock())?;
+    hook(path)
+}
+
+/// Resolve a magic path to its namespace target.
 pub fn namespace_magic_ref(path: &str) -> Option<KernelResult<NamespaceTarget>> {
-    let (magic, kind) = parse_proc_ns(path)?;
-    Some(match magic {
-        NamespaceMagic::Current => Ok(match kind {
-            NamespaceKind::Mount => NamespaceTarget::Mount(crate::vfs::current_reference()),
-            NamespaceKind::Uts => NamespaceTarget::Uts(crate::process::uts::current_reference()),
-        }),
-        NamespaceMagic::Pid(pid) => {
-            let Some(info) = crate::process::process_info(pid) else {
-                return Some(Err(KernelError::NotFound));
-            };
-            Ok(match kind {
-                NamespaceKind::Mount => {
-                    NamespaceTarget::Mount(crate::vfs::reference_for_slot(info.slot))
-                }
-                NamespaceKind::Uts => {
-                    NamespaceTarget::Uts(crate::process::uts::reference_for_slot(info.slot))
-                }
-            })
-        }
+    resolve_magic_path(path).map(|result| result.map(|resolved| resolved.target))
+}
+
+/// Metadata reported for a magic path entry.
+pub fn namespace_magic_meta(path: &str) -> Option<KernelResult<Metadata>> {
+    resolve_magic_path(path).map(|result| {
+        result.map(|resolved| {
+            let target = resolved.target.id();
+            Metadata {
+                dev: u64::MAX,
+                ino: target,
+                mode: kernel_fs::vfs::S_IFLNK | 0o777,
+                size: resolved.link.len() as u64,
+                nlink: 1,
+                ..Metadata::default()
+            }
+        })
     })
 }
 
-/// Metadata reported for `/proc/.../ns/{mnt,uts}` magic entries.
-pub fn namespace_magic_meta(path: &str) -> Option<KernelResult<Metadata>> {
-    let reference = namespace_magic_ref(path)?;
-    Some(reference.map(|reference| {
-        let target = format!("{}:[{}]", reference.kind_name(), reference.id());
-        Metadata {
-            dev: u64::MAX,
-            ino: reference.id(),
-            mode: kernel_fs::vfs::S_IFLNK | 0o777,
-            size: target.len() as u64,
-            nlink: 1,
-            ..Metadata::default()
-        }
-    }))
-}
-
-/// Target string returned by `readlink` for `/proc/.../ns/{mnt,uts}`.
+/// Target bytes returned by `readlink` for a magic path entry.
 pub fn namespace_magic_link(path: &str) -> Option<KernelResult<Vec<u8>>> {
-    let reference = namespace_magic_ref(path)?;
-    Some(
-        reference.map(|reference| {
-            format!("{}:[{}]", reference.kind_name(), reference.id()).into_bytes()
-        }),
-    )
+    resolve_magic_path(path).map(|result| result.map(|resolved| resolved.link))
 }
 
 /// Require the set-file-capabilities capability before changing managed
@@ -267,3 +224,43 @@ pub fn require_setfcap() -> KernelResult<()> {
 /// Marker used by tests that need an inode number.
 #[allow(dead_code)]
 fn _ino_marker(_: Ino) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn generic_magic(path: &str) -> Option<KernelResult<MagicPathResolution>> {
+        if path != "/virtual/magic" {
+            return None;
+        }
+        let target = NamespaceTarget::Mount(crate::vfs::namespace::NamespaceRef::Initial);
+        Some(Ok(MagicPathResolution {
+            target,
+            link: b"generic-target".to_vec(),
+        }))
+    }
+
+    #[test]
+    fn magic_path_hook_is_generic_and_clearable() {
+        clear_magic_path_hook();
+        assert!(namespace_magic_ref("/virtual/magic").is_none());
+        assert!(namespace_magic_meta("/virtual/magic").is_none());
+        assert!(namespace_magic_link("/virtual/magic").is_none());
+
+        set_magic_path_hook(generic_magic);
+        assert!(namespace_magic_ref("/virtual/magic").is_some());
+        let meta = namespace_magic_meta("/virtual/magic")
+            .expect("generic magic metadata")
+            .expect("resolved metadata");
+        assert_eq!(meta.mode & kernel_fs::vfs::S_IFMT, kernel_fs::vfs::S_IFLNK);
+        assert_eq!(meta.size, b"generic-target".len() as u64);
+        assert_eq!(
+            namespace_magic_link("/virtual/magic")
+                .expect("generic magic link")
+                .expect("resolved link"),
+            b"generic-target"
+        );
+        assert!(namespace_magic_ref("/virtual/other").is_none());
+        clear_magic_path_hook();
+    }
+}

@@ -493,16 +493,15 @@ fn epoll_drops_stale_interest_when_fd_number_is_reused() {
 
 #[test]
 fn epoll_limit_is_configurable_and_validates_event_counts() {
-    let previous = epoll_limit();
-    assert_eq!(previous, DEFAULT_EPOLL_LIMIT);
-    assert_eq!(validate_epoll_count(previous), Ok(()));
-    assert_eq!(
-        validate_epoll_count(previous + 1),
-        Err(KernelError::InvalidArgument)
-    );
+    assert_eq!(DEFAULT_EPOLL_LIMIT, usize::MAX);
+    assert_eq!(epoll_limit(), usize::MAX);
+    assert_eq!(validate_epoll_count(usize::MAX), Ok(()));
+    assert_eq!(validate_epoll_count(1024), Ok(()));
+    assert_eq!(validate_epoll_count(1025), Ok(()));
     set_epoll_limit(4);
     assert_eq!(epoll_limit(), 4);
     assert_eq!(validate_epoll_count(4), Ok(()));
     assert_eq!(validate_epoll_count(5), Err(KernelError::InvalidArgument));
-    set_epoll_limit(previous);
+    set_epoll_limit(DEFAULT_EPOLL_LIMIT);
+    assert_eq!(epoll_limit(), usize::MAX);
 }

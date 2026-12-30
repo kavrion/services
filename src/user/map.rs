@@ -9,6 +9,7 @@ use kernel_core::mem::{Frame, PAGE_SIZE, PageFlags, PhysAddr};
 use kernel_core::paging::{
     FrameSource, IdentityPageMemory, PageTableBuilder, PageTableEntry, PageTableMemory,
 };
+use kernel_core::phys;
 use kernel_core::user_space::{self, USER_HIGH_BASE};
 use kernel_libs::elf::ElfError;
 
@@ -44,11 +45,10 @@ pub fn map_anon(root: Frame, start: u64, end: u64) -> Option<()> {
                     failed = true;
                     break;
                 };
-                // SAFETY: the frame was just allocated from the identity-mapped
-                // frame allocator and is dedicated to this mapping; no other
-                // reference to it exists yet.
-                unsafe {
-                    core::ptr::write_bytes(frame.start().get() as *mut u8, 0, PAGE_SIZE);
+                if phys::zero_identity(frame.start().get(), PAGE_SIZE).is_err() {
+                    builder.frames_mut().free_frame(frame);
+                    failed = true;
+                    break;
                 }
                 if map_page(&mut builder, address, frame.start(), USER_RW).is_err() {
                     builder.frames_mut().free_frame(frame);
@@ -117,17 +117,9 @@ pub fn map_pages_bytes(
             let Some(frame) = builder.frames_mut().alloc_frame() else {
                 break;
             };
-            // SAFETY: the frame was just allocated from the identity-mapped
-            // frame allocator and is dedicated to this mapping. `bytes` is a
-            // valid 4 KiB kernel buffer and the two ranges are distinct. The
-            // previous helper had the same invariant; spreading the copy over
-            // a run only amortizes the page-table setup, it adds no aliasing.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    frame.start().get() as *mut u8,
-                    PAGE_SIZE,
-                );
+            if phys::write_identity(frame.start().get(), bytes).is_err() {
+                builder.frames_mut().free_frame(frame);
+                break;
             }
             if map_page(&mut builder, page, frame.start(), flags).is_err() {
                 builder.frames_mut().free_frame(frame);
@@ -171,10 +163,9 @@ pub fn map_zero_page(root: Frame, page: u64, flags: PageFlags) -> Option<()> {
     crate::init::with_frames(|frames| {
         let mut builder = PageTableBuilder::with_root(IdentityPageMemory, frames, root).ok()?;
         let frame = builder.frames_mut().alloc_frame()?;
-        // SAFETY: the frame was just allocated from the identity-mapped frame
-        // allocator and is dedicated to this mapping.
-        unsafe {
-            core::ptr::write_bytes(frame.start().get() as *mut u8, 0, PAGE_SIZE);
+        if phys::zero_identity(frame.start().get(), PAGE_SIZE).is_err() {
+            builder.frames_mut().free_frame(frame);
+            return None;
         }
         map_page(&mut builder, page, frame.start(), flags).ok()?;
         Some(())

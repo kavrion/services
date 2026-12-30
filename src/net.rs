@@ -38,13 +38,16 @@
 //! timestamps, credential delivery and descriptor rights are serialized by
 //! the ABI adapter; the service only exposes neutral metadata.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use kavrion_abi::types::PeerCredentials;
 use kernel_core::console::Console;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
+use kernel_fs::sysfs::{NetDeviceInfo, NetDeviceType, NetLinkFlags, NetOperState};
 
 // Neutral re-exports of the kernel-net API. Compatibility user ABI constants
 // and wire layouts live in the ABI adapter; the service surface only exposes
@@ -133,11 +136,9 @@ mod tcp_socket;
 mod udp_socket;
 mod unix_socket;
 pub use cmsg::{AuxData, ReceivedAux, SocketRights};
-pub use icmp_socket::IcmpSocket;
-#[cfg(any(test, feature = "test-support"))]
-pub use icmp_socket::RANGE_TEST_LOCK;
 pub use icmp_socket::{
-    ping_dgram_allowed, ping_group_range, raw_icmp_allowed, set_ping_group_range,
+    DgramPingPolicyHook, IcmpSocket, clear_dgram_ping_policy_hook, ping_dgram_allowed,
+    raw_icmp_allowed, set_dgram_ping_policy_hook,
 };
 pub use net_socket::{AcceptedSocket, NetSocket};
 pub use netlink_socket::NetlinkSocket;
@@ -349,7 +350,7 @@ fn preload_arp(config: NetConfig) {
     let mut resolved = 0u64;
     for ip in &targets[..count] {
         for _ in 0..20 {
-            match with_stack(|stack| stack.arp_resolve(*ip)) {
+            match arp_probe_step(*ip) {
                 Ok(_) => {
                     resolved += 1;
                     break;
@@ -357,7 +358,6 @@ fn preload_arp(config: NetConfig) {
                 Err(KernelError::WouldBlock) => {}
                 Err(_) => break,
             }
-            poll();
             kernel_core::arch::wait_ticks(1);
         }
     }
@@ -366,6 +366,26 @@ fn preload_arp(config: NetConfig) {
     crate::console::EARLY_CONSOLE.write_str("/");
     crate::console::write_u64(count as u64);
     crate::console::EARLY_CONSOLE.write_str("\n");
+}
+
+/// Resolve one ARP peer with a single stack lock, polling on a miss.
+fn arp_probe_step(ip: Ipv4Addr) -> KernelResult<MacAddr> {
+    let now_ms = kernel_core::arch::monotonic_nanos() / 1_000_000;
+    let mut config_update = None;
+    let mut active = false;
+    let result = {
+        let mut slot = STACK.lock();
+        let Some(stack) = slot.as_mut() else {
+            return Err(KernelError::NetworkDown);
+        };
+        let result = stack.arp_resolve(ip);
+        if matches!(result, Err(KernelError::WouldBlock)) {
+            active = poll_stack_locked(stack, now_ms, &mut config_update);
+        }
+        result
+    };
+    finish_poll(active, config_update);
+    result
 }
 
 /// Indica si [`init`] publicó una pila con dispositivo.
@@ -439,12 +459,26 @@ pub fn poll() -> bool {
     let mut config_update = None;
     let active = {
         let mut slot = STACK.lock();
-        slot.as_mut().is_some_and(|stack| {
-            let mut activity = stack.poll();
-            activity |= dhcp_runtime::service(stack, now_ms, &mut config_update);
-            activity
-        })
+        slot.as_mut()
+            .is_some_and(|stack| poll_stack_locked(stack, now_ms, &mut config_update))
     };
+    finish_poll(active, config_update);
+    active
+}
+
+/// Drain the stack and service DHCP while the caller holds `STACK`.
+fn poll_stack_locked(
+    stack: &mut NetStack<Nic>,
+    now_ms: u64,
+    config_update: &mut Option<NetConfig>,
+) -> bool {
+    let mut activity = stack.poll();
+    activity |= dhcp_runtime::service(stack, now_ms, config_update);
+    activity
+}
+
+/// Publish poll side effects after releasing `STACK`.
+fn finish_poll(active: bool, config_update: Option<NetConfig>) {
     if let Some(config) = config_update {
         if let Some(boot) = BOOT.lock().as_mut() {
             boot.config = config;
@@ -454,7 +488,124 @@ pub fn poll() -> bool {
     if active {
         crate::process::wake_net_waiters();
     }
-    active
+}
+
+fn sysfs_device_type(kind: DeviceType) -> NetDeviceType {
+    match kind {
+        DeviceType::Loopback => NetDeviceType::Loopback,
+        DeviceType::Ethernet => NetDeviceType::Ethernet,
+        DeviceType::Other(value) => NetDeviceType::Other(value),
+    }
+}
+
+fn sysfs_link_flags(flags: LinkFlags) -> NetLinkFlags {
+    let mut out = NetLinkFlags::EMPTY;
+    if flags.contains(LinkFlags::UP) {
+        out |= NetLinkFlags::UP;
+    }
+    if flags.contains(LinkFlags::BROADCAST) {
+        out |= NetLinkFlags::BROADCAST;
+    }
+    if flags.contains(LinkFlags::DEBUG) {
+        out |= NetLinkFlags::DEBUG;
+    }
+    if flags.contains(LinkFlags::LOOPBACK) {
+        out |= NetLinkFlags::LOOPBACK;
+    }
+    if flags.contains(LinkFlags::POINTOPOINT) {
+        out |= NetLinkFlags::POINTOPOINT;
+    }
+    if flags.contains(LinkFlags::NOTRAILERS) {
+        out |= NetLinkFlags::NOTRAILERS;
+    }
+    if flags.contains(LinkFlags::RUNNING) {
+        out |= NetLinkFlags::RUNNING;
+    }
+    if flags.contains(LinkFlags::NOARP) {
+        out |= NetLinkFlags::NOARP;
+    }
+    if flags.contains(LinkFlags::PROMISC) {
+        out |= NetLinkFlags::PROMISC;
+    }
+    if flags.contains(LinkFlags::MASTER) {
+        out |= NetLinkFlags::MASTER;
+    }
+    if flags.contains(LinkFlags::SLAVE) {
+        out |= NetLinkFlags::SLAVE;
+    }
+    if flags.contains(LinkFlags::MULTICAST) {
+        out |= NetLinkFlags::MULTICAST;
+    }
+    if flags.contains(LinkFlags::PORTSEL) {
+        out |= NetLinkFlags::PORTSEL;
+    }
+    if flags.contains(LinkFlags::DYNAMIC) {
+        out |= NetLinkFlags::DYNAMIC;
+    }
+    if flags.contains(LinkFlags::LOWER_UP) {
+        out |= NetLinkFlags::LOWER_UP;
+    }
+    if flags.contains(LinkFlags::DORMANT) {
+        out |= NetLinkFlags::DORMANT;
+    }
+    if flags.contains(LinkFlags::ECHO) {
+        out |= NetLinkFlags::ECHO;
+    }
+    out
+}
+
+fn sysfs_operstate(state: OperState) -> NetOperState {
+    match state {
+        OperState::Unknown => NetOperState::Unknown,
+        OperState::NotPresent => NetOperState::NotPresent,
+        OperState::Down => NetOperState::Down,
+        OperState::LowerLayerDown => NetOperState::LowerLayerDown,
+        OperState::Testing => NetOperState::Testing,
+        OperState::Dormant => NetOperState::Dormant,
+        OperState::Up => NetOperState::Up,
+    }
+}
+
+fn format_mac(address: MacAddr) -> String {
+    let octets = address.octets();
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    )
+}
+
+/// Live network-interface inventory served to neutral sysfs snapshots.
+///
+/// Reads the route protocol snapshot provider and converts neutral link
+/// metadata into the `kernel-fs` snapshot; personality views own class names
+/// and attribute formatting.
+pub fn sysfs_net_devices() -> Vec<NetDeviceInfo> {
+    let snapshot = route_snapshot();
+    snapshot
+        .links
+        .into_iter()
+        .map(|link| {
+            let address = format_mac(link.address);
+            let mut info = NetDeviceInfo::new(
+                &link.name,
+                link.ifindex,
+                sysfs_device_type(link.link_type),
+                address.as_str(),
+            );
+            info.iflink = link.ifindex;
+            info.addr_len = u8::try_from(link.address.octets().len()).unwrap_or(0);
+            info.flags = sysfs_link_flags(link.flags);
+            info.mtu = link.mtu;
+            info.operstate = sysfs_operstate(link.operstate);
+            info.carrier = u8::from(
+                link.flags.contains(LinkFlags::RUNNING) || link.operstate == OperState::Up,
+            );
+            if link.link_type != DeviceType::Loopback {
+                info.speed = Some(10_000);
+            }
+            info
+        })
+        .collect()
 }
 
 /// Read-only snapshot of the active network state for future `/proc/net`.
@@ -620,6 +771,26 @@ fn arp_pending(hop: Ipv4Addr) -> bool {
         .is_some_and(|stack| stack.arp_pending(hop))
 }
 
+/// Poll the stack once and report whether `hop` still has a pending ARP.
+///
+/// Polling and the pending check share one `STACK` guard.
+fn poll_and_arp_pending(hop: Ipv4Addr) -> bool {
+    let now_ms = kernel_core::arch::monotonic_nanos() / 1_000_000;
+    let mut config_update = None;
+    let (active, pending) = {
+        let mut slot = STACK.lock();
+        match slot.as_mut() {
+            Some(stack) => {
+                let active = poll_stack_locked(stack, now_ms, &mut config_update);
+                (active, stack.arp_pending(hop))
+            }
+            None => (false, false),
+        }
+    };
+    finish_poll(active, config_update);
+    pending
+}
+
 /// Next hop the stack will use for `dst`.
 ///
 /// Mirrors the `NetStack` decision (broadcast, own IP, on-link destination or
@@ -672,9 +843,9 @@ fn send_with_arp_retry_generic<T>(
     let hop = next_hop(dst);
     let mut polls = 0;
     while polls < ARP_POLL_LIMIT {
-        poll();
+        let pending = poll_and_arp_pending(hop);
         polls += 1;
-        if !arp_pending(hop) {
+        if !pending {
             return match attempt() {
                 Err(KernelError::WouldBlock) => Err(KernelError::WouldBlock),
                 result => result,

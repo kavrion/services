@@ -300,17 +300,7 @@ impl Console for SerialConsole {
             for &byte in bytes {
                 let mut ready = false;
                 for _ in 0..100_000 {
-                    let status: u8;
-                    // SAFETY: COM1 line status register is reserved for the
-                    // kernel console.
-                    unsafe {
-                        core::arch::asm!(
-                            "in al, dx",
-                            out("al") status,
-                            in("dx") 0x3fdu16,
-                            options(nomem, nostack, preserves_flags)
-                        );
-                    }
+                    let status = kernel_core::arch::x86_64::port::inb(0x3fdu16);
                     if status & 0x20 != 0 {
                         ready = true;
                         break;
@@ -319,16 +309,7 @@ impl Console for SerialConsole {
                 if !ready {
                     continue;
                 }
-                // SAFETY: COM1 is reserved for the kernel console. The port is
-                // only written before/while the serial device is initialized.
-                unsafe {
-                    core::arch::asm!(
-                        "out dx, al",
-                        in("dx") 0x3f8u16,
-                        in("al") byte,
-                        options(nomem, nostack, preserves_flags)
-                    );
-                }
+                kernel_core::arch::x86_64::port::outb(0x3f8u16, byte);
             }
         }
         #[cfg(not(all(target_arch = "x86_64", not(any(test, feature = "test-support")))))]
@@ -497,6 +478,13 @@ mod tests {
             VT_LAST_ACTIVE.load(core::sync::atomic::Ordering::Relaxed),
             1
         );
+        // Reset clears the hook, so later switches do not invoke it.
+        set_console_vt_active(2);
+        assert_eq!(
+            VT_LAST_ACTIVE.load(core::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        reset_console_state();
     }
 
     #[test]

@@ -11,7 +11,7 @@ use kernel_drivers::virtio_input::VirtioInputDevIds;
 use kernel_fs::char::Readiness;
 use kernel_gfx::input::{EventType, InputEvent, PushOutcome};
 
-use super::evdev::observe_event;
+use super::model::{observe_event, observe_queued_event, route_console_event};
 use super::*;
 
 use crate::fd::{
@@ -51,13 +51,12 @@ fn install_codec() {
     });
 }
 
-fn info() -> InputInfo {
-    let mut info = InputInfo::new();
+fn info() -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"Kbd");
-    info.key_bits[3] = 0x40; // bit 30 (KEY_A in the internal code space)
-    info.key_bits_len = KEY_BITS_BYTES;
-    info.abs_bits[0] = 0x03;
-    info.abs_bits_len = 8;
+    info.key_bits.set(30); // KEY_A in the internal hardware code space
+    info.abs_bits.set(0);
+    info.abs_bits.set(1);
     info.rebuild_ev_bits();
     info.ids = VirtioInputDevIds {
         bustype: 3,
@@ -77,7 +76,7 @@ fn install() {
         queue: EventQueue::with_who(INPUT_WHO),
         clients: Vec::new(),
         info,
-        state: EvdevState::new(),
+        state: DeviceState::new(),
         grab: None,
     });
 }
@@ -210,37 +209,45 @@ fn split_monotonic_nanos_matches_timeval() {
 
 #[test]
 fn metadata_rebuilds_type_bitmap_and_abs_capabilities() {
-    let mut info = InputInfo::new();
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"Tablet");
     info.set_phys(b"virtio-input");
     info.set_uniq(b"serial-1");
-    info.key_bits[3] = 0x40;
-    info.abs_bits[0] = 0x03; // ABS_X | ABS_Y
-    info.rel_bits[0] = 0x03; // REL_X | REL_Y
-    info.led_bits[0] = 0x01;
+    info.key_bits.set(30);
+    info.abs_bits.set(0); // ABS_X
+    info.abs_bits.set(1); // ABS_Y
+    info.rel_bits.set(0); // REL_X
+    info.rel_bits.set(1); // REL_Y
+    info.led_bits.set(0);
     info.rebuild_ev_bits();
-    assert_eq!(info.ev_bits[0] & 0x0f, 0x0f); // SYN|KEY|REL|ABS
-    assert_ne!(info.ev_bits[2] & 0x02, 0); // LED type bit
+    assert!(info.supports_kind(EventType::Syn));
+    assert!(info.supports_kind(EventType::Key));
+    assert!(info.supports_kind(EventType::Rel));
+    assert!(info.supports_kind(EventType::Abs));
+    assert!(!info.supports_kind(EventType::Msc));
+    assert!(info.supports_kind(EventType::Led));
+    assert!(info.ev_bits.contains(EventType::Led.as_u16()));
     assert!(info.supports_abs(0));
     assert!(info.supports_abs(1));
     assert!(!info.supports_abs(2));
-    assert!(!info.supports_abs(64));
+    assert!(!info.supports_abs(absolute_axis_count()));
     assert!(info.supports_kind(EventType::Key));
     assert!(info.supports_kind(EventType::Rel));
-    let state = EvdevState::new();
-    assert_eq!(state.key[0], 0);
+    let state = DeviceState::new();
+    assert!(state.key.is_empty());
+    assert!(!state.key.contains(30));
 }
 
 #[test]
-fn observe_event_updates_key_led_switch_and_abs_state() {
-    let mut state = EvdevState::new();
-    let mut abs = [AbsInfo::ZERO; ABS_CNT];
+fn observe_event_updates_key_led_switch_snd_and_abs_state() {
+    let mut state = DeviceState::new();
+    let mut abs = vec![AxisInfo::ZERO; absolute_axis_count()];
     let press = InputEvent::new(EventType::Key, 30, 1);
     observe_event(&press, &mut state, &mut abs);
-    assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 1 << (30 % 8));
+    assert!(state.key.contains(30));
     let release = InputEvent::new(EventType::Key, 30, 0);
     observe_event(&release, &mut state, &mut abs);
-    assert_eq!(state.key[30 / 8] & (1 << (30 % 8)), 0);
+    assert!(!state.key.contains(30));
     observe_event(
         &InputEvent::new(EventType::Abs, 0, 1234),
         &mut state,
@@ -248,18 +255,18 @@ fn observe_event_updates_key_led_switch_and_abs_state() {
     );
     assert_eq!(abs[0].value, 1234);
     observe_event(&InputEvent::new(EventType::Sw, 0, 1), &mut state, &mut abs);
-    assert_eq!(state.sw[0] & 1, 1);
+    assert!(state.sw.contains(0));
     let event = InputEvent::new(EventType::Led, 0, 1);
-    evdev::observe_input_event(&event, &mut state, &mut abs);
-    assert_eq!(state.led[0] & 1, 1);
+    observe_queued_event(&event, &mut state, &mut abs);
+    assert!(state.led.contains(0));
+    let sound = InputEvent::new(EventType::Snd, 1, 1);
+    assert!(super::model::handle_output_event(&sound, &mut state));
+    assert!(state.snd.contains(1));
     // A button event maps to the Button kind but updates the shared key bitmap.
     let button = InputEvent::new(EventType::Button, kernel_gfx::input::button::LEFT, 1);
     observe_event(&button, &mut state, &mut abs);
     let bit = kernel_gfx::input::button::LEFT;
-    assert_eq!(
-        state.key[bit as usize / 8] & (1 << (bit % 8)),
-        1 << (bit % 8)
-    );
+    assert!(state.key.contains(bit));
 }
 
 #[test]
@@ -333,19 +340,20 @@ impl kernel_fs::char::CharDevice for WouldBlockChar {
     }
 }
 
-fn keyboard_info() -> InputInfo {
-    let mut info = InputInfo::new();
+fn keyboard_info() -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"Keyboard");
-    info.key_bits[3] = 0x40;
+    info.key_bits.set(30);
     info.rebuild_ev_bits();
     info
 }
 
-fn pointer_info() -> InputInfo {
-    let mut info = InputInfo::new();
+fn pointer_info() -> InputDeviceInfo {
+    let mut info = InputDeviceInfo::new();
     info.set_name(b"Pointer");
-    info.key_bits[0x110 / 8] = 1 << (0x110 % 8);
-    info.rel_bits[0] = 0x03;
+    info.key_bits.set(kernel_gfx::input::button::LEFT);
+    info.rel_bits.set(kernel_gfx::input::rel::X);
+    info.rel_bits.set(kernel_gfx::input::rel::Y);
     info.rebuild_ev_bits();
     info
 }
@@ -354,11 +362,11 @@ fn pointer_info() -> InputInfo {
 fn capabilities_classify_keyboard_pointer_and_other() {
     assert_eq!(keyboard_info().classify(), InputClass::Keyboard);
     assert_eq!(pointer_info().classify(), InputClass::Pointer);
-    let mut plain = InputInfo::new();
+    let mut plain = InputDeviceInfo::new();
     plain.rebuild_ev_bits();
     assert_eq!(plain.classify(), InputClass::Other);
     let mut combined = keyboard_info();
-    combined.rel_bits[0] = 0x01;
+    combined.rel_bits.set(0);
     combined.rebuild_ev_bits();
     assert_eq!(combined.classify(), InputClass::Keyboard);
 }
@@ -396,7 +404,7 @@ fn independent_devices_keep_separate_queues_and_grabs() {
             queue: EventQueue::with_who(INPUT_WHO),
             clients: Vec::new(),
             info: keyboard_info(),
-            state: EvdevState::new(),
+            state: DeviceState::new(),
             grab: None,
         });
         guard.push(Input {
@@ -404,7 +412,7 @@ fn independent_devices_keep_separate_queues_and_grabs() {
             queue: EventQueue::with_who(INPUT_WHO),
             clients: Vec::new(),
             info: pointer_info(),
-            state: EvdevState::new(),
+            state: DeviceState::new(),
             grab: None,
         });
     }
@@ -460,9 +468,9 @@ fn repeat_settings_and_multitouch_state_are_exposed_by_ops() {
     {
         let mut guard = INPUTS.lock();
         guard.clear();
-        let mut state = EvdevState::new();
+        let mut state = DeviceState::new();
         // Populate two multitouch slots through the event path.
-        let mut abs = [AbsInfo::ZERO; ABS_CNT];
+        let mut abs = vec![AxisInfo::ZERO; absolute_axis_count()];
         let events = [
             (EventType::Abs, 0x2f, 0),
             (EventType::Abs, 0x35, 120),
@@ -510,7 +518,7 @@ fn registered_event0_and_event1_nodes_bind_files_to_their_devices() {
                 queue: EventQueue::with_who(INPUT_WHO),
                 clients: Vec::new(),
                 info,
-                state: EvdevState::new(),
+                state: DeviceState::new(),
                 grab: None,
             });
         }
@@ -596,7 +604,7 @@ fn multiple_open_files_receive_independent_event_copies() {
             queue: EventQueue::with_who(INPUT_WHO),
             clients: Vec::new(),
             info: keyboard_info(),
-            state: EvdevState::new(),
+            state: DeviceState::new(),
             grab: None,
         });
     }
@@ -668,25 +676,208 @@ fn node_numbers_default_neutral_and_are_configurable() {
 #[test]
 fn console_routing_uses_neutral_keymap_and_modifier_state() {
     let _guard = crate::vfs::TEST_LOCK.lock();
-    let mut state = EvdevState::new();
+    let mut state = DeviceState::new();
     let a = InputEvent::new(EventType::Key, kernel_gfx::input::key::A, 1);
     assert_eq!(
-        evdev::route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
         Some(vec![b'a'])
     );
     let shift_press = InputEvent::new(EventType::Key, kernel_gfx::input::key::SHIFT_LEFT, 1);
-    assert_eq!(evdev::route_console_event(&shift_press, &mut state), None);
+    assert_eq!(route_console_event(&shift_press, &mut state), None);
     assert_eq!(
-        evdev::route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        route_console_event(&a, &mut state).map(|seq| seq.as_bytes().to_vec()),
         Some(vec![b'A'])
     );
     let shift_release = InputEvent::new(EventType::Key, kernel_gfx::input::key::SHIFT_LEFT, 0);
-    assert_eq!(evdev::route_console_event(&shift_release, &mut state), None);
+    assert_eq!(route_console_event(&shift_release, &mut state), None);
     let up = InputEvent::new(EventType::Key, kernel_gfx::input::key::UP, 1);
     assert_eq!(
-        evdev::route_console_event(&up, &mut state).map(|seq| seq.as_bytes().to_vec()),
+        route_console_event(&up, &mut state).map(|seq| seq.as_bytes().to_vec()),
         Some(b"\x1b[A".to_vec())
     );
+}
+
+#[test]
+fn force_feedback_capacity_upload_and_erase_work_through_ops() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    clear();
+    install_codec();
+    let mut device_info = info();
+    device_info.ff_bits.set(0);
+    device_info.rebuild_ev_bits();
+    {
+        let mut guard = INPUTS.lock();
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: device_info,
+            state: DeviceState::new(),
+            grab: None,
+        });
+    }
+    let file = test_support::open_file(0).unwrap();
+    assert_eq!(
+        file.force_feedback_capacity(),
+        Ok(super::model::FORCE_FEEDBACK_SLOTS)
+    );
+    let mut ids = Vec::new();
+    for _ in 0..super::model::FORCE_FEEDBACK_SLOTS {
+        ids.push(file.force_feedback_upload(None, &[1, 2, 3]).unwrap());
+    }
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+    assert_eq!(
+        file.force_feedback_upload(None, &[]),
+        Err(KernelError::NoSpaceLeft)
+    );
+    assert_eq!(file.force_feedback_erase(1), Ok(()));
+    assert_eq!(file.force_feedback_upload(None, &[4]), Ok(1));
+    let mut disabled = info();
+    disabled.ff_bits = CapabilityBitmap::new();
+    disabled.rebuild_ev_bits();
+    {
+        let mut guard = INPUTS.lock();
+        guard.clear();
+        guard.push(Input {
+            backend: None,
+            queue: EventQueue::with_who(INPUT_WHO),
+            clients: Vec::new(),
+            info: disabled,
+            state: DeviceState::new(),
+            grab: None,
+        });
+    }
+    let file = test_support::open_file(0).unwrap();
+    assert_eq!(file.force_feedback_capacity(), Ok(0));
+    assert_eq!(
+        file.force_feedback_upload(None, &[1]),
+        Err(KernelError::InvalidArgument)
+    );
+    clear();
+    clear_event_codec();
+}
+
+#[test]
+fn production_sources_keep_linux_input_uapi_out_of_neutral_crates() {
+    const SOURCES: &[(&str, &str)] = &[
+        ("services/input.rs", include_str!("../input.rs")),
+        ("services/input/model.rs", include_str!("model.rs")),
+        ("services/input/ops.rs", include_str!("ops.rs")),
+        ("services/input/probe.rs", include_str!("probe.rs")),
+        ("services/input/ps2.rs", include_str!("ps2.rs")),
+        ("services/input/xhci.rs", include_str!("xhci.rs")),
+        ("services/input/clients.rs", include_str!("clients.rs")),
+        ("services/input/queue.rs", include_str!("queue.rs")),
+        (
+            "drivers/input.rs",
+            include_str!("../../../drivers/src/input.rs"),
+        ),
+        (
+            "drivers/xhci.rs",
+            include_str!("../../../drivers/src/xhci.rs"),
+        ),
+        (
+            "drivers/xhci/hid.rs",
+            include_str!("../../../drivers/src/xhci/hid.rs"),
+        ),
+        (
+            "drivers/xhci/controller.rs",
+            include_str!("../../../drivers/src/xhci/controller.rs"),
+        ),
+        (
+            "drivers/lib.rs",
+            include_str!("../../../drivers/src/lib.rs"),
+        ),
+        (
+            "fs/sysfs/input.rs",
+            include_str!("../../../fs/src/sysfs/input.rs"),
+        ),
+    ];
+    const FORBIDDEN: &[&str] = &[
+        "evdev",
+        "EvdevState",
+        "InputInfo",
+        "KEY_BITS_BYTES",
+        "KEY_BITMAP_BYTES",
+        "MAX_KEY_CODE",
+        "EVENT_BITS_BYTES",
+        "MAX_NAME_BYTES",
+        "MAX_PHYS_BYTES",
+        "MAX_UNIQ_BYTES",
+        "FF_BITS_BYTES",
+        "MT_SLOTS",
+        "EVIOC",
+        "EV_KEY",
+        "EV_ABS",
+        "EV_REL",
+        "EV_SYN",
+        "EV_MAX",
+        "EV_VERSION",
+        "InputEventUapi",
+        "InputAbsInfoUapi",
+        "input_absinfo",
+        "KEY_MAX",
+        "ABS_CNT",
+        "KEY_LAST",
+        "LED_MAX",
+        "SW_MAX",
+        "SND_MAX",
+        "0x2ff",
+    ];
+    for (name, source) in SOURCES {
+        for forbidden in FORBIDDEN {
+            assert!(
+                !source.contains(forbidden),
+                "{name} still contains Linux input uAPI token {forbidden:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sysfs_input_snapshot_preserves_wide_bitmaps_and_axis_metadata() {
+    let mut info = InputDeviceInfo::new();
+    info.set_name(b"Wide");
+    info.ev_bits = CapabilityBitmap::from_bytes(vec![0x13, 0x00]);
+    let mut key_bytes = vec![0u8; 96];
+    key_bytes[0] = 0x01;
+    key_bytes[95] = 0x80;
+    info.key_bits = CapabilityBitmap::from_bytes(key_bytes.clone());
+    let mut ff_bytes = vec![0u8; 16];
+    ff_bytes[0] = 0x03;
+    ff_bytes[15] = 0x80;
+    info.ff_bits = CapabilityBitmap::from_bytes(ff_bytes.clone());
+    let mut prop_bytes = vec![0u8; 9];
+    prop_bytes[0] = 0x01;
+    prop_bytes[4] = 0x01;
+    prop_bytes[8] = 0x01;
+    info.prop_bits = CapabilityBitmap::from_bytes(prop_bytes);
+    info.abs_info = vec![
+        AxisInfo {
+            minimum: -100,
+            maximum: 100,
+            fuzz: 1,
+            flat: 2,
+            resolution: 3,
+            ..AxisInfo::ZERO
+        };
+        65
+    ];
+    info.abs_info[64].maximum = 4096;
+
+    let snapshot = to_sysfs_info(&info);
+    assert_eq!(snapshot.key_bits.as_words().len(), 12);
+    assert_eq!(snapshot.key_bits.word(0), 1);
+    assert_eq!(snapshot.key_bits.word(11), 0x8000_0000_0000_0000);
+    assert_eq!(snapshot.ff_bits.as_words().len(), 2);
+    assert_eq!(snapshot.ff_bits.word(0), 3);
+    assert_eq!(snapshot.ff_bits.word(1), 0x8000_0000_0000_0000);
+    assert_eq!(snapshot.prop_bits.word(0), 0x0000_0001_0000_0001);
+    assert_eq!(snapshot.prop_bits.word(1), 1);
+    assert_eq!(snapshot.abs_info.len(), 65);
+    assert_eq!(snapshot.abs_info[0].minimum, -100);
+    assert_eq!(snapshot.abs_info[0].maximum, 100);
+    assert_eq!(snapshot.abs_info[64].maximum, 4096);
 }
 
 #[test]

@@ -191,7 +191,6 @@ fn probe_with_config(config: &mut crate::acpi::PciAccess) -> Result<E1000eNet, P
     let address = find_e1000e(config).map_err(|error| ProbeError::new("pci", error))?;
     let ir_route = crate::iommu::interrupt_route(address.bdf());
     let (bar, bar_size) = bar0(config, address).map_err(|error| ProbeError::new("bar", error))?;
-    enable_pci(config, address).map_err(|error| ProbeError::new("enable", error))?;
 
     let mut mapper =
         ActivePageTablesMapper::new().map_err(|error| ProbeError::new("mapper", error))?;
@@ -201,6 +200,11 @@ fn probe_with_config(config: &mut crate::acpi::PciAccess) -> Result<E1000eNet, P
     // 17 frames contiguos (~66 KiB): anillos y buffers de 16 descriptores.
     let dma = crate::init::with_frames(|frames| DmaBuffer::alloc(frames, DMA_FRAMES))
         .ok_or_else(|| ProbeError::new("dma", KernelError::NoMemory))?;
+    // Restrict the device's VT-d domain to its own DMA window before enabling
+    // bus-master DMA; without an IOMMU this is a no-op.
+    crate::iommu::restrict_device_dma(address.bdf(), dma.phys().get(), dma.len() as u64)
+        .map_err(|error| ProbeError::new("iommu", error))?;
+    enable_pci(config, address).map_err(|error| ProbeError::new("enable", error))?;
 
     let bars = read_bars(config, address).map_err(|error| ProbeError::new("bars", error))?;
 

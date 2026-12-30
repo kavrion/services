@@ -1,4 +1,4 @@
-//! `/dev/dri/card0`: DRM/KMS with memory and virtio-gpu backends.
+//! DRM/KMS character devices with memory and virtio-gpu backends.
 //!
 //! The module composes four layers:
 //!
@@ -8,7 +8,8 @@
 //! 3. [`file`] delegates raw ioctls to an ABI personality hook, which parses
 //!    its wire layout and calls the typed operations.
 //! 4. [`init`] probes the modern virtio-gpu device, selects virtio-gpu or the
-//!    memory backend and publishes `dri/card0` in devtmpfs.
+//!    memory backend and publishes the configured card and render nodes in
+//!    devtmpfs.
 //!
 //! Both backends serve the same dumb-scanout contract. The guest frames behind
 //! a dumb buffer are the same frames the device reads through the attached
@@ -31,6 +32,7 @@ mod virtio;
 #[cfg(test)]
 mod tests;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 
 use kernel_core::{KernelError, KernelResult};
@@ -43,10 +45,23 @@ use file::{DrmFile, DrmNode};
 #[cfg(any(test, not(feature = "test-support")))]
 use virtio::VirtioGpuBackend;
 
-/// Devtmpfs path published by [`init`].
-pub const CARD_DEVICE_PATH: &str = "/dev/dri/card0";
-/// Devtmpfs render-node path published by [`init`].
-pub const RENDER_DEVICE_PATH: &str = "/dev/dri/renderD128";
+/// Device-node naming/numbering policy installed by an ABI personality before
+/// [`init`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrmNodeConfig {
+    pub card_name: String,
+    pub render_name: String,
+    pub card_major: u32,
+    pub card_minor: u32,
+    pub render_minor: u32,
+}
+
+impl DrmNodeConfig {
+    /// Whether both node names are non-empty and can be registered.
+    pub fn is_configured(&self) -> bool {
+        !self.card_name.is_empty() && !self.render_name.is_empty()
+    }
+}
 
 /// Device numbers assigned to the primary and render DRM nodes.
 ///
@@ -67,26 +82,64 @@ impl DrmNodeNumbers {
     };
 }
 
-static NODE_NUMBERS: kernel_core::sync::SpinLock<DrmNodeNumbers> =
-    kernel_core::sync::SpinLock::new(DrmNodeNumbers::NEUTRAL);
+static NODE_CONFIG: kernel_core::sync::SpinLock<Option<DrmNodeConfig>> =
+    kernel_core::sync::SpinLock::new(None);
 
-/// Install the device numbers used for `card0` and its render node.
-pub fn set_node_numbers(card_major: u32, card_minor: u32, render_minor: u32) {
-    *NODE_NUMBERS.lock() = DrmNodeNumbers {
-        card_major,
-        card_minor,
-        render_minor,
-    };
+/// Install or clear the device-node naming/numbering policy used by [`init`].
+pub fn set_node_config(config: Option<DrmNodeConfig>) {
+    *NODE_CONFIG.lock() = config;
 }
 
-/// Restore the neutral `0:0` node numbering (host tests).
+/// Restore the unconfigured neutral node policy (host tests).
+pub fn clear_node_config() {
+    set_node_config(None);
+}
+
+/// Configured DRM node policy, or `None` when unconfigured.
+pub fn node_config() -> Option<DrmNodeConfig> {
+    let config = NODE_CONFIG.lock().clone();
+    config.filter(DrmNodeConfig::is_configured)
+}
+
+/// Update the device numbers used by the configured card and render nodes.
+///
+/// Without a configured node policy the numbers are kept with empty names, so
+/// [`init`] still publishes nothing until a personality installs both names.
+pub fn set_node_numbers(card_major: u32, card_minor: u32, render_minor: u32) {
+    let mut policy = NODE_CONFIG.lock();
+    match policy.as_mut() {
+        Some(config) => {
+            config.card_major = card_major;
+            config.card_minor = card_minor;
+            config.render_minor = render_minor;
+        }
+        None => {
+            *policy = Some(DrmNodeConfig {
+                card_name: String::new(),
+                render_name: String::new(),
+                card_major,
+                card_minor,
+                render_minor,
+            });
+        }
+    }
+}
+
+/// Restore the neutral node numbering policy (host tests).
 pub fn clear_node_numbers() {
-    *NODE_NUMBERS.lock() = DrmNodeNumbers::NEUTRAL;
+    clear_node_config();
 }
 
 /// Current DRM node numbering policy.
 pub fn node_numbers() -> DrmNodeNumbers {
-    *NODE_NUMBERS.lock()
+    match &*NODE_CONFIG.lock() {
+        Some(config) => DrmNodeNumbers {
+            card_major: config.card_major,
+            card_minor: config.card_minor,
+            render_minor: config.render_minor,
+        },
+        None => DrmNodeNumbers::NEUTRAL,
+    }
 }
 
 /// Neutral per-open file lifecycle hook: `(backend_key, file_id, render)`.
@@ -154,28 +207,37 @@ pub(crate) fn file_closed(backend_key: usize, file_id: u64, render: bool) {
     }
 }
 
-/// Publish `/dev/dri/card0` behind the selected backend.
+/// Publish the configured DRM card and render nodes behind the selected
+/// backend.
 ///
-/// The node is root-only (`0o600`) and becomes visible in every mounted
+/// The nodes are root-only (`0o600`) and become visible in every mounted
 /// devtmpfs immediately. `init` runs after `paging active` and after the
 /// virtio/VFS subsystems, so the virtio-gpu probe can map BARs into the active
-/// page tables. Without a modern device the memory backend is kept and the
-/// boot path continues unchanged. A second call returns
+/// page tables. Without a configured node policy this is a neutral no-op;
+/// without a modern device the memory backend is kept and the boot path
+/// continues unchanged. A second configured call returns
 /// [`KernelError::AlreadyExists`] from the devfs registry.
 pub fn init() -> KernelResult<()> {
+    let Some(config) = node_config() else {
+        return Ok(());
+    };
     let backend = select_backend();
     log_kind(backend.kind());
-    let numbers = node_numbers();
     let node: Arc<dyn CharDevice> = Arc::new(DrmNode::new(Arc::clone(&backend)));
-    devfs::register_char_device("dri/card0", numbers.card_major, numbers.card_minor, node)?;
+    devfs::register_char_device(
+        &config.card_name,
+        config.card_major,
+        config.card_minor,
+        node,
+    )?;
     let render: Arc<dyn CharDevice> = Arc::new(DrmNode::new_render(Arc::clone(&backend)));
     if let Err(error) = devfs::register_char_device(
-        "dri/renderD128",
-        numbers.card_major,
-        numbers.render_minor,
+        &config.render_name,
+        config.card_major,
+        config.render_minor,
         render,
     ) {
-        let _ = devfs::unregister_char_device("dri/card0");
+        let _ = devfs::unregister_char_device(&config.card_name);
         return Err(error);
     }
     sysfs_hooks::install(&backend);

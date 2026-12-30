@@ -77,15 +77,8 @@ impl BlockDevice for VirtioBlockDevice {
         flush(self.index)
     }
 
-    fn ioctl(&self, request: u32, _arg: u64) -> KernelResult<i64> {
-        const BLKRRPART: u32 = 0x125f;
-        match request {
-            BLKRRPART => {
-                super::reread_partitions(self.index)?;
-                Ok(0)
-            }
-            _ => Err(KernelError::NotATerminal),
-        }
+    fn reread_partitions(&self) -> KernelResult<()> {
+        super::reread_partitions(self.index)
     }
 }
 
@@ -132,6 +125,29 @@ mod tests {
             device.write_blocks(0, &[0u8; 512]),
             Err(KernelError::NotFound)
         );
+    }
+
+    #[test]
+    fn block_adapter_has_no_abi_ioctl_literals() {
+        let source = include_str!("block.rs");
+        for forbidden in [
+            concat!("BL", "K"),
+            concat!("0x12", "5f"),
+            concat!("0x12", "5F"),
+            concat!("RR", "PART"),
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "forbidden literal: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_adapter_rereads_partitions_through_the_driver() {
+        let device = VirtioBlockDevice::new(0);
+        // No device was initialized in the host test binary.
+        assert_eq!(device.reread_partitions(), Err(KernelError::NotFound));
     }
 
     #[test]

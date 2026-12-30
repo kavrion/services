@@ -6,11 +6,10 @@
 //!
 //! The neutral service natively realizes tmpfs contexts and accepts options
 //! through an ABI-installed [`FsContextHook`] for additional filesystem
-//! containers. Options are validated by name and their user pointers are
-//! copied by the syscall layer. Mount-flag options (`ro`, `rw`, `nosuid`,
-//! `nodev`, `noexec`, atime variants) and the tmpfs data options (`mode=`,
-//! `size=`, `uid=`, `gid=`, `nr_inodes=`) are forwarded and applied on
-//! `CMD_CREATE` and `CMD_RECONFIGURE`.
+//! containers. The hook validates and translates textual option events into
+//! typed [`TmpfsMountOptions`] and neutral [`MountFlags`] values; the service
+//! stores only those typed values and never interprets option names itself.
+//! User pointers are copied by the syscall layer.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -19,7 +18,7 @@ use alloc::vec::Vec;
 use kernel_core::sync::SpinLock;
 use kernel_core::{KernelError, KernelResult};
 use kernel_fs::mount::{DetachedMountTree, MountFlags, MountPoint};
-use kernel_fs::tmpfs::Tmpfs;
+use kernel_fs::tmpfs::{Tmpfs, TmpfsMountOptions};
 use kernel_fs::vfs::InodeRef;
 
 use crate::vfs;
@@ -57,6 +56,13 @@ pub struct FsContextHook {
     pub validate: fn(&str, FsContextOption<'_>) -> KernelResult<()>,
     /// Realize a root inode for an ABI-provided filesystem type.
     pub realize: fn(&str) -> KernelResult<InodeRef>,
+    /// Static mount name recorded for a supported ABI filesystem type.
+    pub mount_name: fn(&str) -> Option<&'static str>,
+    /// Validate and translate one typed tmpfs context option.
+    pub tmpfs_option:
+        fn(FsContextOption<'_>, &mut TmpfsMountOptions, &mut MountFlags) -> KernelResult<()>,
+    /// Apply one flag option validated for an ABI-provided filesystem type.
+    pub apply_flag: fn(&str, &mut MountFlags) -> KernelResult<()>,
 }
 
 static FS_CONTEXT_HOOK: SpinLock<Option<FsContextHook>> = SpinLock::new(None);
@@ -81,68 +87,37 @@ enum FsKind {
 /// A pending or realized mount context behind a filesystem-context descriptor.
 pub struct FsContext {
     kind: FsKind,
+    mount_name: &'static str,
     ready: bool,
     root: Option<InodeRef>,
     flags: MountFlags,
+    /// Typed tmpfs options translated by the installed hook.
+    tmpfs_options: TmpfsMountOptions,
     /// Detached mount targets created from this context, with
     /// the per-mount attributes they were created with.
     mounts: Vec<(String, MountFlags)>,
-    /// Pending `mode=` option collected from a string option.
-    mode: Option<String>,
-    /// Pending `size=` option collected from a string option.
-    size: Option<String>,
-    /// Pending `uid=`/`gid=`/`nr_inodes=` options collected as strings and
-    /// validated when the tmpfs instance is realized or reconfigured.
-    uid: Option<String>,
-    gid: Option<String>,
-    nr_inodes: Option<String>,
     /// Realized tmpfs instance so reconfiguration can update its root options.
     tmpfs: Option<Tmpfs>,
 }
 
 impl FsContext {
-    fn new(kind: FsKind) -> Self {
+    fn new(kind: FsKind, mount_name: &'static str) -> Self {
         Self {
             kind,
+            mount_name,
             ready: false,
             root: None,
             flags: MountFlags::empty(),
+            tmpfs_options: TmpfsMountOptions::default(),
             mounts: Vec::new(),
-            mode: None,
-            size: None,
-            uid: None,
-            gid: None,
-            nr_inodes: None,
             tmpfs: None,
         }
-    }
-
-    fn mount_data(&self) -> String {
-        let mut data = String::new();
-        for (key, value) in [
-            ("mode", &self.mode),
-            ("size", &self.size),
-            ("uid", &self.uid),
-            ("gid", &self.gid),
-            ("nr_inodes", &self.nr_inodes),
-        ] {
-            let Some(value) = value else {
-                continue;
-            };
-            if !data.is_empty() {
-                data.push(',');
-            }
-            data.push_str(key);
-            data.push('=');
-            data.push_str(value);
-        }
-        data
     }
 
     fn realize(&mut self) -> KernelResult<InodeRef> {
         match self.kind.clone() {
             FsKind::Tmpfs => {
-                let filesystem = Tmpfs::with_mount_data(&self.mount_data())?;
+                let filesystem = Tmpfs::with_options(self.tmpfs_options);
                 let root = filesystem.root();
                 self.tmpfs = Some(filesystem);
                 Ok(root)
@@ -162,7 +137,7 @@ impl FsContext {
         if self.kind == FsKind::Tmpfs
             && let Some(tmpfs) = &self.tmpfs
         {
-            tmpfs.apply_mount_data(&self.mount_data())?;
+            tmpfs.apply_options(self.tmpfs_options)?;
         }
         Ok(())
     }
@@ -264,17 +239,27 @@ pub enum FsConfigCommand<'a> {
 /// installed ABI [`FsContextHook`]. Unknown types return `ENODEV`.
 pub fn fd_fsopen(slot: usize, fs_name: &str, cloexec: bool) -> KernelResult<u64> {
     permissions::require_mount_authorization()?;
-    let kind = if fs_name == "tmpfs" {
-        FsKind::Tmpfs
+    let (kind, mount_name) = if fs_name == "tmpfs" {
+        (FsKind::Tmpfs, "tmpfs")
     } else {
-        let hook = (*FS_CONTEXT_HOOK.lock()).as_ref().copied();
-        match hook.map(|hook| (hook.support)(fs_name)) {
-            Some(FsContextSupport::Supported) => FsKind::External(String::from(fs_name)),
-            Some(FsContextSupport::Unsupported) => return Err(KernelError::NotSupported),
-            Some(FsContextSupport::Unknown) | None => return Err(KernelError::DeviceNotFound),
+        let hook = (*FS_CONTEXT_HOOK.lock())
+            .as_ref()
+            .copied()
+            .ok_or(KernelError::DeviceNotFound)?;
+        match (hook.support)(fs_name) {
+            FsContextSupport::Supported => {
+                let mount_name = (hook.mount_name)(fs_name).ok_or(KernelError::InvalidArgument)?;
+                (FsKind::External(String::from(fs_name)), mount_name)
+            }
+            FsContextSupport::Unsupported => return Err(KernelError::NotSupported),
+            FsContextSupport::Unknown => return Err(KernelError::DeviceNotFound),
         }
     };
-    fd_insert(slot, FdObject::FsContext(FsContext::new(kind)), cloexec)
+    fd_insert(
+        slot,
+        FdObject::FsContext(FsContext::new(kind, mount_name)),
+        cloexec,
+    )
 }
 
 /// Validate that `fd` is an open filesystem-context descriptor.
@@ -287,100 +272,36 @@ pub fn fd_fs_check_context(slot: usize, fd: u64) -> KernelResult<()> {
     }
 }
 
-/// True for option names accepted by tmpfs on the new mount API.
-fn is_tmpfs_option(key: &str) -> bool {
-    matches!(
-        key,
-        "source"
-            | "size"
-            | "nr_blocks"
-            | "nr_inodes"
-            | "mode"
-            | "uid"
-            | "gid"
-            | "mpol"
-            | "huge"
-            | "inode64"
-            | "inode32"
-            | "noswap"
-            | "ro"
-            | "rw"
-            | "relatime"
-            | "noatime"
-            | "nodiratime"
-            | "strictatime"
-            | "lazytime"
-            | "nosuid"
-            | "suid"
-            | "nodev"
-            | "dev"
-            | "noexec"
-            | "exec"
-            | "nosymfollow"
-            | "sync"
-            | "dirsync"
-            | "mand"
-            | "silent"
-            | "loud"
-            | "quota"
-            | "usrquota"
-            | "grpquota"
-            | "usrquota_works"
-            | "casefold"
-            | "xattr"
-            | "user_xattr"
-    )
-}
-
-/// Apply a recognized boolean tmpfs option to the context flags.
-fn apply_flag_option(flags: &mut MountFlags, key: &str) {
-    match key {
-        "ro" => *flags |= MountFlags::RDONLY,
-        "rw" => *flags = flags.without(MountFlags::RDONLY),
-        "nosuid" => *flags |= MountFlags::NOSUID,
-        "suid" => *flags = flags.without(MountFlags::NOSUID),
-        "nodev" => *flags |= MountFlags::NODEV,
-        "dev" => *flags = flags.without(MountFlags::NODEV),
-        "noexec" => *flags |= MountFlags::NOEXEC,
-        "exec" => *flags = flags.without(MountFlags::NOEXEC),
-        "noatime" => {
-            *flags = flags
-                .without(MountFlags::RELATIME)
-                .without(MountFlags::NOATIME);
-            *flags |= MountFlags::NOATIME;
-        }
-        "nodiratime" => *flags |= MountFlags::NODIRATIME,
-        "relatime" => {
-            *flags = flags
-                .without(MountFlags::NOATIME)
-                .without(MountFlags::NODIRATIME);
-            *flags |= MountFlags::RELATIME;
-        }
-        "strictatime" => {
-            *flags = flags
-                .without(MountFlags::RELATIME)
-                .without(MountFlags::NOATIME)
-                .without(MountFlags::NODIRATIME);
-        }
-        "sync" => *flags |= MountFlags::SYNCHRONOUS,
-        "mand" => *flags |= MountFlags::MANDLOCK,
-        _ => {}
-    }
-}
-
-fn validate_tmpfs_option(key: &str) -> KernelResult<()> {
-    if key.is_empty() || !is_tmpfs_option(key) {
-        return Err(KernelError::InvalidArgument);
-    }
-    Ok(())
-}
-
 fn validate_external_option(fstype: &str, option: FsContextOption<'_>) -> KernelResult<()> {
     let hook = (*FS_CONTEXT_HOOK.lock())
         .as_ref()
         .copied()
         .ok_or(KernelError::InvalidArgument)?;
     (hook.validate)(fstype, option)
+}
+
+fn apply_tmpfs_option(context: &mut FsContext, option: FsContextOption<'_>) -> KernelResult<()> {
+    let hook = (*FS_CONTEXT_HOOK.lock())
+        .as_ref()
+        .copied()
+        .ok_or(KernelError::InvalidArgument)?;
+    let mut options = context.tmpfs_options;
+    let mut flags = context.flags;
+    (hook.tmpfs_option)(option, &mut options, &mut flags)?;
+    context.tmpfs_options = options;
+    context.flags = flags;
+    Ok(())
+}
+
+fn apply_external_flag(flags: &mut MountFlags, key: &str) -> KernelResult<()> {
+    let hook = (*FS_CONTEXT_HOOK.lock())
+        .as_ref()
+        .copied()
+        .ok_or(KernelError::InvalidArgument)?;
+    let mut updated = *flags;
+    (hook.apply_flag)(key, &mut updated)?;
+    *flags = updated;
+    Ok(())
 }
 
 /// Apply one configuration operation to `fd`.
@@ -394,30 +315,23 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
             return Err(KernelError::InvalidArgument);
         };
         match command {
-            FsConfigCommand::SetFlag { key } => {
-                match &context.kind {
-                    FsKind::Tmpfs => validate_tmpfs_option(key)?,
-                    FsKind::External(fstype) => {
-                        validate_external_option(fstype, FsContextOption::Flag(key))?
-                    }
+            FsConfigCommand::SetFlag { key } => match &context.kind {
+                FsKind::Tmpfs => {
+                    apply_tmpfs_option(context, FsContextOption::Flag(key))?;
                 }
-                apply_flag_option(&mut context.flags, key);
-            }
+                FsKind::External(fstype) => {
+                    let fstype = fstype.clone();
+                    validate_external_option(&fstype, FsContextOption::Flag(key))?;
+                    apply_external_flag(&mut context.flags, key)?;
+                }
+            },
             FsConfigCommand::SetString { key, value } => {
                 if value.len() > 4096 {
                     return Err(KernelError::InvalidArgument);
                 }
                 match &context.kind {
                     FsKind::Tmpfs => {
-                        validate_tmpfs_option(key)?;
-                        match key {
-                            "mode" => context.mode = Some(String::from(value)),
-                            "size" => context.size = Some(String::from(value)),
-                            "uid" => context.uid = Some(String::from(value)),
-                            "gid" => context.gid = Some(String::from(value)),
-                            "nr_inodes" => context.nr_inodes = Some(String::from(value)),
-                            _ => {}
-                        }
+                        apply_tmpfs_option(context, FsContextOption::String(key, value))?;
                     }
                     FsKind::External(fstype) => {
                         validate_external_option(fstype, FsContextOption::String(key, value))?
@@ -425,7 +339,9 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
                 }
             }
             FsConfigCommand::SetBinary { key } => match &context.kind {
-                FsKind::Tmpfs => validate_tmpfs_option(key)?,
+                FsKind::Tmpfs => {
+                    apply_tmpfs_option(context, FsContextOption::Binary(key))?;
+                }
                 FsKind::External(fstype) => {
                     validate_external_option(fstype, FsContextOption::Binary(key))?
                 }
@@ -435,14 +351,18 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
                     return Err(KernelError::InvalidArgument);
                 }
                 match &context.kind {
-                    FsKind::Tmpfs => validate_tmpfs_option(key)?,
+                    FsKind::Tmpfs => {
+                        apply_tmpfs_option(context, FsContextOption::Path(key, value))?;
+                    }
                     FsKind::External(fstype) => {
                         validate_external_option(fstype, FsContextOption::Path(key, value))?
                     }
                 }
             }
             FsConfigCommand::SetFd { key } => match &context.kind {
-                FsKind::Tmpfs => validate_tmpfs_option(key)?,
+                FsKind::Tmpfs => {
+                    apply_tmpfs_option(context, FsContextOption::Fd(key))?;
+                }
                 FsKind::External(fstype) => {
                     validate_external_option(fstype, FsContextOption::Fd(key))?
                 }
@@ -497,7 +417,7 @@ pub fn fd_fsconfig(slot: usize, fd: u64, command: FsConfigCommand<'_>) -> Kernel
 pub fn fd_fsmount(slot: usize, fs_fd: u64, cloexec: bool, ms_flags: u32) -> KernelResult<u64> {
     permissions::require_mount_authorization()?;
     let object = fd_object(slot, fs_fd)?;
-    let (root, base_flags) = {
+    let (root, base_flags, mount_name) = {
         let entry = object.lock();
         let FdObject::FsContext(context) = &*entry else {
             return Err(KernelError::InvalidArgument);
@@ -508,11 +428,11 @@ pub fn fd_fsmount(slot: usize, fs_fd: u64, cloexec: bool, ms_flags: u32) -> Kern
         let Some(root) = context.root.as_ref() else {
             return Err(KernelError::InvalidArgument);
         };
-        (Arc::clone(root), context.flags)
+        (Arc::clone(root), context.flags, context.mount_name)
     };
     let attrs = vfs::mount_flags_from_attr(ms_flags)?;
     let flags = base_flags | attrs;
-    let hidden = vfs::attach_detached_mount(Arc::clone(&root), flags)?;
+    let hidden = vfs::attach_detached_mount(Arc::clone(&root), flags, mount_name)?;
     let mount = MountFd::new_hidden(hidden.clone(), root);
     let fd = match fd_insert(slot, FdObject::Mount(mount), cloexec) {
         Ok(fd) => fd,

@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kavrion_abi::caps::SYS_RESOURCE;
 use kernel_core::arch::{
@@ -45,6 +45,23 @@ pub fn set_default_umask(mask: u32) {
 /// changes personality, so the syscall entry does not take `PROCESSES` on the
 /// hot path just to select its dispatcher.
 static CURRENT_ABI: AtomicU16 = AtomicU16::new(kavrion_abi::AbiId::NATIVE.0);
+
+/// Lock-free cache of the running task's slot and PID.
+///
+/// Updated together with [`CURRENT_ABI`] by [`publish_current_abi`] so syscall
+/// accounting can charge the current slot without taking `PROCESSES`.
+static CURRENT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
+
+/// Pending kernel execution nanoseconds per slot.
+///
+/// `account_system_nanos` accumulates here with atomics instead of locking the
+/// process table on every syscall. `SYSTEM_TIME_PID` tags the pending amount
+/// with its owning PID so a recycled slot never charges a previous occupant;
+/// [`cpu_time_ns`] drains the counter into `Process::stime_ns` when it
+/// snapshots the process.
+static SYSTEM_TIME_PID: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+static SYSTEM_TIME_NS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 // Every process, PID 1 included, gets a heap-backed stack so the deep
 // `clone_address_space` path never overruns a 16 KiB static stack.
@@ -640,17 +657,19 @@ pub fn current_abi_id() -> kavrion_abi::AbiId {
     kavrion_abi::AbiId::new(CURRENT_ABI.load(Ordering::Acquire))
 }
 
-/// Refresh the lock-free ABI cache after `table.current` changes.
+/// Refresh the lock-free ABI, slot and PID caches after `table.current` changes.
 ///
 /// Callers already hold the process table lock. A missing slot falls back to
-/// the native KNA-1 personality.
+/// slot 0, PID 0 and the native KNA-1 personality.
 pub fn publish_current_abi(table: &ProcessTable) {
-    let abi = table
-        .slots
-        .get(table.current)
-        .and_then(|slot| slot.as_ref())
+    let slot = table.current;
+    let process = table.slots.get(slot).and_then(|entry| entry.as_ref());
+    let abi = process
         .map(|process| process.abi_id)
         .unwrap_or(kavrion_abi::AbiId::NATIVE);
+    let pid = process.map_or(0, |process| process.pid);
+    CURRENT_SLOT.store(slot, Ordering::Release);
+    CURRENT_PID.store(pid, Ordering::Release);
     CURRENT_ABI.store(abi.0, Ordering::Release);
 }
 
@@ -1189,25 +1208,63 @@ pub fn process_table_ready() -> bool {
 }
 
 /// User and system CPU nanoseconds accumulated by `pid`.
+///
+/// Drains any lock-free pending system time charged to the slot while holding
+/// the process table lock, so `/proc` snapshots and repeated reads observe a
+/// consistent total.
 pub fn cpu_time_ns(pid: u64) -> Option<(u64, u64)> {
-    let table = PROCESSES.lock();
-    table
-        .slots
-        .iter()
-        .flatten()
-        .find(|process| process.pid == pid)
-        .map(|process| (process.utime_ns, process.stime_ns))
+    let mut table = PROCESSES.lock();
+    let slot = table.slots.iter().enumerate().find_map(|(index, entry)| {
+        entry
+            .as_ref()
+            .is_some_and(|process| process.pid == pid)
+            .then_some(index)
+    })?;
+    if slot >= MAX_PROCESSES {
+        return None;
+    }
+    let pending = if SYSTEM_TIME_PID[slot].load(Ordering::Acquire) == pid {
+        SYSTEM_TIME_NS[slot].swap(0, Ordering::AcqRel)
+    } else {
+        0
+    };
+    let process = table.slots.get_mut(slot).and_then(|slot| slot.as_mut())?;
+    if pending != 0 {
+        process.stime_ns = process.stime_ns.saturating_add(pending);
+    }
+    Some((process.utime_ns, process.stime_ns))
 }
 
 /// Charge `nanos` of kernel execution time to the running process.
+///
+/// Hot path: resolves the slot and PID from the lock-free caches published by
+/// [`publish_current_abi`] and accumulates into a per-slot atomic, never
+/// taking `PROCESSES`. The pending amount is drained by [`cpu_time_ns`] (or
+/// discarded when the slot is recycled). The approximation is limited to the
+/// short window before a snapshot and assumes the single running task context
+/// published by the scheduler.
 pub fn account_system_nanos(nanos: u64) {
     if nanos == 0 || !INIT_OK.load(Ordering::Acquire) {
         return;
     }
-    let mut table = PROCESSES.lock();
-    let current = table.current;
-    if let Some(process) = table.slots.get_mut(current).and_then(|slot| slot.as_mut()) {
-        process.stime_ns = process.stime_ns.saturating_add(nanos);
+    let slot = CURRENT_SLOT.load(Ordering::Acquire);
+    let pid = CURRENT_PID.load(Ordering::Acquire);
+    if slot >= MAX_PROCESSES || pid == 0 {
+        return;
+    }
+    if SYSTEM_TIME_PID[slot].load(Ordering::Acquire) != pid {
+        SYSTEM_TIME_PID[slot].store(pid, Ordering::Release);
+        SYSTEM_TIME_NS[slot].store(0, Ordering::Release);
+    }
+    let _ = SYSTEM_TIME_NS[slot].try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_add(nanos))
+    });
+}
+
+fn clear_system_time_slot(slot: usize) {
+    if slot < MAX_PROCESSES {
+        SYSTEM_TIME_PID[slot].store(0, Ordering::Release);
+        SYSTEM_TIME_NS[slot].store(0, Ordering::Release);
     }
 }
 
@@ -1231,12 +1288,14 @@ pub fn current_process_mut(table: &mut ProcessTable) -> Option<&mut Process> {
 /// (`EAGAIN`): `fork`/`clone` fail with `ENOMEM` when the fixed process table
 /// has no free slot, and a reaped slot is returned by the next call.
 pub fn free_slot(slots: &[Option<Process>]) -> KernelResult<usize> {
-    slots
+    let index = slots
         .iter()
         .enumerate()
         .skip(1)
         .find_map(|(index, slot)| slot.is_none().then_some(index))
-        .ok_or(KernelError::NoMemory)
+        .ok_or(KernelError::NoMemory)?;
+    clear_system_time_slot(index);
+    Ok(index)
 }
 
 /// Allocate the private 128 KiB kernel stack of `slot` on first use.
@@ -1286,4 +1345,88 @@ pub fn move_kernel_stack(from: usize, to: usize) {
         return;
     };
     stacks[to] = Some(stack);
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    use crate::process::test_support;
+    use kernel_core::task::TaskState;
+
+    fn reset_accounting() {
+        for slot in 0..MAX_PROCESSES {
+            clear_system_time_slot(slot);
+        }
+    }
+
+    #[test]
+    fn atomic_accounting_drains_into_cpu_time_and_is_idempotent() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        test_support::clear();
+        reset_accounting();
+        INIT_OK.store(true, Ordering::Release);
+        test_support::install(0, 100, TaskState::Running);
+        test_support::set_current(0);
+        test_support::set_cpu_time_ns(0, 25, 15);
+
+        account_system_nanos(0);
+        account_system_nanos(100);
+        account_system_nanos(250);
+        assert_eq!(cpu_time_ns(100), Some((25, 365)));
+        // Draining is idempotent: the pending amount was folded into stime_ns.
+        assert_eq!(cpu_time_ns(100), Some((25, 365)));
+
+        INIT_OK.store(false, Ordering::Release);
+        test_support::clear();
+        reset_accounting();
+    }
+
+    #[test]
+    fn accounting_is_ignored_before_process_init() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        test_support::clear();
+        reset_accounting();
+        INIT_OK.store(false, Ordering::Release);
+        test_support::install(0, 101, TaskState::Running);
+        test_support::set_current(0);
+        test_support::set_cpu_time_ns(0, 0, 9);
+
+        account_system_nanos(500);
+        assert_eq!(cpu_time_ns(101), Some((0, 9)));
+
+        test_support::clear();
+        reset_accounting();
+    }
+
+    #[test]
+    fn recycled_slot_discards_stale_pending_time() {
+        let _table_lock = test_support::TABLE_TEST_LOCK.lock();
+        test_support::clear();
+        reset_accounting();
+        INIT_OK.store(true, Ordering::Release);
+        test_support::install(0, 200, TaskState::Running);
+        test_support::set_current(0);
+        account_system_nanos(500);
+
+        // Reuse the slot for a different PID without draining the old pending
+        // amount: the PID tag must reset the cell before new accounting lands.
+        test_support::install(0, 201, TaskState::Running);
+        test_support::set_current(0);
+        account_system_nanos(7);
+        assert_eq!(cpu_time_ns(201), Some((0, 7)));
+
+        INIT_OK.store(false, Ordering::Release);
+        test_support::clear();
+        reset_accounting();
+    }
+
+    #[test]
+    fn free_slot_clears_pending_accounting_cells() {
+        let slots = alloc::vec![None; MAX_PROCESSES];
+        SYSTEM_TIME_PID[1].store(77, Ordering::Release);
+        SYSTEM_TIME_NS[1].store(999, Ordering::Release);
+        assert_eq!(free_slot(&slots), Ok(1));
+        assert_eq!(SYSTEM_TIME_PID[1].load(Ordering::Acquire), 0);
+        assert_eq!(SYSTEM_TIME_NS[1].load(Ordering::Acquire), 0);
+    }
 }

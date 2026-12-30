@@ -13,7 +13,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::signals::SignalOrigin;
 use kernel_core::sync::SpinLock;
@@ -36,33 +36,21 @@ pub type SignalfdEventSize = fn() -> usize;
 /// Encodes one neutral event into `buffer` and returns whether it succeeded.
 pub type SignalfdEventEncode = fn(&SignalfdEvent, &mut [u8]) -> bool;
 
-static SIGNALFD_EVENT_SIZE: AtomicUsize = AtomicUsize::new(0);
-static SIGNALFD_EVENT_ENCODE: AtomicUsize = AtomicUsize::new(0);
+static SIGNALFD_EVENT_SIZE: SpinLock<Option<SignalfdEventSize>> = SpinLock::new(None);
+static SIGNALFD_EVENT_ENCODE: SpinLock<Option<SignalfdEventEncode>> = SpinLock::new(None);
 
 /// Install the ABI signalfd event codec.
 pub fn set_signalfd_codec(size: SignalfdEventSize, encode: SignalfdEventEncode) {
-    SIGNALFD_EVENT_ENCODE.store(encode as usize, Ordering::Release);
-    SIGNALFD_EVENT_SIZE.store(size as usize, Ordering::Release);
+    *SIGNALFD_EVENT_ENCODE.lock() = Some(encode);
+    *SIGNALFD_EVENT_SIZE.lock() = Some(size);
 }
 
 fn signalfd_size_hook() -> Option<SignalfdEventSize> {
-    let raw = SIGNALFD_EVENT_SIZE.load(Ordering::Acquire);
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: only `set_signalfd_codec` writes this atomic and it always stores
-    // a function pointer with the `SignalfdEventSize` signature.
-    Some(unsafe { core::mem::transmute::<usize, SignalfdEventSize>(raw) })
+    *SIGNALFD_EVENT_SIZE.lock()
 }
 
 fn signalfd_encode_hook() -> Option<SignalfdEventEncode> {
-    let raw = SIGNALFD_EVENT_ENCODE.load(Ordering::Acquire);
-    if raw == 0 {
-        return None;
-    }
-    // SAFETY: only `set_signalfd_codec` writes this atomic and it always stores
-    // a function pointer with the `SignalfdEventEncode` signature.
-    Some(unsafe { core::mem::transmute::<usize, SignalfdEventEncode>(raw) })
+    *SIGNALFD_EVENT_ENCODE.lock()
 }
 
 /// Encoded size of one signalfd record reported by the active ABI codec.
@@ -481,5 +469,42 @@ mod tests {
 
         fd_close(SLOT, fd).unwrap();
         cleanup();
+    }
+
+    #[test]
+    fn signalfd_codec_hooks_set_clear_and_fallback() {
+        let _vfs_guard = crate::vfs::TEST_LOCK.lock();
+        let previous_size = *SIGNALFD_EVENT_SIZE.lock();
+        let previous_encode = *SIGNALFD_EVENT_ENCODE.lock();
+        *SIGNALFD_EVENT_SIZE.lock() = None;
+        *SIGNALFD_EVENT_ENCODE.lock() = None;
+
+        assert!(signalfd_size_hook().is_none());
+        assert!(signalfd_encode_hook().is_none());
+        assert_eq!(signalfd_record_size(), None);
+        let event = SignalfdEvent {
+            signal: 10,
+            origin: SignalOrigin::User,
+            pid: 0,
+            uid: 0,
+            value: 0,
+        };
+        let mut buffer = [0u8; TEST_SIGNALFD_RECORD_SIZE];
+        assert!(!encode_signalfd_event(&event, &mut buffer));
+
+        set_signalfd_codec(test_signalfd_size, test_signalfd_encode);
+        assert_eq!(signalfd_record_size(), Some(TEST_SIGNALFD_RECORD_SIZE));
+        assert!(encode_signalfd_event(&event, &mut buffer));
+        assert_eq!(u64::from_le_bytes(buffer[0..8].try_into().unwrap()), 10);
+
+        *SIGNALFD_EVENT_SIZE.lock() = None;
+        *SIGNALFD_EVENT_ENCODE.lock() = None;
+        assert!(signalfd_size_hook().is_none());
+        assert!(signalfd_encode_hook().is_none());
+        assert_eq!(signalfd_record_size(), None);
+        assert!(!encode_signalfd_event(&event, &mut buffer));
+
+        *SIGNALFD_EVENT_SIZE.lock() = previous_size;
+        *SIGNALFD_EVENT_ENCODE.lock() = previous_encode;
     }
 }

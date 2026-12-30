@@ -79,6 +79,8 @@ pub use limits::{
 pub use mm::MEM_LOCK;
 #[cfg(not(any(test, feature = "test-support")))]
 pub use mm::fault_in_user_range;
+pub use mm::memory;
+pub use mm::memory::{MapFlags, Protection, RemapFlags};
 pub use mm::{brk, mmap, mprotect, munmap};
 pub use mm::{fault_in_user_range_try, madvise_drop};
 #[cfg(any(test, feature = "test-support"))]

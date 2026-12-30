@@ -1,10 +1,9 @@
 //! Neutral KMS property catalogue and display metadata helpers.
 //!
-//! The property ids, names, ranges and enum descriptions follow the standard
-//! KMS property vocabulary so libdrm, wlroots and atomic clients can discover
-//! and drive the pipeline. Personality-specific property flag bit values,
-//! fixed-width wire name fields and property-blob encodings live in the ABI
-//! layer, which serializes this neutral catalogue.
+//! Property ids, semantic kinds, ranges and enum descriptors form the neutral
+//! contract used by the backend. Personality-specific wire names, property
+//! flag bit values, fixed-width wire name fields and property-blob encodings
+//! live in the ABI layer, which serializes this neutral catalogue.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -20,9 +19,6 @@ pub const CURSOR_PLANE_ID: u32 = 3;
 pub const GAMMA_LUT_SIZE: u32 = 256;
 /// Byte size of one gamma LUT blob (256 entries x 3 channels x u16).
 pub const GAMMA_LUT_BYTES: usize = GAMMA_LUT_SIZE as usize * 3 * 2;
-/// Capacity of a property name field.
-pub const PROPERTY_NAME_LEN: usize = 32;
-
 /// Property ids are allocated above the legacy object ids to avoid ambiguity.
 pub const PROP_DPMS: u32 = 0x100;
 pub const PROP_CRTC_ID: u32 = 0x101;
@@ -45,21 +41,69 @@ pub const PROP_DEGAMMA_LUT: u32 = 0x111;
 pub const PROP_IN_FORMATS: u32 = 0x112;
 pub const PROP_EDID: u32 = 0x113;
 
+/// Semantic identity of a KMS property in the neutral model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKind {
+    PowerState,
+    CrtcObject,
+    CrtcActive,
+    ModeBlob,
+    PlaneKind,
+    FramebufferObject,
+    CrtcX,
+    CrtcY,
+    CrtcWidth,
+    CrtcHeight,
+    SourceX,
+    SourceY,
+    SourceWidth,
+    SourceHeight,
+    GammaLutSize,
+    DegammaLutSize,
+    GammaLut,
+    DegammaLut,
+    InputFormats,
+    Edid,
+}
+
+/// Semantic identity of a property enum value in the neutral model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyEnumName {
+    PowerOn,
+    PowerStandby,
+    PowerSuspend,
+    PowerOff,
+    PlaneOverlay,
+    PlanePrimary,
+    PlaneCursor,
+}
+
 /// Neutral KMS property semantic flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PropertyFlags(pub u32);
 
 impl PropertyFlags {
     pub const EMPTY: Self = Self(0);
-    pub const PENDING: Self = Self(1 << 0);
-    pub const RANGE: Self = Self(1 << 1);
-    pub const IMMUTABLE: Self = Self(1 << 2);
-    pub const ENUM: Self = Self(1 << 3);
-    pub const BLOB: Self = Self(1 << 4);
-    pub const BITMASK: Self = Self(1 << 5);
-    pub const OBJECT: Self = Self(1 << 6);
-    pub const SIGNED_RANGE: Self = Self(2 << 6);
-    pub const ATOMIC: Self = Self(0x8000_0000);
+    pub const PENDING: Self = Self(1 << 8);
+    pub const RANGE: Self = Self(1 << 9);
+    pub const IMMUTABLE: Self = Self(1 << 10);
+    pub const ENUM: Self = Self(1 << 11);
+    pub const BLOB: Self = Self(1 << 12);
+    pub const BITMASK: Self = Self(1 << 13);
+    pub const OBJECT: Self = Self(1 << 14);
+    pub const SIGNED_RANGE: Self = Self(1 << 15);
+    pub const ATOMIC: Self = Self(1 << 16);
+    pub const ALL: Self = Self(
+        Self::PENDING.0
+            | Self::RANGE.0
+            | Self::IMMUTABLE.0
+            | Self::ENUM.0
+            | Self::BLOB.0
+            | Self::BITMASK.0
+            | Self::OBJECT.0
+            | Self::SIGNED_RANGE.0
+            | Self::ATOMIC.0,
+    );
 
     pub const fn raw(self) -> u32 {
         self.0
@@ -74,18 +118,18 @@ impl PropertyFlags {
     }
 }
 
-/// One enum value and its symbolic name.
+/// One enum value and its semantic label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PropertyEnum {
     pub value: u64,
-    pub name: &'static str,
+    pub name: PropertyEnumName,
 }
 
 /// Static metadata for one KMS property.
 #[derive(Clone, Copy, Debug)]
 pub struct PropertyDef {
     pub id: u32,
-    pub name: &'static str,
+    pub kind: PropertyKind,
     pub flags: PropertyFlags,
     /// Object kind carried by an `OBJECT` property range.
     pub object_type: Option<ObjectType>,
@@ -93,23 +137,23 @@ pub struct PropertyDef {
     pub enums: &'static [PropertyEnum],
 }
 
-const DPMS_VALUES: [u64; 4] = [0, 1, 2, 3];
-const DPMS_ENUMS: [PropertyEnum; 4] = [
+const POWER_STATE_VALUES: [u64; 4] = [0, 1, 2, 3];
+const POWER_STATE_ENUMS: [PropertyEnum; 4] = [
     PropertyEnum {
         value: 0,
-        name: "On",
+        name: PropertyEnumName::PowerOn,
     },
     PropertyEnum {
         value: 1,
-        name: "Standby",
+        name: PropertyEnumName::PowerStandby,
     },
     PropertyEnum {
         value: 2,
-        name: "Suspend",
+        name: PropertyEnumName::PowerSuspend,
     },
     PropertyEnum {
         value: 3,
-        name: "Off",
+        name: PropertyEnumName::PowerOff,
     },
 ];
 const BOOL_VALUES: [u64; 2] = [0, 1];
@@ -117,15 +161,15 @@ const PLANE_TYPE_VALUES: [u64; 3] = [0, 1, 2];
 const PLANE_TYPE_ENUMS: [PropertyEnum; 3] = [
     PropertyEnum {
         value: 0,
-        name: "Overlay",
+        name: PropertyEnumName::PlaneOverlay,
     },
     PropertyEnum {
         value: 1,
-        name: "Primary",
+        name: PropertyEnumName::PlanePrimary,
     },
     PropertyEnum {
         value: 2,
-        name: "Cursor",
+        name: PropertyEnumName::PlaneCursor,
     },
 ];
 const SIGNED_COORD_VALUES: [u64; 2] = [(i32::MIN as i64) as u64, (i32::MAX as i64) as u64];
@@ -136,15 +180,15 @@ const LUT_SIZE_VALUES: [u64; 2] = [0, GAMMA_LUT_SIZE as u64];
 static PROPERTIES: [PropertyDef; 20] = [
     PropertyDef {
         id: PROP_DPMS,
-        name: "DPMS",
+        kind: PropertyKind::PowerState,
         flags: PropertyFlags::ENUM,
         object_type: None,
-        values: &DPMS_VALUES,
-        enums: &DPMS_ENUMS,
+        values: &POWER_STATE_VALUES,
+        enums: &POWER_STATE_ENUMS,
     },
     PropertyDef {
         id: PROP_CRTC_ID,
-        name: "CRTC_ID",
+        kind: PropertyKind::CrtcObject,
         flags: PropertyFlags::OBJECT.union(PropertyFlags::ATOMIC),
         object_type: Some(ObjectType::Crtc),
         values: &[],
@@ -152,7 +196,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_ACTIVE,
-        name: "ACTIVE",
+        kind: PropertyKind::CrtcActive,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &BOOL_VALUES,
@@ -160,7 +204,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_MODE_ID,
-        name: "MODE_ID",
+        kind: PropertyKind::ModeBlob,
         flags: PropertyFlags::BLOB.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &[],
@@ -168,7 +212,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_TYPE,
-        name: "type",
+        kind: PropertyKind::PlaneKind,
         flags: PropertyFlags::ENUM.union(PropertyFlags::IMMUTABLE),
         object_type: None,
         values: &PLANE_TYPE_VALUES,
@@ -176,7 +220,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_FB_ID,
-        name: "FB_ID",
+        kind: PropertyKind::FramebufferObject,
         flags: PropertyFlags::OBJECT.union(PropertyFlags::ATOMIC),
         object_type: Some(ObjectType::Fb),
         values: &[],
@@ -184,7 +228,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_CRTC_X,
-        name: "CRTC_X",
+        kind: PropertyKind::CrtcX,
         flags: PropertyFlags::SIGNED_RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SIGNED_COORD_VALUES,
@@ -192,7 +236,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_CRTC_Y,
-        name: "CRTC_Y",
+        kind: PropertyKind::CrtcY,
         flags: PropertyFlags::SIGNED_RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SIGNED_COORD_VALUES,
@@ -200,7 +244,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_CRTC_W,
-        name: "CRTC_W",
+        kind: PropertyKind::CrtcWidth,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SIZE_VALUES,
@@ -208,7 +252,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_CRTC_H,
-        name: "CRTC_H",
+        kind: PropertyKind::CrtcHeight,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SIZE_VALUES,
@@ -216,7 +260,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_SRC_X,
-        name: "SRC_X",
+        kind: PropertyKind::SourceX,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SOURCE_VALUES,
@@ -224,7 +268,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_SRC_Y,
-        name: "SRC_Y",
+        kind: PropertyKind::SourceY,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SOURCE_VALUES,
@@ -232,7 +276,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_SRC_W,
-        name: "SRC_W",
+        kind: PropertyKind::SourceWidth,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SOURCE_VALUES,
@@ -240,7 +284,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_SRC_H,
-        name: "SRC_H",
+        kind: PropertyKind::SourceHeight,
         flags: PropertyFlags::RANGE.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &SOURCE_VALUES,
@@ -248,7 +292,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_GAMMA_LUT_SIZE,
-        name: "GAMMA_LUT_SIZE",
+        kind: PropertyKind::GammaLutSize,
         flags: PropertyFlags::RANGE.union(PropertyFlags::IMMUTABLE),
         object_type: None,
         values: &LUT_SIZE_VALUES,
@@ -256,7 +300,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_DEGAMMA_LUT_SIZE,
-        name: "DEGAMMA_LUT_SIZE",
+        kind: PropertyKind::DegammaLutSize,
         flags: PropertyFlags::RANGE.union(PropertyFlags::IMMUTABLE),
         object_type: None,
         values: &LUT_SIZE_VALUES,
@@ -264,7 +308,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_GAMMA_LUT,
-        name: "GAMMA_LUT",
+        kind: PropertyKind::GammaLut,
         flags: PropertyFlags::BLOB.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &[],
@@ -272,7 +316,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_DEGAMMA_LUT,
-        name: "DEGAMMA_LUT",
+        kind: PropertyKind::DegammaLut,
         flags: PropertyFlags::BLOB.union(PropertyFlags::ATOMIC),
         object_type: None,
         values: &[],
@@ -280,7 +324,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_IN_FORMATS,
-        name: "IN_FORMATS",
+        kind: PropertyKind::InputFormats,
         flags: PropertyFlags::BLOB.union(PropertyFlags::IMMUTABLE),
         object_type: None,
         values: &[],
@@ -288,7 +332,7 @@ static PROPERTIES: [PropertyDef; 20] = [
     },
     PropertyDef {
         id: PROP_EDID,
-        name: "EDID",
+        kind: PropertyKind::Edid,
         flags: PropertyFlags::BLOB.union(PropertyFlags::IMMUTABLE),
         object_type: None,
         values: &[],
@@ -344,7 +388,7 @@ pub fn plane_properties() -> &'static [u32] {
     &PLANE_PROPERTIES
 }
 
-/// Neutral format list advertised through `IN_FORMATS`.
+/// Neutral format list advertised through the input-formats property.
 pub fn in_formats() -> Vec<DisplayFormat> {
     PLANE_FORMATS.to_vec()
 }
@@ -436,7 +480,7 @@ pub fn valid_gamma_lut(data: &[u8]) -> bool {
     data.len() == GAMMA_LUT_BYTES
 }
 
-/// ABI codec for the `MODE_ID` property blob.
+/// ABI codec for the mode-id property blob.
 #[derive(Clone, Copy)]
 pub struct ModeCodec {
     pub encode: fn(&DisplayMode, &mut Vec<u8>),
@@ -486,15 +530,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn property_catalogue_matches_standard_names_and_flags() {
+    fn property_catalogue_matches_standard_kinds_and_flags() {
         let dpms = property(PROP_DPMS).unwrap();
-        assert_eq!(dpms.name, "DPMS");
+        assert_eq!(dpms.kind, PropertyKind::PowerState);
         assert_eq!(dpms.flags, PropertyFlags::ENUM);
         assert_eq!(dpms.enums.len(), 4);
-        assert_eq!(dpms.enums[3].name, "Off");
+        assert_eq!(dpms.enums[3].name, PropertyEnumName::PowerOff);
 
         let active = property(PROP_ACTIVE).unwrap();
-        assert_eq!(active.name, "ACTIVE");
+        assert_eq!(active.kind, PropertyKind::CrtcActive);
         assert_eq!(
             active.flags,
             PropertyFlags::RANGE.union(PropertyFlags::ATOMIC)
@@ -502,7 +546,7 @@ mod tests {
         assert_eq!(active.values, &[0, 1]);
 
         let mode = property(PROP_MODE_ID).unwrap();
-        assert_eq!(mode.name, "MODE_ID");
+        assert_eq!(mode.kind, PropertyKind::ModeBlob);
         assert_eq!(mode.flags, PropertyFlags::BLOB.union(PropertyFlags::ATOMIC));
         assert_eq!(crtc_properties().len(), 6);
         assert_eq!(
@@ -515,6 +559,35 @@ mod tests {
             [DisplayFormat::Xrgb8888, DisplayFormat::Argb8888]
         );
         assert!(property(0xdead).is_none());
+    }
+
+    #[test]
+    fn property_flags_use_distinct_internal_bits() {
+        let flags = [
+            PropertyFlags::PENDING,
+            PropertyFlags::RANGE,
+            PropertyFlags::IMMUTABLE,
+            PropertyFlags::ENUM,
+            PropertyFlags::BLOB,
+            PropertyFlags::BITMASK,
+            PropertyFlags::OBJECT,
+            PropertyFlags::SIGNED_RANGE,
+            PropertyFlags::ATOMIC,
+        ];
+        for (index, flag) in flags.iter().enumerate() {
+            assert!(flag.raw() >= 1 << 8);
+            assert_eq!(flag.raw().count_ones(), 1);
+            for (other_index, other) in flags.iter().enumerate() {
+                if index != other_index {
+                    assert!(!flag.contains(*other));
+                }
+            }
+        }
+        let all = flags
+            .iter()
+            .fold(PropertyFlags::EMPTY, |acc, flag| acc.union(*flag));
+        assert_eq!(all, PropertyFlags::ALL);
+        assert!(!PropertyFlags::ALL.contains(PropertyFlags(1)));
     }
 
     #[test]

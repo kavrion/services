@@ -65,6 +65,7 @@ fn mount_api_roundtrip_attaches_tmpfs_at_target() {
         .iter()
         .find(|mount| mount.target() == "/mnt")
         .expect("tmpfs mounted at /mnt");
+    assert_eq!(mount.fs_name(), "tmpfs");
     assert!(mount.flags().contains(MountFlags::RDONLY));
     assert!(mount.flags().contains(MountFlags::NOSUID));
     assert!(mount.flags().contains(MountFlags::NODEV));
@@ -252,36 +253,15 @@ fn fsconfig_mode_and_size_options_apply_to_tmpfs_root() {
 fn fsconfig_rejects_invalid_tmpfs_mode_size_values() {
     let _guard = crate::vfs::TEST_LOCK.lock();
     setup();
-    let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-    fd_fsconfig(
-        SLOT,
-        fs_fd,
-        FsConfigCommand::SetString {
-            key: "mode",
-            value: "not-octal",
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        fd_fsconfig(SLOT, fs_fd, FsConfigCommand::Create).unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    let second = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-    fd_fsconfig(
-        SLOT,
-        second,
-        FsConfigCommand::SetString {
-            key: "size",
-            value: "4T",
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        fd_fsconfig(SLOT, second, FsConfigCommand::Create).unwrap_err(),
-        KernelError::InvalidArgument
-    );
-    fd_close(SLOT, fs_fd).unwrap();
-    fd_close(SLOT, second).unwrap();
+    for (key, value) in [("mode", "not-octal"), ("size", "4T")] {
+        let fs_fd = fd_fsopen(SLOT, "tmpfs", false).unwrap();
+        assert_eq!(
+            fd_fsconfig(SLOT, fs_fd, FsConfigCommand::SetString { key, value }).unwrap_err(),
+            KernelError::InvalidArgument,
+            "{key}={value}"
+        );
+        fd_close(SLOT, fs_fd).unwrap();
+    }
     cleanup();
 }
 
@@ -342,19 +322,18 @@ fn fsconfig_uid_gid_and_nr_inodes_reach_tmpfs() {
         crate::vfs::mkdir("/mnt/two", kavrion_abi::types::Mode::new(0o755)).unwrap_err(),
         KernelError::NoSpaceLeft
     );
-    // Invalid values are EINVAL at realize time.
+    // Invalid values are rejected by the option hook.
     let bad = fd_fsopen(SLOT, "tmpfs", false).unwrap();
-    fd_fsconfig(
-        SLOT,
-        bad,
-        FsConfigCommand::SetString {
-            key: "nr_inodes",
-            value: "0",
-        },
-    )
-    .unwrap();
     assert_eq!(
-        fd_fsconfig(SLOT, bad, FsConfigCommand::Create).unwrap_err(),
+        fd_fsconfig(
+            SLOT,
+            bad,
+            FsConfigCommand::SetString {
+                key: "nr_inodes",
+                value: "0",
+            },
+        )
+        .unwrap_err(),
         KernelError::InvalidArgument
     );
     let _ = crate::vfs::umount("/mnt");

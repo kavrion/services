@@ -45,6 +45,16 @@ fn cleanup() {
     }
 }
 
+fn test_proc_ns_magic(path: &str) -> Option<kernel_core::KernelResult<vfs::MagicPathResolution>> {
+    let target = match path {
+        "/proc/101/ns/mnt" => vfs::NamespaceTarget::Mount(vfs::reference_for_slot(1)),
+        "/proc/self/ns/mnt" => vfs::NamespaceTarget::Mount(vfs::current_reference()),
+        _ => return None,
+    };
+    let link = alloc::format!("mnt:[{}]", target.id()).into_bytes();
+    Some(Ok(vfs::MagicPathResolution { target, link }))
+}
+
 fn create_mount_point(path: &str) {
     match vfs::mkdir(path, Mode::new(0o755)) {
         Ok(()) => {}
@@ -303,6 +313,8 @@ fn fork_inherits_namespace_and_exec_preserves_it() {
 fn setns_switches_to_clone_of_proc_namespace_fd() {
     let _lock = TEST_LOCK.lock();
     setup();
+    assert!(vfs::namespace_magic_ref("/proc/self/ns/mnt").is_none());
+    vfs::set_magic_path_hook(test_proc_ns_magic);
     let _ = vfs::umount("/mnt");
     vfs::mount_with_data("/mnt", "tmpfs", Some("tmpfs"), 0, "").unwrap();
     let fd = vfs::open(
@@ -367,6 +379,7 @@ fn setns_switches_to_clone_of_proc_namespace_fd() {
     vfs::close(self_fd).unwrap();
     vfs::close(ns_fd).unwrap();
 
+    vfs::clear_magic_path_hook();
     vfs::reset_namespaces();
     test_support::set_current(0);
     let _ = vfs::umount("/mnt");

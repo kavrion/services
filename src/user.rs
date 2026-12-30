@@ -123,8 +123,8 @@ pub fn load<M: PageTableMemory, F: FrameSource>(
 /// neutral load segments and static stack profile. Segments are mapped W^X at
 /// their linked addresses inside `USER_BASE..USER_STACK_BOTTOM` and the stack
 /// occupies `USER_STACK_BOTTOM..USER_LIMIT`. The stack layout is supplied by
-/// the registered [`StackKind::Static`] auxv profile; `rsp` is 16-byte
-/// aligned.
+/// the registered [`StackKind::Static`] auxv profile with 16 CSPRNG bytes for
+/// `AT_RANDOM`; `rsp` is 16-byte aligned.
 ///
 /// Returns `NotSupported` when no image-format or auxv-profile hook is
 /// installed, `NoMemory` when the heap or frame pool is exhausted, and
@@ -173,17 +173,38 @@ pub(crate) fn load_elf_info<M: PageTableMemory, F: FrameSource>(
         return Err(KernelError::ExecFormatError);
     }
 
+    let random = crate::crypto::random::at_random();
+    let stack_size = stack::size_registered(
+        StackKind::Static,
+        argv,
+        envp,
+        None,
+        true,
+        USER_STACK_TOP,
+        USER_STACK_BOTTOM,
+    )
+    .ok_or(KernelError::ArgumentListTooLong)?;
+    let free = USER_STACK_SIZE
+        .checked_sub(stack_size)
+        .ok_or(KernelError::ArgumentListTooLong)?;
+    let pages = free / PAGE_SIZE as u64;
+    let slide_pages = if pages == 0 {
+        0
+    } else {
+        crate::crypto::random::random_u64() % (pages + 1)
+    };
+    let stack_top = USER_STACK_TOP - slide_pages * PAGE_SIZE as u64;
     let stack = stack::build_registered(
         StackKind::Static,
         argv,
         envp,
         None,
-        None,
+        Some(&random),
         AuxvInput {
             page_size: PAGE_SIZE as u64,
             ..AuxvInput::default()
         },
-        USER_STACK_TOP,
+        stack_top,
         USER_STACK_BOTTOM,
     )?;
 
@@ -200,6 +221,7 @@ pub(crate) fn load_elf_info<M: PageTableMemory, F: FrameSource>(
 
 /// Size of the initial stack frame for `argv` and `envp`.
 ///
+/// Includes the 16-byte `AT_RANDOM` area reserved by [`load_elf_info`].
 /// Returns `None` when the size overflows `usize` or does not fit the static
 /// window. Callers use this to report `E2BIG` before cloning an address
 /// space; it does not check the 64 KiB limit separately, so compare the result
@@ -210,7 +232,7 @@ pub fn initial_stack_size(argv: &[String], envp: &[String]) -> Option<u64> {
         argv,
         envp,
         None,
-        false,
+        true,
         USER_STACK_TOP,
         USER_STACK_BOTTOM,
     )

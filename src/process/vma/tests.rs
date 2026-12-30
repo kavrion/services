@@ -3,24 +3,25 @@
 use kernel_core::KernelError;
 
 use crate::process::MAX_PROCESSES;
+use crate::process::Protection;
 
 use super::*;
 
 pub const PAGE: u64 = 4096;
-pub const READ: u8 = 0x1;
-pub const WRITE: u8 = 0x2;
-const EXEC: u8 = 0x4;
+pub const READ: Protection = Protection::READ;
+pub const WRITE: Protection = Protection::WRITE;
+const EXEC: Protection = Protection::EXEC;
 
 /// Serializes tests that touch the global per-slot table.
 pub use super::VMA_TEST_LOCK;
 
 const FILE_ID: (u64, u64) = (7, 42);
 
-fn anon(start: u64, end: u64, prot: u8) -> Vma {
+fn anon(start: u64, end: u64, prot: Protection) -> Vma {
     Vma::anon(start, end, prot)
 }
 
-fn file(start: u64, end: u64, prot: u8, offset: u64) -> Vma {
+fn file(start: u64, end: u64, prot: Protection, offset: u64) -> Vma {
     Vma::file(start, end, prot, FILE_ID, offset)
 }
 
@@ -804,7 +805,7 @@ fn protect_range_with_pinned_updates_only_the_covered_pieces() {
         Ok(())
     );
     assert!(table.get(0).unwrap().pinned);
-    assert_eq!(table.get(1).unwrap().prot, WRITE);
+    assert_eq!(table.get(1).unwrap().protection(), WRITE);
     assert!(!table.get(1).unwrap().pinned);
     assert!(table.get(2).unwrap().pinned);
 }

@@ -7,6 +7,7 @@ use kernel_core::mem::{Frame, PAGE_SIZE};
 use kernel_core::paging::{IdentityPageMemory, PageTableEntry};
 use kernel_core::user_space::USER_HIGH_BASE;
 
+use crate::process::Protection;
 use crate::process::vma::{Vma, with_table};
 
 use super::super::{MEM_LOCK, PAGE, mprotect_for_test};
@@ -16,8 +17,8 @@ use super::{
 };
 
 const SLOT: usize = crate::process::MAX_PROCESSES - 1;
-const PROT_READ: u64 = 1;
-const PROT_WRITE: u64 = 1 << 1;
+const PROT_READ: Protection = Protection::READ;
+const PROT_WRITE: Protection = Protection::WRITE;
 
 mod host_pool {
     use core::ffi::c_void;
@@ -271,7 +272,7 @@ fn mprotect_keeps_cow_pages_read_only_until_write() {
     let page = USER_HIGH_BASE;
     with_table(SLOT, |table| {
         table
-            .insert(Vma::anon(page, page + PAGE, (PROT_READ | PROT_WRITE) as u8))
+            .insert(Vma::anon(page, page + PAGE, PROT_READ | PROT_WRITE))
             .unwrap();
     });
     let child = clone_address_space_cow(root).unwrap();

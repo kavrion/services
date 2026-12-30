@@ -1,8 +1,6 @@
 //! Filesystem-change event emission and the no-watcher fast paths.
 
 use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::notify_mask::{
@@ -15,8 +13,7 @@ use kernel_core::KernelError;
 
 use crate::vfs::InodeIdentity;
 
-use super::super::table::{FD_TABLES, FdObject};
-use super::{NotifyInstance, has_active_watches};
+use super::{has_active_watches, has_dir_watches, registered_instances, watchers_for_key};
 
 /// Relation between a stored descriptor path and the inode it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,22 +41,6 @@ fn no_active_watches() -> bool {
     }
     let _ = crate::vfs::take_pending_notify_paths();
     true
-}
-
-fn live_objects() -> Vec<Arc<NotifyInstance>> {
-    let tables = FD_TABLES.lock();
-    let mut objects: Vec<Arc<NotifyInstance>> = Vec::new();
-    for table in tables.iter().flatten() {
-        for slot in table.slots.iter().flatten() {
-            let entry = slot.object.lock();
-            if let FdObject::Inotify(object) = &*entry
-                && !objects.iter().any(|known| Arc::ptr_eq(known, object))
-            {
-                objects.push(Arc::clone(object));
-            }
-        }
-    }
-    objects
 }
 
 fn absolute_path(path: &str) -> Option<String> {
@@ -102,32 +83,35 @@ fn send_inode_event(path: &str, identity: InodeIdentity, mask: NotifyMask) {
     if mask == 0 || !has_active_watches() {
         return;
     }
-    let absolute = normalized_path(path);
     let is_dir = identity.mode & MODE_TYPE_MASK == S_IFDIR;
-    let parent = crate::vfs::parent_identity(&absolute).ok();
-    let state = match &parent {
-        Some((_, _)) => match crate::vfs::identity_at(&absolute, true) {
-            Ok(current) if current.key == identity.key => LinkState::Linked,
-            Ok(_) => LinkState::Detached,
-            Err(KernelError::NotFound) => LinkState::Unlinked,
-            Err(_) => LinkState::Detached,
-        },
-        None => LinkState::Detached,
-    };
     let mut queued = false;
-    for object in live_objects() {
+    for object in watchers_for_key(identity.key).iter() {
         queued |= object.deliver_object(identity.key, mask, 0, is_dir);
-        if let Some((parent, name)) = &parent
-            && state != LinkState::Detached
-        {
-            queued |= object.deliver_child(
-                parent.key,
-                name,
-                mask,
-                0,
-                is_dir,
-                state == LinkState::Unlinked,
-            );
+    }
+    if has_dir_watches()
+        && let Ok((parent, name)) = crate::vfs::parent_identity(path)
+    {
+        let child_watchers = watchers_for_key(parent.key);
+        if !child_watchers.is_empty() {
+            let absolute = normalized_path(path);
+            let state = match crate::vfs::identity_at(&absolute, true) {
+                Ok(current) if current.key == identity.key => LinkState::Linked,
+                Ok(_) => LinkState::Detached,
+                Err(KernelError::NotFound) => LinkState::Unlinked,
+                Err(_) => LinkState::Detached,
+            };
+            if state != LinkState::Detached {
+                for object in child_watchers.iter() {
+                    queued |= object.deliver_child(
+                        parent.key,
+                        &name,
+                        mask,
+                        0,
+                        is_dir,
+                        state == LinkState::Unlinked,
+                    );
+                }
+            }
         }
     }
     if queued {
@@ -145,18 +129,20 @@ pub fn notify_create(path: &str, is_dir: bool) {
         return;
     }
     flush_pending_paths();
-    let Some(absolute) = absolute_path(path) else {
+    let Ok((parent, name)) = crate::vfs::parent_identity(path) else {
         return;
     };
-    let Ok((parent, name)) = crate::vfs::parent_identity(&absolute) else {
+    let watchers = watchers_for_key(parent.key);
+    if watchers.is_empty() {
         return;
-    };
+    }
     let child_is_dir = is_dir
-        || crate::vfs::identity_at(&absolute, false)
+        || absolute_path(path)
+            .and_then(|absolute| crate::vfs::identity_at(&absolute, false).ok())
             .map(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR)
             .unwrap_or(false);
     let mut queued = false;
-    for object in live_objects() {
+    for object in watchers.iter() {
         queued |= object.deliver_child(parent.key, &name, CREATE, 0, child_is_dir, false);
     }
     if queued {
@@ -179,14 +165,19 @@ pub fn notify_delete(parent: Option<InodeIdentity>, target: Option<InodeIdentity
     }
     let is_dir = target.is_some_and(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR);
     let mut queued = false;
-    for object in live_objects() {
-        if let Some(parent) = parent {
+    if let Some(parent) = parent {
+        for object in watchers_for_key(parent.key).iter() {
             queued |= object.deliver_child(parent.key, name, DELETE, 0, is_dir, false);
         }
-        if let Some(target) = target {
-            if is_dir || target.nlink <= 1 {
+    }
+    if let Some(target) = target {
+        let watchers = watchers_for_key(target.key);
+        if is_dir || target.nlink <= 1 {
+            for object in watchers.iter() {
                 queued |= object.remove_for_key(target.key, is_dir);
-            } else {
+            }
+        } else {
+            for object in watchers.iter() {
                 queued |= object.deliver_object(target.key, ATTRIB, 0, is_dir);
             }
         }
@@ -223,22 +214,28 @@ pub fn notify_move(
     let is_dir = old_target.is_some_and(|identity| identity.mode & MODE_TYPE_MASK == S_IFDIR);
     let cookie = next_cookie();
     let mut queued = false;
-    for object in live_objects() {
-        if let Some(parent) = old_parent
-            && !old_name.is_empty()
-        {
+    if let Some(parent) = old_parent
+        && !old_name.is_empty()
+    {
+        for object in watchers_for_key(parent.key).iter() {
             queued |= object.deliver_child(parent.key, old_name, MOVED_FROM, cookie, is_dir, false);
         }
-        if let Some(parent) = new_parent
-            && !new_name.is_empty()
-        {
+    }
+    if let Some(parent) = new_parent
+        && !new_name.is_empty()
+    {
+        for object in watchers_for_key(parent.key).iter() {
             queued |= object.deliver_child(parent.key, new_name, MOVED_TO, cookie, is_dir, false);
         }
-        if let Some(target) = old_target {
+    }
+    if let Some(target) = old_target {
+        for object in watchers_for_key(target.key).iter() {
             queued |= object.deliver_object(target.key, MOVE_SELF, cookie, is_dir);
         }
-        if let Some(replaced) = replaced {
-            let replaced_dir = replaced.mode & MODE_TYPE_MASK == S_IFDIR;
+    }
+    if let Some(replaced) = replaced {
+        let replaced_dir = replaced.mode & MODE_TYPE_MASK == S_IFDIR;
+        for object in watchers_for_key(replaced.key).iter() {
             queued |= object.remove_for_key(replaced.key, replaced_dir);
         }
     }
@@ -253,9 +250,8 @@ pub fn notify_modify(path: &str) {
         return;
     }
     flush_pending_paths();
-    let absolute = normalized_path(path);
-    if let Ok(identity) = crate::vfs::identity_at(&absolute, true) {
-        send_inode_event(&absolute, identity, MODIFY);
+    if let Ok(identity) = crate::vfs::identity_at(path, true) {
+        send_inode_event(path, identity, MODIFY);
     }
 }
 
@@ -275,9 +271,8 @@ pub fn notify_attrib(path: &str) {
         return;
     }
     flush_pending_paths();
-    let absolute = normalized_path(path);
-    if let Ok(identity) = crate::vfs::identity_at(&absolute, true) {
-        send_inode_event(&absolute, identity, ATTRIB);
+    if let Ok(identity) = crate::vfs::identity_at(path, true) {
+        send_inode_event(path, identity, ATTRIB);
     }
 }
 
@@ -298,7 +293,7 @@ impl super::NotifyInstance {
             return;
         }
         let mut queued = false;
-        for object in live_objects() {
+        for object in registered_instances() {
             queued |= object.handle_unmount(mount_ids);
         }
         if queued {

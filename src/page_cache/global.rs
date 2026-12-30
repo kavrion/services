@@ -1,14 +1,26 @@
 //! Global page-cache entry points over the shared `PAGE_CACHE` lock.
 
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 use kernel_core::sync::SpinLock;
 
 use crate::fs::InodeRef;
 
-use super::{CacheId, CacheStats, Key, PAGE, PageBuf, PageCache, READAHEAD_PAGES, fill_window};
+use super::{
+    CACHE_EPOCH, CacheId, CacheStats, Key, PAGE, PageBuf, PageCache, READAHEAD_PAGES,
+    TRACKED_PAGES, cache_may_hold_pages, fill_window,
+};
 
-static PAGE_CACHE: SpinLock<PageCache> = SpinLock::new(PageCache::new());
+static PAGE_CACHE: SpinLock<PageCache> = SpinLock::new(PageCache::new_tracked());
+
+#[cfg(test)]
+static INVALIDATE_LOCKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn invalidate_lock_count() -> usize {
+    INVALIDATE_LOCKS.load(Ordering::Relaxed)
+}
 
 /// Global read-through entry point.
 ///
@@ -194,78 +206,103 @@ fn fill_with_readahead(
     pin_requested: bool,
     max_pages: usize,
 ) -> kernel_core::KernelResult<Arc<PageBuf>> {
-    let size = inode.size();
-    let file_pages = size.div_ceil(PAGE as u64);
-    if page_index >= file_pages {
+    loop {
+        let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+        let size = inode.size();
+        let file_pages = size.div_ceil(PAGE as u64);
+        if page_index >= file_pages {
+            let key = Key {
+                id,
+                page: page_index,
+            };
+            let mut cache = PAGE_CACHE.lock();
+            if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+                continue;
+            }
+            let mut buffer = cache
+                .take_page()
+                .ok_or(kernel_core::KernelError::NoMemory)?;
+            buffer.as_mut_slice().fill(0);
+            let page = Arc::new(buffer);
+            let inserted = cache.insert_filled(key, Arc::clone(&page), 0);
+            if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+                cache.invalidate(id);
+                continue;
+            }
+            cache.note_readahead(1);
+            if pin_requested && Arc::ptr_eq(&inserted, &page) {
+                return Ok(cache.pin_existing(id, page_index).unwrap_or(inserted));
+            }
+            return Ok(inserted);
+        }
+        let window_pages_limit = max_pages.clamp(1, READAHEAD_PAGES) as u64;
+        let window_start = page_index - page_index % window_pages_limit;
+        let window_pages =
+            core::cmp::min(window_pages_limit, file_pages.saturating_sub(window_start)) as usize;
+        let (mut buffers, mut scratch) = {
+            let mut cache = PAGE_CACHE.lock();
+            let buffers = cache.take_buffers(window_pages)?;
+            let scratch = cache.take_scratch();
+            cache.make_room(window_pages);
+            (buffers, scratch)
+        };
+        let filled = fill_window(
+            inode,
+            window_start,
+            window_pages,
+            &mut buffers,
+            &mut scratch,
+        );
+        let pages = match filled {
+            Ok(pages) => pages,
+            Err(error) => {
+                let mut cache = PAGE_CACHE.lock();
+                cache.return_scratch(scratch);
+                drop(buffers);
+                return Err(error);
+            }
+        };
+        let requested_index = (page_index - window_start) as usize;
+        let requested = pages
+            .get(requested_index)
+            .cloned()
+            .ok_or(kernel_core::KernelError::Corrupted)?;
+        let mut cache = PAGE_CACHE.lock();
+        cache.return_scratch(scratch);
+        if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+            drop(pages);
+            drop(requested);
+            continue;
+        }
+        cache.note_readahead(window_pages);
+        for (offset, page) in pages.iter().enumerate() {
+            if offset == requested_index {
+                continue;
+            }
+            let this_page = window_start + offset as u64;
+            if cache.resident_page(id, this_page).is_some() {
+                continue;
+            }
+            let key = Key {
+                id,
+                page: this_page,
+            };
+            let _ = cache.insert_filled(key, Arc::clone(page), 0);
+        }
         let key = Key {
             id,
             page: page_index,
         };
-        let mut cache = PAGE_CACHE.lock();
-        let mut buffer = cache
-            .take_page()
-            .ok_or(kernel_core::KernelError::NoMemory)?;
-        buffer.as_mut_slice().fill(0);
-        let page = Arc::new(buffer);
-        cache.note_readahead(1);
-        let pins = u32::from(pin_requested);
-        return Ok(cache.insert_filled(key, page, pins));
-    }
-    let window_pages_limit = max_pages.clamp(1, READAHEAD_PAGES) as u64;
-    let window_start = page_index - page_index % window_pages_limit;
-    let window_pages =
-        core::cmp::min(window_pages_limit, file_pages.saturating_sub(window_start)) as usize;
-    let (mut buffers, mut scratch) = {
-        let mut cache = PAGE_CACHE.lock();
-        let buffers = cache.take_buffers(window_pages)?;
-        let scratch = cache.take_scratch();
-        cache.make_room(window_pages);
-        (buffers, scratch)
-    };
-    let filled = fill_window(
-        inode,
-        window_start,
-        window_pages,
-        &mut buffers,
-        &mut scratch,
-    );
-    let pages = match filled {
-        Ok(pages) => pages,
-        Err(error) => {
-            let mut cache = PAGE_CACHE.lock();
-            cache.return_scratch(scratch);
-            drop(buffers);
-            return Err(error);
-        }
-    };
-    let requested_index = (page_index - window_start) as usize;
-    let requested = pages
-        .get(requested_index)
-        .cloned()
-        .ok_or(kernel_core::KernelError::Corrupted)?;
-    let mut cache = PAGE_CACHE.lock();
-    cache.return_scratch(scratch);
-    cache.note_readahead(window_pages);
-    for (offset, page) in pages.iter().enumerate() {
-        if offset == requested_index {
+        let inserted = cache.insert_filled(key, Arc::clone(&requested), 0);
+        if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+            cache.invalidate(id);
             continue;
         }
-        let this_page = window_start + offset as u64;
-        if cache.resident_page(id, this_page).is_some() {
-            continue;
+        if pin_requested && Arc::ptr_eq(&inserted, &requested) {
+            return Ok(cache.pin_existing(id, page_index).unwrap_or(inserted));
         }
-        let key = Key {
-            id,
-            page: this_page,
-        };
-        let _ = cache.insert_filled(key, Arc::clone(page), 0);
+        return Ok(inserted);
     }
-    let key = Key {
-        id,
-        page: page_index,
-    };
-    let pins = u32::from(pin_requested);
-    Ok(cache.insert_filled(key, requested, pins))
 }
 
 /// Return a resident page without filling it or touching its pin count.
@@ -302,18 +339,34 @@ pub fn inode(id: CacheId) -> Option<InodeRef> {
 
 /// Drop a file-mapping inode reference after its last VMA is gone.
 pub fn unregister_inode(id: CacheId) {
+    CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     let mut cache = PAGE_CACHE.lock();
     cache.unregister_inode(id);
     cache.invalidate(id);
 }
 
 /// Drop every globally cached page of one inode.
+///
+/// The cache epoch is bumped even on the no-page fast path so an in-flight
+/// fill that started before this mutation retries instead of publishing stale
+/// data. The global lock is only taken when the lock-free presence table says
+/// the inode may have resident pages.
 pub fn invalidate(id: CacheId) {
+    CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if !cache_may_hold_pages(id) {
+        return;
+    }
+    #[cfg(test)]
+    INVALIDATE_LOCKS.fetch_add(1, Ordering::Relaxed);
     PAGE_CACHE.lock().invalidate(id);
 }
 
 /// Drop all globally cached pages.
 pub fn invalidate_all() {
+    CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if TRACKED_PAGES.load(Ordering::SeqCst) == 0 {
+        return;
+    }
     PAGE_CACHE.lock().invalidate_all();
 }
 

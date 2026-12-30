@@ -4,7 +4,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use kavrion_abi::types::Mode;
 use kavrion_abi::types::Timespec;
 use kernel_core::console::Console;
 use kernel_core::sync::{Once, SpinLock};
@@ -12,7 +11,6 @@ use kernel_core::{KernelError, KernelResult};
 use kernel_fs::mount::MountFlags;
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::Vfs;
-use kernel_fs::{CpioEntrySpec, CpioFs, DevFs, OverlayFs};
 
 /// Portable metadata subset reported by the `stat` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,18 +143,21 @@ pub fn is_detached_mount_path(path: &str) -> bool {
 
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::mount_readlink_fixture;
 
-/// Mount the demo tmpfs and populate it. Only the first call does work.
+/// Mount the neutral root tmpfs and invoke the installed bootstrap hook. Only
+/// the first call does work.
 pub fn init() -> KernelResult<()> {
     INIT.call_once(|| {
-        // The console callbacks are global to the devtmpfs driver. Installing
-        // them is best effort: without them `console`/`tty` answer `ENXIO`,
-        // but the boot path must keep going.
+        // The console callbacks are global to the device filesystem driver.
+        // Installing them is best effort: without them `console`/`tty` answer
+        // `ENXIO`, but the boot path must keep going.
         if kernel_fs::devfs::set_console_io(devfs_console_write, devfs_console_read).is_err() {
             crate::console::EARLY_CONSOLE.write(b"kernel: devfs console error\n");
         }
-        // Keep the page cache coherent with writable filesystems (tmpfs,
-        // overlay and ext4 RW); immutable cpio never notifies.
+        // Keep the page cache coherent with writable filesystems (memory,
+        // copy-on-write and block filesystems); immutable cpio never notifies.
         kernel_fs::set_modify_hook(crate::page_cache::invalidate);
         crate::page_cache::set_capacity(crate::page_cache::capacity_for_memory(
             kernel_fs::tmpfs::total_memory_bytes(),
@@ -180,107 +181,24 @@ fn devfs_console_write(bytes: &[u8]) {
 }
 
 fn devfs_console_read(buffer: &mut [u8]) -> usize {
-    // The devtmpfs callback cannot report EINTR; the ISIG signal was already
-    // queued inside `console_read`, so a zero-length read is the safest result.
+    // The device filesystem callback cannot report EINTR; the ISIG signal was
+    // already queued inside `console_read`, so a zero-length read is the
+    // safest result.
     crate::console_io::console_read(buffer).unwrap_or(0)
 }
 
 fn setup() -> KernelResult<()> {
-    // Neutral boot layout: a writable root tmpfs, the generic directories
-    // needed by the demo tree and mount targets, devtmpfs and demo files. ABI
-    // personalities install their own directories/files through the layout
-    // hook.
-    let tmpfs = Tmpfs::with_mount_data("mode=0755")?;
+    // Neutral boot layout: a writable root tmpfs plus the installed bootstrap
+    // hook. ABI personalities and host tests install their own directories,
+    // mounts and files through the layout hook.
+    let tmpfs = Tmpfs::new();
     #[cfg(any(test, feature = "test-support"))]
     test_support::install_if_unset();
     let mut vfs = VFS.lock();
     vfs.mount_fs("/", &tmpfs, "tmpfs", MountFlags::empty())?;
-    for directory in [
-        "/etc", "/tmp", "/run", "/bin", "/overlay", "/persist", "/usr", "/lib", "/lib64", "/host",
-    ] {
-        vfs.mkdir(directory, Mode::new(0o755))?;
-    }
-    vfs.mkdir("/dev", Mode::new(0o755))?;
-    vfs.mount_fs("/dev", &DevFs::new(), "devtmpfs", MountFlags::empty())?;
-    vfs.mkdir("/mnt", Mode::new(0o555))?;
-    create_file(&vfs, "/hello.txt", 0o644, b"hello from tmpfs\n")?;
-    create_file(&vfs, "/motd", 0o644, b"welcome to kavrion\n")?;
-    if let Some(hook) = *ROOT_LAYOUT_HOOK.lock() {
+    let hook = *ROOT_LAYOUT_HOOK.lock();
+    if let Some(hook) = hook {
         hook(&mut vfs)?;
-    }
-    match setup_cpio(&mut vfs) {
-        Ok(()) => crate::console::EARLY_CONSOLE.write_str("kernel: cpio ok\n"),
-        Err(_) => crate::console::EARLY_CONSOLE.write_str("kernel: cpio error\n"),
-    }
-    match setup_overlay(&mut vfs) {
-        Ok(()) => crate::console::EARLY_CONSOLE.write_str("kernel: overlay ok\n"),
-        Err(_) => crate::console::EARLY_CONSOLE.write_str("kernel: overlay error\n"),
-    }
-    Ok(())
-}
-
-/// Mount the initramfs cpio as read-only views at `/usr`, `/lib` and `/lib64`.
-fn setup_cpio(vfs: &mut Vfs) -> KernelResult<()> {
-    let bytes = crate::init::initramfs().ok_or(KernelError::NotFound)?;
-    let archive =
-        kernel_libs::cpio::CpioArchive::parse(bytes).map_err(|_| KernelError::Corrupted)?;
-    let mut entries = Vec::with_capacity(archive.len());
-    for entry in archive.entries() {
-        entries.push(CpioEntrySpec {
-            name: entry.name,
-            mode: entry.mode,
-            data: entry.data,
-        });
-    }
-    for (target, prefix) in [("/usr", "usr"), ("/lib", "lib"), ("/lib64", "lib64")] {
-        let filesystem = CpioFs::new(prefix, &entries)?;
-        vfs.mount_fs(target, &filesystem, "initramfs", MountFlags::RDONLY)?;
-    }
-    Ok(())
-}
-
-/// Build the overlay demo at `/overlay`: a read-only tmpfs lower with
-/// `hello.txt` and `dir/a`, an empty writable tmpfs upper and an unused work
-/// tmpfs. Writes and whiteouts land in the upper layer.
-fn setup_overlay(vfs: &mut Vfs) -> KernelResult<()> {
-    let lower_fs = Tmpfs::new();
-    let upper_fs = Tmpfs::new();
-    let work_fs = Tmpfs::new();
-    let lower = lower_fs.root();
-    let upper = upper_fs.root();
-    let work = work_fs.root();
-
-    let hello = lower.create("hello.txt", Mode::new(0o644))?;
-    hello.write(0, b"hello from overlay\n")?;
-    let dir = lower.mkdir("dir", Mode::new(0o755))?;
-    let a = dir.create("a", Mode::new(0o644))?;
-    a.write(0, b"a\n")?;
-
-    let overlay = OverlayFs::new(lower, upper, work)?;
-    vfs.mount_fs("/overlay", &overlay, "overlay", MountFlags::empty())
-}
-
-/// Mount a read-only fixture exposing `/tmp/link -> /hello.txt`.
-///
-/// The current `Inode` API has no tmpfs symlink constructor, so host tests use
-/// a tiny cpio archive mounted over `/tmp` for the duration of the readlink
-/// test and unmount it afterwards.
-#[cfg(any(test, feature = "test-support"))]
-pub fn mount_readlink_fixture() -> KernelResult<()> {
-    const ENTRIES: [CpioEntrySpec; 1] = [CpioEntrySpec {
-        name: "link",
-        mode: 0o120777,
-        data: b"/hello.txt",
-    }];
-    let filesystem = CpioFs::new("", &ENTRIES)?;
-    VFS.lock()
-        .mount_fs("/tmp", &filesystem, "readlink-test", MountFlags::empty())
-}
-
-fn create_file(vfs: &Vfs, path: &str, mode: u32, contents: &[u8]) -> KernelResult<()> {
-    let inode = vfs.create(path, Mode::new(mode))?;
-    if !contents.is_empty() {
-        inode.write(0, contents)?;
     }
     Ok(())
 }

@@ -34,6 +34,24 @@ fn mount_rejects_unknown_filesystems_and_bad_targets() {
 }
 
 #[test]
+fn detached_mount_preserves_requested_filesystem_name() {
+    let _guard = TEST_LOCK.lock();
+    setup();
+    let tmpfs = kernel_fs::tmpfs::Tmpfs::new();
+    let path = attach_detached_mount(tmpfs.root(), MountFlags::empty(), "customfs").unwrap();
+    assert!(is_detached_mount_path(&path));
+    assert_eq!(
+        VFS.lock()
+            .mounts()
+            .iter()
+            .find(|point| point.target() == path)
+            .map(|point| point.fs_name()),
+        Some("customfs")
+    );
+    remove_detached_mount(&path);
+}
+
+#[test]
 fn mount_tmpfs_and_apply_neutral_flags() {
     let flags = MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
     assert!(flags.contains(MountFlags::RDONLY));

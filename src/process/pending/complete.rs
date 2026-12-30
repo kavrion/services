@@ -223,14 +223,19 @@ fn complete_console_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match crate::console_io::console_try_read(buffer) {
+    let outcome = crate::console_io::console_try_read(buffer.as_mut_slice());
+    match outcome {
         crate::console_io::ConsoleReadOutcome::Read(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -494,14 +499,20 @@ fn complete_pipe_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
 
-    match end.read_without_wake(buffer) {
+    let result = end.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             if read > 0 {
                 super::wake_pipe_waiters_locked(
                     table,
@@ -567,7 +578,7 @@ fn complete_pipe_write(
         return PendingOutcome::Ready;
     };
 
-    match end.write_without_wake(bytes) {
+    match end.write_without_wake(bytes.as_slice()) {
         Ok(written) => {
             if written > 0 {
                 super::wake_pipe_waiters_locked(
@@ -634,14 +645,20 @@ fn complete_eventfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
 
-    match eventfd.read_without_wake(buffer) {
+    let result = eventfd.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             // Draining the counter can make the descriptor writable again.
             super::wake_eventfd_waiters_locked(table, eventfd);
             complete_slot_result(table, slot, frame, Ok(read as u64));
@@ -700,7 +717,7 @@ fn complete_signalfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
@@ -713,7 +730,11 @@ fn complete_signalfd_read(
             let queued = crate::fd::take_queued_siginfo(slot, signal);
             let event = crate::fd::signalfd_event(signal, queued);
             if crate::fd::encode_signalfd_event(&event, &mut buffer[..size]) {
-                complete_slot_result(table, slot, frame, Ok(size as u64));
+                if let Err(error) = buffer.commit() {
+                    complete_slot_result(table, slot, frame, Err(error));
+                } else {
+                    complete_slot_result(table, slot, frame, Ok(size as u64));
+                }
             } else {
                 complete_slot_result(table, slot, frame, Err(KernelError::InvalidArgument));
             }
@@ -767,14 +788,19 @@ fn complete_inotify_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match inotify.read(buffer) {
+    let result = inotify.read(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -825,14 +851,19 @@ fn complete_timerfd_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
-    match timerfd.read_without_wake(buffer) {
+    let result = timerfd.read_without_wake(buffer.as_mut_slice());
+    match result {
         Ok(read) => {
-            complete_slot_result(table, slot, frame, Ok(read as u64));
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+            } else {
+                complete_slot_result(table, slot, frame, Ok(read as u64));
+            }
             set_slot_state(table, slot, TaskState::Running);
             PendingOutcome::Ready
         }
@@ -884,17 +915,22 @@ fn complete_pty_read(
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     }
-    let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
+    let Some(mut buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
         complete_slot_result(table, slot, frame, Err(KernelError::Fault));
         set_slot_state(table, slot, TaskState::Running);
         return PendingOutcome::Ready;
     };
     let result = match side {
-        PtySide::Master => pair.read_master(buffer),
-        PtySide::Slave => pair.read_slave(buffer),
+        PtySide::Master => pair.read_master(buffer.as_mut_slice()),
+        PtySide::Slave => pair.read_slave(buffer.as_mut_slice()),
     };
     match result {
         Ok(read) => {
+            if let Err(error) = buffer.commit() {
+                complete_slot_result(table, slot, frame, Err(error));
+                set_slot_state(table, slot, TaskState::Running);
+                return PendingOutcome::Ready;
+            }
             complete_slot_result(table, slot, frame, Ok(read as u64));
             set_slot_state(table, slot, TaskState::Running);
             super::wake_pty_waiters_locked(table, pair);
@@ -948,8 +984,8 @@ fn complete_pty_write(
         return PendingOutcome::Ready;
     };
     let result = match side {
-        PtySide::Master => pair.write_master(bytes),
-        PtySide::Slave => pair.write_slave(bytes),
+        PtySide::Master => pair.write_master(bytes.as_slice()),
+        PtySide::Slave => pair.write_slave(bytes.as_slice()),
     };
     match result {
         Ok(written) => {
@@ -1002,15 +1038,19 @@ fn complete_net_read(
         return PendingOutcome::Ready;
     };
     let mut empty = [];
-    let buffer: &mut [u8] = if len == 0 {
-        &mut empty
+    let mut user_buffer = if len == 0 {
+        None
     } else {
         let Some(buffer) = crate::user_mem::user_slice_mut_for(root, ptr, len) else {
             complete_slot_result(table, slot, frame, Err(KernelError::Fault));
             set_slot_state(table, slot, TaskState::Running);
             return PendingOutcome::Ready;
         };
-        buffer
+        Some(buffer)
+    };
+    let buffer: &mut [u8] = match user_buffer.as_mut() {
+        Some(buffer) => buffer.as_mut_slice(),
+        None => &mut empty,
     };
 
     let received = match from {
@@ -1051,6 +1091,13 @@ fn complete_net_read(
             }
         },
     };
+    if let Some(buffer) = user_buffer
+        && let Err(error) = buffer.commit()
+    {
+        complete_slot_result(table, slot, frame, Err(error));
+        set_slot_state(table, slot, TaskState::Running);
+        return PendingOutcome::Ready;
+    }
     complete_slot_result(table, slot, frame, Ok(received as u64));
     set_slot_state(table, slot, TaskState::Running);
     PendingOutcome::Ready

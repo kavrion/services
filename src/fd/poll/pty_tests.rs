@@ -10,10 +10,19 @@ use kernel_fs::vfs::S_IFCHR;
 use crate::console::{DEFAULT_WINDOW_SIZE, WindowSize};
 use crate::fd::{Readiness, fd_close, fd_close_all, fd_dup, fd_init};
 use crate::pty::{
-    PTY_CAPACITY, PtyEnd, PtyPair, PtyPath, PtySide, classify_path, open_master, open_slave,
-    reset_for_test,
+    DevPathPolicy, PTY_CAPACITY, PtyEnd, PtyPair, PtyPath, PtySide, classify_path,
+    clear_dev_path_policy, open_master, open_slave, reset_for_test, set_dev_path_policy,
 };
 use crate::vfs::TEST_LOCK;
+
+const TEST_DEV_PATH_POLICY: DevPathPolicy = DevPathPolicy {
+    pty_masters: &["/dev/ptmx", "/dev/pts/ptmx"],
+    pty_slaves: Some("/dev/pts/"),
+    controlling_tty: Some("/dev/tty"),
+    stdio_aliases: &[("/dev/stdin", 0), ("/dev/stdout", 1), ("/dev/stderr", 2)],
+    fd_alias_prefix: Some("/dev/fd/"),
+    extra_fd_alias: None,
+};
 
 fn pair() -> Arc<PtyPair> {
     Arc::new(PtyPair::new(0))
@@ -36,6 +45,11 @@ fn raw_mode(pair: &PtyPair) {
 
 #[test]
 fn classify_ptmx_and_pts_numbers() {
+    let _guard = TEST_LOCK.lock();
+    clear_dev_path_policy();
+    assert_eq!(classify_path("/dev/ptmx"), None);
+    assert_eq!(classify_path("/dev/pts/0"), None);
+    set_dev_path_policy(TEST_DEV_PATH_POLICY);
     assert_eq!(classify_path("/dev/ptmx"), Some(PtyPath::Master));
     assert_eq!(classify_path("/dev/pts/ptmx"), Some(PtyPath::Master));
     assert_eq!(classify_path("/dev/pts/0"), Some(PtyPath::Slave(0)));
@@ -47,6 +61,23 @@ fn classify_ptmx_and_pts_numbers() {
     assert_eq!(classify_path("/dev/ptmx/1"), None);
     assert_eq!(classify_path("dev/ptmx"), None);
     assert_eq!(classify_path("/dev/pts/99999999999"), None);
+    clear_dev_path_policy();
+}
+
+#[test]
+fn dev_path_policy_configures_fd_aliases_and_default_is_empty() {
+    let _guard = TEST_LOCK.lock();
+    clear_dev_path_policy();
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/stdin", 7), None);
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/fd/3", 7), None);
+    set_dev_path_policy(TEST_DEV_PATH_POLICY);
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/stdin", 7), Some(0));
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/stdout", 7), Some(1));
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/stderr", 7), Some(2));
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/fd/3", 7), Some(3));
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/fd/x", 7), None);
+    assert_eq!(crate::fd::parse_proc_fd_path("/dev/fd/", 7), None);
+    clear_dev_path_policy();
 }
 
 #[test]
@@ -239,6 +270,7 @@ fn pair_numbers_are_reused_after_close() {
 #[test]
 fn fd_layer_opens_intercepts_and_rejects() {
     let _guard = TEST_LOCK.lock();
+    set_dev_path_policy(TEST_DEV_PATH_POLICY);
     crate::vfs::init().unwrap();
     fd_init(0).unwrap();
     reset_for_test();
@@ -300,11 +332,13 @@ fn fd_layer_opens_intercepts_and_rejects() {
     fd_close_all(0);
     fd_init(0).unwrap();
     reset_for_test();
+    clear_dev_path_policy();
 }
 
 #[test]
 fn fd_poll_tracks_pty_queue_readiness_and_drain() {
     let _guard = TEST_LOCK.lock();
+    set_dev_path_policy(TEST_DEV_PATH_POLICY);
     crate::vfs::init().unwrap();
     fd_init(0).unwrap();
     reset_for_test();
@@ -362,11 +396,13 @@ fn fd_poll_tracks_pty_queue_readiness_and_drain() {
     fd_close_all(0);
     fd_init(0).unwrap();
     reset_for_test();
+    clear_dev_path_policy();
 }
 
 #[test]
 fn fd_poll_reports_pty_hangup() {
     let _guard = TEST_LOCK.lock();
+    set_dev_path_policy(TEST_DEV_PATH_POLICY);
     crate::vfs::init().unwrap();
     fd_init(0).unwrap();
     reset_for_test();
@@ -384,4 +420,5 @@ fn fd_poll_reports_pty_hangup() {
     fd_close_all(0);
     fd_init(0).unwrap();
     reset_for_test();
+    clear_dev_path_policy();
 }

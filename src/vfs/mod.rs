@@ -93,8 +93,9 @@ pub use permissions::{
     check_chown as check_chown_inode,
 };
 pub use security::{
-    NamespaceTarget, extend_managed_xattr_list, namespace_magic_link, namespace_magic_meta,
-    namespace_magic_ref, read_managed_xattr, remove_managed_xattr, require_setfcap,
+    MagicPathHook, MagicPathResolution, NamespaceTarget, clear_magic_path_hook,
+    extend_managed_xattr_list, namespace_magic_link, namespace_magic_meta, namespace_magic_ref,
+    read_managed_xattr, remove_managed_xattr, require_setfcap, set_magic_path_hook,
     store_managed_xattr, stored_managed_xattr,
 };
 #[cfg(any(test, feature = "test-support"))]

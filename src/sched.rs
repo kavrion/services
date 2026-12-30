@@ -7,12 +7,17 @@
 //! pair; ties therefore stay stable and the caller decides whether choosing
 //! the current task again is worth a switch.
 //!
-//! Priorities are expressed as neutral levels in `0..PRIORITY_LEVELS` where
-//! level 0 is the heaviest (largest CPU share) and the default level is
-//! `DEFAULT_PRIORITY_LEVEL`. The default mapping is this kernel's own policy;
-//! an ABI personality may install a different mapping through
-//! [`set_priority_weight_hook`] without leaking its wire priority scale into
-//! the service layer.
+//! Priorities are expressed as neutral KNA-1 levels in
+//! `0..PRIORITY_LEVELS` (`PRIORITY_LEVELS = 40`, levels `0..=39`) where level
+//! 0 is the heaviest (largest CPU share) and the default level is
+//! `DEFAULT_PRIORITY_LEVEL = 20`. The default neutral weight is
+//! `DEFAULT_WEIGHT = 1024`; the default mapping adds 64 per level below the
+//! default and subtracts 32 per level above it, clamping levels `>= 40` to
+//! 39 (weights `2304` at level 0, `1024` at level 20 and `416` at level 39).
+//! This is the KNA-1 neutral scheduler policy; an ABI personality may install
+//! a different mapping through [`set_priority_weight_hook`] without leaking
+//! its wire priority scale (for example the Linux CFS table owned by
+//! `abi-linux`) into the service layer.
 //!
 //! The runqueue itself lives in `process`; this module is pure so the formulas
 //! and the selection order are unit-tested on the host.
@@ -135,6 +140,29 @@ mod tests {
 
     fn test_weight(priority: u8) -> u32 {
         10_000u32.saturating_sub(u32::from(priority) * 100)
+    }
+
+    #[test]
+    fn kna1_neutral_scheduler_defaults_are_explicit_contract() {
+        assert_eq!(DEFAULT_WEIGHT, 1024);
+        assert_eq!(PRIORITY_LEVELS, 40);
+        assert_eq!(DEFAULT_PRIORITY_LEVEL, 20);
+        assert_eq!(
+            default_weight_for_priority(DEFAULT_PRIORITY_LEVEL),
+            DEFAULT_WEIGHT
+        );
+        assert_eq!(default_weight_for_priority(0), 2304);
+        assert_eq!(default_weight_for_priority(PRIORITY_LEVELS - 1), 416);
+        assert_eq!(
+            default_weight_for_priority(PRIORITY_LEVELS),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(
+            default_weight_for_priority(u8::MAX),
+            default_weight_for_priority(PRIORITY_LEVELS - 1)
+        );
+        assert_eq!(vruntime_delta(1, DEFAULT_WEIGHT), 1);
+        assert_eq!(vruntime_delta(10, 0), 10 * DEFAULT_WEIGHT as u64);
     }
 
     #[test]

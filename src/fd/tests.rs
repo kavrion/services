@@ -1035,3 +1035,29 @@ mod flock;
 mod inotify;
 mod notify_events;
 mod read_bypass;
+
+#[test]
+fn reopen_opath_descriptor_creates_readable_description() {
+    let _guard = crate::vfs::TEST_LOCK.lock();
+    setup(PARENT);
+    let path_fd = fd_open(PARENT, "/hello.txt", OpenFlags::PATH, Mode::new(0)).unwrap();
+    let mut denied = [0u8; 4];
+    assert_eq!(
+        fd_read(PARENT, path_fd, &mut denied).unwrap_err(),
+        KernelError::BadHandle
+    );
+    let read_fd = fd_reopen(PARENT, path_fd, OpenFlags::RDONLY, Mode::new(0)).unwrap();
+    let mut buffer = [0u8; 5];
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 5);
+    assert_eq!(&buffer, b"hello");
+    // The reopened description has its own offset: reading again continues
+    // at byte 5 and seeking resets it.
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 5);
+    assert_eq!(&buffer, b" from");
+    assert_eq!(fd_lseek(PARENT, read_fd, 0, seek::SET).unwrap(), 0);
+    assert_eq!(fd_read(PARENT, read_fd, &mut buffer).unwrap(), 5);
+    assert_eq!(&buffer, b"hello");
+    assert!(fd_reopen(PARENT, path_fd, OpenFlags::WRONLY, Mode::new(0)).is_ok());
+    fd_close(PARENT, read_fd).unwrap();
+    fd_close(PARENT, path_fd).unwrap();
+}

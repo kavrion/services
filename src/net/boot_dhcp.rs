@@ -117,6 +117,20 @@ pub fn prefix_from_mask(mask: Ipv4Addr) -> Option<u8> {
     }
 }
 
+/// Idle until the next poll slot instead of busy-spinning.
+///
+/// On the boot path the LAPIC timer is already armed (boot waited on it
+/// before network init), so `wait_ticks(1)` enables interrupts and halts the
+/// CPU until the next tick. If the timer never ticked (missing/frozen timer
+/// fallback), keep the bounded spin loop so the poll budget still terminates.
+fn wait_for_next_poll() {
+    if kernel_core::arch::x86_64::timer::ticks() > 0 {
+        kernel_core::arch::wait_ticks(1);
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 /// Bounded DHCP probe over the temporary boot stack.
 ///
 /// Returns the bound client and lease from the ACK, or `None` when the probe
@@ -189,7 +203,7 @@ pub fn probe<D: NetDevice>(
             sent_at_time = now;
             sent_at_poll = polls;
         }
-        core::hint::spin_loop();
+        wait_for_next_poll();
     }
 }
 

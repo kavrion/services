@@ -18,7 +18,7 @@ use kernel_fs::partition::read_partitions_with_capacity;
 use kernel_fs::path;
 use kernel_fs::tmpfs::Tmpfs;
 use kernel_fs::vfs::{FileSystem, InodeRef};
-use kernel_fs::{DevFs, Iso9660Fs, OverlayFs, SquashFs, VFatFs};
+use kernel_fs::{Iso9660Fs, OverlayFs, SquashFs, VFatFs};
 
 use crate::vfs::backing::OverlayBackingInode;
 use crate::vfs::mutate::mkdir;
@@ -106,6 +106,7 @@ pub fn mount_filesystem(
     flags: MountFlags,
     data: &str,
 ) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     with_vfs(|vfs| {
         if data.is_empty() {
             vfs.mount_fs(target, filesystem, source, flags)
@@ -134,10 +135,15 @@ pub fn mount_flags_from_attr(attrs: u32) -> KernelResult<MountFlags> {
 }
 
 /// Attach a freshly created filesystem root at a hidden detached-mount target.
-pub fn attach_detached_mount(root: InodeRef, flags: MountFlags) -> KernelResult<String> {
+pub fn attach_detached_mount(
+    root: InodeRef,
+    flags: MountFlags,
+    fs_name: &'static str,
+) -> KernelResult<String> {
+    permissions::require_mount_authorization()?;
     let id = NEXT_DETACHED_MOUNT.fetch_add(1, Ordering::Relaxed);
     let target = format!("{DETACHED_MOUNT_PREFIX}{id}");
-    let mount = MountPoint::new(&target, root, flags, "tmpfs")?;
+    let mount = MountPoint::new(&target, root, flags, fs_name)?;
     with_vfs(|vfs| vfs.mount(mount))?;
     Ok(target)
 }
@@ -152,12 +158,14 @@ pub fn remove_detached_mount(path: &str) {
 
 /// Update the internal flags of the mount currently attached at `target`.
 pub fn set_mount_flags(target: &str, flags: MountFlags) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     bump_result(with_vfs(|vfs| vfs.remount(target, flags, false)))
 }
 
 /// Validate a user-visible mount target and move the detached mount `source`
 /// there.
 pub fn move_detached_mount(source: &str, target: &str) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     if !crate::vfs::is_detached_mount_path(source) {
         return Err(KernelError::InvalidArgument);
     }
@@ -174,6 +182,7 @@ pub fn move_detached_mount(source: &str, target: &str) -> KernelResult<()> {
 
 /// Move an already attached mount referenced by path to `target`.
 pub fn move_mount_path(source: &str, target: &str) -> KernelResult<()> {
+    permissions::require_mount_authorization()?;
     let source = absolute_mount_path(source)?;
     let target = absolute_mount_path(target)?;
     if target == "/" || crate::vfs::is_detached_mount_path(&target) {
@@ -282,10 +291,11 @@ fn mount_new(
     }
 
     bump_result(match fstype {
-        "tmpfs" => with_vfs(|vfs| {
-            vfs.mount_fs_with_data(&target, &Tmpfs::new(), source, mount_flags, data)
-        }),
-        "devtmpfs" => with_vfs(|vfs| vfs.mount_fs(&target, &DevFs::new(), source, mount_flags)),
+        "tmpfs" => {
+            let options = kernel_fs::tmpfs::parse_mount_options(data)?;
+            let filesystem = Tmpfs::with_options(options);
+            with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
+        }
         "ext4" => {
             let device = block_device_from_source(source)?;
             let filesystem = Ext4Fs::new_deferred(device)?;
@@ -315,61 +325,12 @@ fn mount_new(
                 )
             })
         }
-        "overlay" => {
-            let options = parse_overlay_options(data)?;
-            let lower = inode_at(&options.lower)?;
-            let upper = inode_at(&options.upper)?;
-            let work = inode_at(&options.work)?;
-            let overlay = OverlayFs::new(
-                OverlayBackingInode::wrap(lower),
-                OverlayBackingInode::wrap(upper),
-                OverlayBackingInode::wrap(work),
-            )?;
-            with_vfs(|vfs| vfs.mount_fs(&target, &overlay, source, mount_flags))
-        }
         "vfat" | "msdos" | "fat" => {
             let device = block_device_from_source(source)?;
             let filesystem = VFatFs::new(device)?;
             with_vfs(|vfs| vfs.mount_fs(&target, &filesystem, source, mount_flags))
         }
         _ => Err(KernelError::DeviceNotFound),
-    })
-}
-
-struct OverlayOptions {
-    lower: String,
-    upper: String,
-    work: String,
-}
-
-fn parse_overlay_options(data: &str) -> KernelResult<OverlayOptions> {
-    let mut lower = None;
-    let mut upper = None;
-    let mut work = None;
-    for item in data.split(',') {
-        if item.is_empty() {
-            continue;
-        }
-        let (key, value) = item.split_once('=').ok_or(KernelError::InvalidArgument)?;
-        if value.is_empty() {
-            return Err(KernelError::InvalidArgument);
-        }
-        match key {
-            "lowerdir" => {
-                if value.contains(':') {
-                    return Err(KernelError::NotSupported);
-                }
-                lower = Some(String::from(value));
-            }
-            "upperdir" => upper = Some(String::from(value)),
-            "workdir" => work = Some(String::from(value)),
-            _ => return Err(KernelError::NotSupported),
-        }
-    }
-    Ok(OverlayOptions {
-        lower: lower.ok_or(KernelError::InvalidArgument)?,
-        upper: upper.ok_or(KernelError::InvalidArgument)?,
-        work: work.ok_or(KernelError::InvalidArgument)?,
     })
 }
 
@@ -599,6 +560,9 @@ pub fn mount_nosuid_for_path(path: &str) -> bool {
 
 /// Open a mount tree in the calling namespace.
 pub fn open_tree_current(target: &str, clone: bool, recursive: bool) -> KernelResult<OpenTree> {
+    if clone {
+        permissions::require_mount_authorization()?;
+    }
     let target = absolute_mount_path(target)?;
     with_vfs_read(|vfs| vfs.open_tree(&target, clone, recursive))
 }

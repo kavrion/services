@@ -78,11 +78,13 @@ pub use flock::{
     flock_range, posix_record_owner, record_query, record_release_process, record_try_lock,
     record_unlock, try_lock as flock_try_lock,
 };
-#[cfg(test)]
-pub(crate) use inotify::install_test_codec;
+/// Event-record prefix used by out-of-tree ABI tests that parse the serialized
+/// record directly. Production services carry no wire layout.
+#[cfg(any(test, feature = "test-support"))]
+pub const INOTIFY_EVENT_HEADER: usize = 16;
 pub use inotify::{
-    INOTIFY_EVENT_HEADER, INOTIFY_QUEUE_CAPACITY, Inotify, NOTIFY_EVENT_HEADER, NotifyEvent,
-    NotifyEventEncode, NotifyEventSize, fd_inotify_add_watch, fd_inotify_init, fd_inotify_object,
+    INOTIFY_QUEUE_CAPACITY, Inotify, NotifyEvent, NotifyEventEncode, NotifyEventSize,
+    fd_inotify_add_watch, fd_inotify_add_watch_fd, fd_inotify_init, fd_inotify_object,
     fd_inotify_rm_watch, fd_inotify_state, minimum_record_size as inotify_min_record_size,
     set_notify_codec,
 };
@@ -104,8 +106,8 @@ pub use ops::{
     fd_icmp_socket_alloc, fd_init, fd_inode, fd_install_pty_slave, fd_is_console, fd_is_nonblock,
     fd_is_open, fd_is_tty, fd_lseek, fd_memfd_alloc, fd_next_dir_entry, fd_open, fd_pipe,
     fd_pipe_read, fd_pipe_write, fd_pread, fd_pty, fd_pty_nonblock, fd_pwrite, fd_read,
-    fd_recorded_path, fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc, fd_stat,
-    fd_status_flags, fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
+    fd_recorded_path, fd_reopen, fd_set_cloexec, fd_set_status_flags, fd_socket, fd_socket_alloc,
+    fd_stat, fd_status_flags, fd_tcp_socket_alloc, fd_truncate, fd_unix_socket_alloc, fd_write,
 };
 pub use pidfd::{fd_pidfd_open, fd_pidfd_pid};
 pub use pipe::{PIPE_CAPACITY, Pipe, PipeReadEnd, PipeWriteEnd};
